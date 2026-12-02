@@ -351,12 +351,48 @@
     const valid=s=>num(s?.[valueKey])&&s[valueKey]>=0&&s[valueKey]<=100;
     const end=hourly?buckets.at(-1).end:Math.max(+start+3600000,now);
     const x=at=>L+(at-start)/(end-start)*plotW,y=p=>B-p/100*(B-T);
-    let quotaSvg=grid+'<text x="0" y="16">100%</text><text x="12" y="86">0%</text>',paths=[],part=[],resets=[];
-    let prev=null;
-    for(const s of samples){if(!valid(s)){if(part.length)paths.push(part);part=[];prev=null;continue;}const reset=prev&&s[resetKey]!==prev[resetKey];if(prev&&(s.at-prev.at>600000||reset)){if(part.length)paths.push(part);part=[];}if(reset)resets.push(s);part.push(s);prev=s;}
-    if(part.length)paths.push(part);
-    const stride=Math.max(1,Math.ceil(samples.length/300));
-    for(const segment of paths){const points=segment.filter((s,i)=>i===0||i===segment.length-1||i%stride===0);let d='';for(const [i,s]of points.entries())d+=i?`H${x(s.at).toFixed(2)}V${y(s[valueKey]).toFixed(2)}`:`M${x(s.at).toFixed(2)},${y(s[valueKey]).toFixed(2)}`;quotaSvg+=`<path class="usage-history-line" d="${d}"/>`;for(const s of points){const label=`${new Date(s.at).toLocaleString()} · ${s[valueKey].toFixed(1)}%`;quotaSvg+=`<circle class="usage-history-dot" cx="${x(s.at)}" cy="${y(s[valueKey])}" r="2.5" tabindex="0" role="img" aria-label="${esc(label)}" data-history-detail="${esc(label)}" data-history-focus="quota:${windowKey}:${s.at}"><title>${esc(label)}</title></circle>`;}}
+    let quotaSvg = grid + '<text x="0" y="16">100%</text><text x="12" y="86">0%</text>';
+    const paths = [], resets = [];
+    let segment = null, resetAnchor = null;
+    for (const sample of samples) {
+      if (!valid(sample)) {
+        segment = null;
+        resetAnchor = null;
+        continue;
+      }
+      const previous = segment?.at(-1);
+      const resetAt = sample[resetKey];
+      const resetChanged = num(resetAt) && num(resetAnchor) && Math.abs(resetAt - resetAnchor) > 1;
+      if (resetChanged) resets.push(sample);
+      const continuous = typeof sample.continuousFromPrevious === 'boolean'
+        ? sample.continuousFromPrevious : previous && sample.at - previous.at <= 600000;
+      if (!previous || !continuous || resetChanged) {
+        segment = [];
+        paths.push(segment);
+      }
+      segment.push(sample);
+      if (num(resetAt) && (resetChanged || !num(resetAnchor))) resetAnchor = resetAt;
+    }
+    const stride = Math.max(1, Math.ceil(samples.length / 300));
+    for (const points of paths) {
+      const first = points[0];
+      let d = `M${x(first.at).toFixed(2)},${y(first[valueKey]).toFixed(2)}`;
+      for (let i = 1; i < points.length; i++) {
+        const sample = points[i];
+        if (sample[valueKey] !== points[i - 1][valueKey]) {
+          d += `H${x(sample.at).toFixed(2)}V${y(sample[valueKey]).toFixed(2)}`;
+        } else if (i === points.length - 1) {
+          d += `H${x(sample.at).toFixed(2)}`;
+        }
+      }
+      quotaSvg += `<path class="usage-history-line" d="${d}"/>`;
+      // Limit interactive DOM nodes without discarding steps from the line itself.
+      for (const [i, sample] of points.entries()) {
+        if (i % stride !== 0 && i !== points.length - 1) continue;
+        const label = `${new Date(sample.at).toLocaleString()} · ${sample[valueKey].toFixed(1)}%`;
+        quotaSvg += `<circle class="usage-history-dot" cx="${x(sample.at)}" cy="${y(sample[valueKey])}" r="2.5" tabindex="0" role="img" aria-label="${esc(label)}" data-history-detail="${esc(label)}" data-history-focus="quota:${windowKey}:${sample.at}"><title>${esc(label)}</title></circle>`;
+      }
+    }
     for(const s of resets.slice(-30))quotaSvg+=`<line class="usage-history-reset" x1="${x(s.at)}" x2="${x(s.at)}" y1="${T}" y2="${B}"><title>${text('重置时间变化','Reset time changed')}</title></line>`;
     quotaSvg+=`<text x="${L}" y="104">${esc(dateLabel(+start,hourly))}</text><text x="${R}" y="104" text-anchor="end">${esc(dateLabel(hourly?end-60000:end,hourly))}</text>`;
     const known=samples.filter(valid);const last=known.at(-1);

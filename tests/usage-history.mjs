@@ -39,6 +39,95 @@ try {
   assert.equal(restored.snapshot().tokenBuckets.length,0);
   assert.equal(restored.snapshot().quotaSamples.length,0);
 
+  // Old files have observation times but no continuity metadata. A dense hour
+  // gets sparser as it ages, without filling actual gaps in the original file.
+  const minute = 60_000;
+  const migrationPath = path.join(temp, 'legacy-quota.json');
+  const clock = Date.now();
+  const oldStart = clock - 72 * 60 * minute;
+  const recentStart = clock - 2 * 60 * minute;
+  const stable = (time, offset = 0) => ({
+    at: time, primaryRemaining: null, primaryResetsAt: null,
+    secondaryRemaining: 0, secondaryResetsAt: 1_800_000_000 + offset,
+  });
+  const denseHour = start => Array.from({length: 61}, (_, i) => stable(start + i * minute, i % 2));
+  const lateOld = oldStart + 82 * minute;
+  const legacy = {
+    ...JSON.parse(await fs.readFile(filePath, 'utf8')),
+    quotaSamples: [...denseHour(oldStart), stable(lateOld), ...denseHour(recentStart)],
+  };
+  await fs.writeFile(migrationPath, JSON.stringify(legacy));
+  const migrated = new UsageHistory({filePath: migrationPath, now: () => clock});
+  const compressed = migrated.snapshot().quotaSamples;
+  const oldHour = compressed.filter(s => s.at < lateOld);
+  const recentHour = compressed.filter(s => s.at >= recentStart);
+  for (const [hour, start, step] of [[oldHour, oldStart, 15], [recentHour, recentStart, 5]]) {
+    assert.equal(hour[0].at, start);
+    assert.equal(hour.at(-1).at, start + 60 * minute);
+    assert.ok(hour.length >= 60 / step && hour.length <= 60 / step + 2, 'stable observations follow the age-specific cadence');
+    assert.ok(hour.every(s => s.primaryRemaining === null && s.secondaryRemaining === 0));
+  }
+  assert.ok(oldHour.slice(1).some((s, i) => s.at - oldHour[i].at > 10 * minute && s.continuousFromPrevious === true));
+  const isolated = compressed.find(s => s.at === lateOld);
+  assert.ok(isolated, 'keep the isolated observation between two outages');
+  assert.notEqual(isolated.continuousFromPrevious, true);
+  assert.notEqual(recentHour[0].continuousFromPrevious, true);
+  migrated.flush(true);
+  const persisted = JSON.parse(await fs.readFile(migrationPath, 'utf8'));
+  assert.deepEqual(persisted.quotaSamples, compressed);
+  assert.deepEqual(persisted.tokenBuckets, legacy.tokenBuckets);
+  assert.deepEqual(persisted.seen, legacy.seen);
+  assert.deepEqual(new UsageHistory({filePath: migrationPath, now: () => clock}).snapshot().quotaSamples, compressed,
+    'loading an already compacted history keeps its samples and known gaps');
+
+  // A one-second correction to one window must not move its anchor every
+  // time the other window changes. Keep the observations on both sides of
+  // each percentage change, real reset, and subsequent loss of coverage.
+  const live = new UsageHistory({now: () => clock});
+  const start = clock - 30 * minute;
+  const resets = 1_800_000_000;
+  function observe(store, time, primary, secondary, primaryReset = resets, secondaryReset = resets) {
+    store.recordQuota({quotaObservedAt: time, planType: 'plus', windows: [
+      {limitId:'codex', windowDurationMins:300, remainingPercent:primary, resetsAt:primaryReset},
+      {limitId:'codex', windowDurationMins:10080, remainingPercent:secondary, resetsAt:secondaryReset},
+    ]});
+  }
+  observe(live, start, 20, 0);
+  observe(live, start + minute, 20, 0, resets + 1);
+  observe(live, start + 2 * minute, 20, 1, resets + 1);
+  observe(live, start + 3 * minute, 20, 1, resets + 2);
+  observe(live, start + 4 * minute, 20, 1, resets + 2);
+  observe(live, start + 5 * minute, 20, 1, resets + 2, resets + 7 * 86400);
+  observe(live, start + 6 * minute, 20, 1, resets + 2, resets + 7 * 86400);
+  observe(live, start + 20 * minute, null, 1, null, resets + 7 * 86400);
+  const transitions = live.snapshot().quotaSamples;
+  assert.deepEqual(transitions.map(s => (s.at - start) / minute), [0, 1, 2, 3, 4, 5, 6, 20]);
+  assert.equal(transitions.at(-1).primaryRemaining, null);
+  assert.notEqual(transitions.at(-1).continuousFromPrevious, true);
+
+  const frequentPath = path.join(temp, 'frequent-quota.json');
+  const frequent = new UsageHistory({filePath: frequentPath, now: () => clock});
+  for (let i = 0; i <= 120; i++) {
+    observe(frequent, clock - (121 - i) * 30_000, 20, 1, resets + (i % 2));
+  }
+  const stableHour = frequent.snapshot().quotaSamples;
+  assert.ok(stableHour.length >= 12 && stableHour.length <= 14, '30-second refreshes retain five-minute history');
+  assert.equal(stableHour.at(-1).at, clock - 30_000);
+  observe(frequent, clock, 20, 1);
+  observe(frequent, clock - 1000, 20, 90);
+  frequent.flush(true);
+  const lastOnRestart = new UsageHistory({filePath: frequentPath, now: () => clock}).snapshot().quotaSamples.at(-1);
+  assert.equal(lastOnRestart.at, clock, 'shutdown saves the last stable observation between scheduled samples');
+  assert.equal(lastOnRestart.secondaryRemaining, 1, 'out-of-order input cannot replace a pending observation');
+
+  const busy = new UsageHistory({now: () => clock});
+  for (let i = 0; i <= 10_000; i++) {
+    observe(busy, clock - (10_000 - i) * 1000, 50, i % 2);
+  }
+  const capped = busy.snapshot().quotaSamples;
+  assert.equal(capped.length, 10_000, 'enforce the cap even if every observation changes');
+  assert.equal(capped.at(-1).at, clock);
+
   // A damaged entry must not leave aggregates loaded without their event ledger.
   now=Date.now();
   const saved=JSON.parse(await fs.readFile(filePath,'utf8'));
@@ -119,6 +208,24 @@ try {
   assert.equal(host.dataset.historyRange,'7');
   render(host,{...data,updatedAt:now+1},false);
   assert.equal(host.shadowRoot.querySelector('[data-history-choice="range:7"]').getAttribute('aria-pressed'),'true');
+  const base = Date.now() - 86400000;
+  const point = (minutes, secondaryRemaining, secondaryResetsAt, continuousFromPrevious) => ({
+    at: base + minutes * 60000, secondaryRemaining, secondaryResetsAt, continuousFromPrevious,
+  });
+  render(host, {...data, updatedAt: now + 2, quotaSamples: [
+    point(0, 80, 100), point(15, 80, 101, true), point(16, 80, 102),
+    point(17, 79, 102, false), point(33, 78, 102), point(34, null, 102), point(35, 78, 102, true),
+  ]}, false);
+  const segments = host.shadowRoot.querySelectorAll('.usage-history-line');
+  assert.equal(segments.length, 5, 'honor explicit and legacy gaps, resets and missing windows');
+  assert.match(segments[0].getAttribute('d'), /^M[^H]+H/, 'join verified continuous observations spaced 15 minutes apart');
+  assert.equal(host.shadowRoot.querySelectorAll('.usage-history-reset').length, 1,
+    'ignore a one-second wobble, but detect a two-second change from the stable anchor');
+  const dense = Array.from({ length: 601 }, (_, i) => point(i / 2, i === 1 ? 40 : 90, 100));
+  render(host, {...data, updatedAt: now + 3, quotaSamples: dense}, false);
+  assert.match(host.shadowRoot.querySelector('.usage-history-line').getAttribute('d'), /V56\.40H[\d.]+V19\.40/,
+    'a brief drop between displayed hover points must remain in the step curve');
+  assert.ok(host.shadowRoot.querySelectorAll('.usage-history-dot').length <= 301, 'bound interactive chart nodes');
   host.shadowRoot.querySelector('[data-history-choice="window:primary"]').click();
   assert.match(host.shadowRoot.querySelector('.usage-history-panel').textContent,/暂无此周期/);
   host.shadowRoot.querySelector('[data-history-close]').click();assert.equal(host.dataset.historyOpen,'false');

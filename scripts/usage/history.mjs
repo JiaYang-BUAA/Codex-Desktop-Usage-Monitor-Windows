@@ -7,6 +7,9 @@ const RETENTION = 31 * 24 * HOUR;
 const MAX_BUCKETS = 800;
 const MAX_EVENTS = 200000;
 const MAX_QUOTA_SAMPLES = 10000;
+const MINUTE = 60000;
+const QUOTA_GAP = 10 * MINUTE;
+const quotaInterval = (at, now) => at >= now - 48 * HOUR ? 5 * MINUTE : 15 * MINUTE;
 const SAVE_INTERVAL = 30000;
 const SAVE_ERROR = "历史记录保存失败，重启后可能丢失本次记录";
 const CAPACITY_ERROR = "历史记录已达容量上限，部分新增 Token 暂未计入";
@@ -18,6 +21,59 @@ export function quotaWindowId(minutes) {
   return minutes >= 6 * 1440 && minutes <= 8 * 1440 ? "secondaryRemaining" : null;
 }
 
+function stabilizeResets(sample, previous) {
+  if (!previous) return sample;
+  for (const key of ["primaryResetsAt", "secondaryResetsAt"]) {
+    // Resets are Unix seconds. Compare with the last accepted time for each window.
+    if (sample[key] !== previous[key] && sample[key] !== null && previous[key] !== null
+      && Math.abs(sample[key] - previous[key]) <= 1) {
+      sample = {...sample, [key]: previous[key]};
+    }
+  }
+  return sample;
+}
+
+function sameQuota(a, b) {
+  return a.primaryRemaining === b.primaryRemaining && a.secondaryRemaining === b.secondaryRemaining
+    && a.primaryResetsAt === b.primaryResetsAt && a.secondaryResetsAt === b.secondaryResetsAt;
+}
+
+function appendQuota(samples, sample, continuous) {
+  const previous = samples.at(-1);
+  if (previous?.at === sample.at) return;
+  // The timestamp alone suffices for short intervals. A sparse line needs proof
+  // that every original observation on the interval was within the gap limit.
+  let marker;
+  if (previous && !continuous) marker = false;
+  else if (previous && sample.at - previous.at > QUOTA_GAP) marker = true;
+  if (sample.continuousFromPrevious !== marker) {
+    sample = {...sample};
+    if (marker === undefined) delete sample.continuousFromPrevious;
+    else sample.continuousFromPrevious = marker;
+  }
+  samples.push(sample);
+  if (samples.length > MAX_QUOTA_SAMPLES) samples.shift();
+}
+
+function compactQuotaSamples(samples, now) {
+  const kept = [];
+  let previous;
+  for (const raw of samples) {
+    if (raw.at < now - RETENTION || raw.at > now) continue;
+    const sample = stabilizeResets(raw, previous);
+    const continuous = sample.continuousFromPrevious ?? (previous && sample.at - previous.at <= QUOTA_GAP);
+    if (previous && (!continuous || !sameQuota(previous, sample))) {
+      appendQuota(kept, previous, true);
+      appendQuota(kept, sample, continuous);
+    } else if (!previous || sample.at - kept.at(-1).at >= quotaInterval(sample.at, now)) {
+      appendQuota(kept, sample, true);
+    }
+    previous = sample;
+  }
+  if (previous) appendQuota(kept, previous, true);
+  return kept;
+}
+
 // Stores aggregates and hashed event identities only, never conversation text.
 export class UsageHistory {
   constructor({ filePath = null, now = () => Date.now() } = {}) {
@@ -26,6 +82,7 @@ export class UsageHistory {
     this.buckets = new Map();
     this.seen = new Map();
     this.quotaSamples = [];
+    this.pendingQuota = null;
     this.updatedAt = null;
     this.error = null;
     this.dirty = false;
@@ -65,6 +122,7 @@ export class UsageHistory {
             at: s.at, primaryRemaining: percent(s.primaryRemaining), secondaryRemaining: percent(s.secondaryRemaining),
             primaryResetsAt: Number.isFinite(s.primaryResetsAt) ? s.primaryResetsAt : null,
             secondaryResetsAt: Number.isFinite(s.secondaryResetsAt) ? s.secondaryResetsAt : null,
+            ...(typeof s.continuousFromPrevious === "boolean" ? {continuousFromPrevious: s.continuousFromPrevious} : {}),
           };
         }).sort((a,b) => a.at-b.at);
         this.buckets = buckets;
@@ -86,8 +144,17 @@ export class UsageHistory {
     for (const [key,b] of this.buckets) if (b.start < cutoff || b.start > now + HOUR) { this.buckets.delete(key); this.changed(); }
     for (const [key,at] of this.seen) if (at < cutoff || at > now + HOUR) { this.seen.delete(key); this.changed(); }
     if (this.seen.size < MAX_EVENTS && this.error === CAPACITY_ERROR) { this.error = null; this.cached = null; }
-    const samples = this.quotaSamples.filter(s => s.at >= cutoff && s.at <= now).slice(-MAX_QUOTA_SAMPLES);
-    if (samples.length !== this.quotaSamples.length) { this.quotaSamples = samples; this.changed(); }
+    if (this.pendingQuota && (this.pendingQuota.at < cutoff || this.pendingQuota.at > now)) this.pendingQuota = null;
+    const samples = compactQuotaSamples(this.quotaSamples, now);
+    if (this.pendingQuota && !samples.length) {
+      appendQuota(samples, this.pendingQuota, false);
+      this.pendingQuota = null;
+    }
+    if (samples.length !== this.quotaSamples.length || samples.some((s,i) => s !== this.quotaSamples[i])) {
+      this.quotaSamples = samples;
+      this.dirty = true;
+      this.cached = null;
+    }
   }
   recordToken(event, identity) {
     const now = this.now();
@@ -111,24 +178,35 @@ export class UsageHistory {
   }
   recordQuota(view) {
     const at = view?.quotaObservedAt;
-    if (!Number.isFinite(at) || at > this.now() || at < this.now()-RETENTION) return;
-    const previous = this.quotaSamples.at(-1);
+    const now = this.now();
+    if (!Number.isFinite(at) || at > now || at < now-RETENTION) return;
+    this.prune();
+    const lastKept = this.quotaSamples.at(-1);
+    const previous = this.pendingQuota ?? lastKept;
     if (previous && at <= previous.at) return;
     const windows = Array.isArray(view.windows) ? view.windows : [];
     const main = windows.filter(w => !w.limitId || w.limitId === "codex");
     const primary = main.find(w => quotaWindowId(w.windowDurationMins) === "primaryRemaining");
     const secondary = main.find(w => quotaWindowId(w.windowDurationMins) === "secondaryRemaining");
-    const sample = { at,
+    const sample = stabilizeResets({ at,
       primaryRemaining: view.planType === "pro" ? null : percent(primary?.remainingPercent),
       secondaryRemaining: percent(secondary?.remainingPercent),
       primaryResetsAt: Number.isFinite(primary?.resetsAt) ? primary.resetsAt : null,
       secondaryResetsAt: Number.isFinite(secondary?.resetsAt) ? secondary.resetsAt : null,
-    };
+    }, previous);
     if (sample.primaryRemaining === null && sample.secondaryRemaining === null) return;
-    const keys = ["primaryRemaining", "secondaryRemaining", "primaryResetsAt", "secondaryResetsAt"];
-    if (previous && keys.every(k => previous[k] === sample[k]) && at-previous.at < 300000) return;
-    this.quotaSamples.push(sample);
-    if (this.quotaSamples.length > MAX_QUOTA_SAMPLES) this.quotaSamples.shift();
+    const continuous = previous && at - previous.at <= QUOTA_GAP;
+    const stable = continuous && sameQuota(previous, sample);
+    if (stable && at - lastKept.at < quotaInterval(at, now)) {
+      // Keep the last real observation available as the near edge of a change or gap.
+      this.pendingQuota = sample;
+      return;
+    }
+    if (!stable && this.pendingQuota) {
+      appendQuota(this.quotaSamples, this.pendingQuota, true);
+    }
+    this.pendingQuota = null;
+    appendQuota(this.quotaSamples, sample, continuous);
     this.changed(at);
   }
   snapshot() {
@@ -139,6 +217,14 @@ export class UsageHistory {
   }
   flush(force = false) {
     const now = this.now();
+    if (force && this.pendingQuota) {
+      const tail = this.pendingQuota;
+      this.pendingQuota = null;
+      if (tail.at >= now - RETENTION && tail.at <= now) {
+        appendQuota(this.quotaSamples, tail, true);
+        this.changed(Math.max(tail.at, this.updatedAt ?? tail.at));
+      }
+    }
     if (!this.filePath || !this.dirty || (!force && this.lastSaveAttempt !== null
       && now >= this.lastSaveAttempt && now - this.lastSaveAttempt < SAVE_INTERVAL)) return;
     // Failed writes need the same throttle as successful ones, especially when
