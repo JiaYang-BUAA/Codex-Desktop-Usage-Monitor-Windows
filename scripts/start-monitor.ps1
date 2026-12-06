@@ -92,7 +92,6 @@ if (-not $Replace) {
   }
 }
 
-$env:CODEX_USAGE_DESKTOP_QUEUE_CLI = Resolve-CodexUsageDesktopQueueCliPath -Port $Port
 if ($Foreground) {
   if ($owned.Count -gt 0) { throw '已有监视器后台正在运行；前台诊断不会结束它。如需更新，请使用不带 -Foreground 的 -Replace。' }
   & $node $injector --watch --port $Port --monitor-only

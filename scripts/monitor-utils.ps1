@@ -554,14 +554,23 @@ function Resolve-CodexUsageDesktopQueueCliPath([int]$Port) {
       Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1') } | Select-Object -ExpandProperty OwningProcess -Unique)
     if ($owners.Count -ne 1) { return $null }
     $owner = [int]$owners[0]
-    $processes = @(Get-CimInstance Win32_Process -Filter "ProcessId = $owner OR (ParentProcessId = $owner AND Name = 'codex.exe')" -ErrorAction Stop)
-    $desktop = @($processes | Where-Object { $_.ProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' })
+    $desktopProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe' AND (ProcessId = $owner OR ParentProcessId = $owner)" -ErrorAction Stop)
+    $desktop = @($desktopProcesses | Where-Object { $_.ProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' })
     if ($desktop.Count -ne 1) { return $null }
+    # Recent desktops start app-server from an Electron Node utility instead of the main process.
+    $parentIds = @($owner) + @($desktopProcesses | Where-Object {
+      $_.ParentProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.ExecutablePath -and
+      $_.ExecutablePath -eq $desktop[0].ExecutablePath -and
+      $_.CommandLine -match '(?:^|\s)--type(?:=|\s+)utility(?=\s|$)' -and
+      $_.CommandLine -match '(?:^|\s)--utility-sub-type(?:=|\s+)node\.mojom\.NodeService(?=\s|$)'
+    } | Select-Object -ExpandProperty ProcessId)
+    $parentFilter = ($parentIds | ForEach-Object { "ParentProcessId = $([int]$_)" }) -join ' OR '
+    $children = @(Get-CimInstance Win32_Process -Filter "Name = 'codex.exe' AND ($parentFilter)" -ErrorAction Stop)
     # Match the CLI subcommand after the executable and global config flags.
     # Another child (e.g. exec-server) can mention app-server as an argument.
     $serverCommand = '^\s*(?:"[^"]+"|\S+)(?:\s+(?:-c|--config|--enable|--disable)\s+(?:"(?:[^"\\]|\\.)*"|\S+))*\s+app-server(?:\s+-|\s*$)'
-    $servers = @($processes | Where-Object {
-      $_.ParentProcessId -eq $owner -and $_.Name -eq 'codex.exe' -and $_.ExecutablePath -and
+    $servers = @($children | Where-Object {
+      $_.ParentProcessId -in $parentIds -and $_.Name -eq 'codex.exe' -and $_.ExecutablePath -and
       [IO.Path]::GetFileName($_.ExecutablePath) -eq 'codex.exe' -and
       $_.CommandLine -match $serverCommand -and
       $_.CommandLine -notmatch '(?:^|\s)(?:proxy|daemon|generate-ts|generate-json-schema|help)(?=\s|$)'

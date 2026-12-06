@@ -6,7 +6,7 @@ import { CombinedUsageClient } from "./usage-client.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "./auto-resume.mjs";
-import { sendContinueThroughDesktop, sendContinueThroughQueue } from "./desktop-request.mjs";
+import { createDesktopResumeSender, resolveDesktopQueueCli } from "./desktop-request.mjs";
 import { isMainCodexRendererTarget, syncWindowThread } from "./current-thread.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -536,25 +536,7 @@ async function runWatch(options) {
   const autoResumeController = new AutoResumeController({
     store: autoResumeStore,
     onStatusChange: publishUsage,
-    sendContinue: async (pending, canSubmit) => {
-      const command = process.env.CODEX_USAGE_DESKTOP_QUEUE_CLI;
-      if (command && pending.turnId) {
-        const result = await sendContinueThroughQueue(command, pending, canSubmit);
-        if (result.reason !== "desktop-request-client-unavailable") return result;
-      }
-      for (const entry of sessions.values()) {
-        if (!canSubmit()) return { ok: false, reason: "not-authorized" };
-        if (entry.session.closed) continue;
-        const result = await sendContinueThroughDesktop(entry.session, {
-          threadId: pending.threadId,
-          eventId: pending.eventId,
-          message: pending.message,
-        }, canSubmit);
-        if (result?.ok) return result;
-        if (result?.reason !== "desktop-request-client-unavailable") return result;
-      }
-      return { ok: false, reason: "desktop-request-client-unavailable" };
-    },
+    sendContinue: createDesktopResumeSender({ sessions, resolveQueueCli: () => resolveDesktopQueueCli(options.port) }),
   });
   usageClient = new CombinedUsageClient({
     refreshMs: settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000,

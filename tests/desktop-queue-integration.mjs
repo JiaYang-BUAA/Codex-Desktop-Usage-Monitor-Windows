@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { AppServerRpc, LocalCodexTokenTracker } from "../scripts/usage-client.mjs";
-import { sendContinueThroughQueue } from "../scripts/desktop-request.mjs";
+import { AutoResumeController, createAutoResumeStateStore } from "../scripts/auto-resume.mjs";
+import { createDesktopResumeSender, sendContinueThroughQueue } from "../scripts/desktop-request.mjs";
 
 // Two actual app-server processes share only this fixture's home. The writer
 // must not load the conversation; the owner must consume the queued message.
@@ -32,6 +33,7 @@ Object.assign(environment, {
 
 let requests = 0;
 let quotaExceeded = true;
+const resetsAt = Math.floor(Date.now() / 1000) + 3600;
 const model = http.createServer((req, res) => {
   if (req.url !== "/v1/responses") {
     res.writeHead(404).end();
@@ -42,7 +44,7 @@ const model = http.createServer((req, res) => {
   if (quotaExceeded) {
     res.writeHead(429, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: { type: "usage_limit_reached", message: "Fixture quota exceeded",
-      plan_type: "plus", resets_at: Math.floor(Date.now() / 1000) + 1 } }));
+      plan_type: "plus", resets_at: resetsAt } }));
     return;
   }
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -65,6 +67,65 @@ async function waitForCompleted(count) {
   while (completed.length < count && Date.now() < deadline) await delay(100);
   assert.ok(completed.length >= count, `Original process did not complete turn ${count}`);
   return completed[count - 1];
+}
+
+async function resumeWithLateClientAndLostReply(paused, pending) {
+  const { threadId } = pending;
+  let now = Date.now(), available = false, attempts = 0, writes = 0;
+  const accountKey = "a".repeat(64);
+  const storePath = path.join(root, "monitor-resume.json");
+  const settings = { autoResumeThreads: { [threadId]: { enabled: true, message: pending.message } } };
+  const usage = remainingPercent => ({
+    currentThreadId: threadId, autoResumeTasks: { [threadId]: paused }, sources: { official: { status: "ready" } },
+    resumeAccountKey: accountKey, resumeAccountSince: paused.quotaExceeded.timestamp - 1,
+    resumeQuota: { accountKey, observedAt: now, windows: [{ id: "primaryRemaining", remainingPercent, resetsAt }] },
+  });
+  function lossyClient() {
+    const rpc = client();
+    return {
+      start: () => rpc.start(), stop: () => rpc.stop(),
+      async request(method, params) {
+        const result = await rpc.request(method, params);
+        if (method === "thread/queue/add") {
+          assert.ok(result.queuedSubmission?.id);
+          writes++;
+          throw new Error("Fixture dropped the accepted queue receipt");
+        }
+        return result;
+      },
+    };
+  }
+  const makeController = async () => new AutoResumeController({
+    store: await createAutoResumeStateStore(storePath), now: () => now,
+    sendContinue: createDesktopResumeSender({
+      sessions: new Map(),
+      resolveQueueCli: async () => { attempts++; return available ? command : null; },
+      sendQueued: (resolved, attempt, canSubmit) => sendContinueThroughQueue(resolved, attempt, canSubmit, lossyClient),
+    }),
+  });
+  let controller = await makeController();
+  try {
+    await controller.settingsChanged(settings);
+    await controller.observeUsage(usage(0));
+    assert.equal(attempts, 0);
+    quotaExceeded = false;
+    now += 6000;
+    await controller.observeUsage(usage(100));
+    assert.equal(controller.statusForThread(threadId).reason, "desktop-request-client-unavailable");
+    available = true;
+    now += 30_000;
+    await controller.observeUsage(usage(100));
+    assert.equal(controller.statusForThread(threadId).reason, "desktop-send-unconfirmed");
+    assert.equal(writes, 1);
+    await controller.stop();
+    controller = await makeController();
+    await controller.settingsChanged(settings);
+    now += 60_000;
+    await controller.observeUsage(usage(100));
+    assert.equal(attempts, 2, "The restarted monitor must not retry a write with a lost receipt");
+  } finally {
+    await controller.stop();
+  }
 }
 
 async function run() {
@@ -91,7 +152,6 @@ async function run() {
   const failure = await waitForCompleted(1);
   assert.equal(failure.turn.id, first.turn.id);
   assert.equal(failure.turn.error?.codexErrorInfo, "usageLimitExceeded");
-  quotaExceeded = false;
 
   // The monitor discovers pauses from the owner's rollout. Only the fake local
   // provider is considered a subscription in this test.
@@ -115,10 +175,7 @@ async function run() {
   const pending = { threadId, turnId: paused.quotaExceeded.turnId, eventId: paused.quotaExceeded.eventId, message: "fixture resume" };
   const cancelled = await sendContinueThroughQueue(command, pending, () => false, client);
   assert.equal(cancelled.reason, "not-authorized");
-  const delivered = await sendContinueThroughQueue(command, pending, () => true, client);
-  assert.equal(delivered.ok, true);
-  assert.equal(delivered.queued, true);
-  assert.ok(delivered.queueId);
+  await resumeWithLateClientAndLostReply(paused, pending);
   const recovered = await waitForCompleted(2);
   assert.equal(recovered.threadId, threadId);
   assert.notEqual(recovered.turn.id, first.turn.id);
@@ -152,7 +209,7 @@ async function run() {
   } finally {
     await writer.stop();
   }
-  console.log("PASS: original desktop runtime resumed a real quota-failed fixture from a second process, with one accepted queue submission.");
+  console.log("PASS: the original desktop runtime resumed its quota-failed fixture once after a late queue client; a lost receipt and monitor restart did not repeat the send.");
 }
 
 try {

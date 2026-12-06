@@ -1,3 +1,7 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { AUTO_RESUME_MESSAGE, normalizeAutoResumeMessage } from "./auto-resume.mjs";
 import { AppServerRpc } from "./usage-client.mjs";
 
@@ -5,6 +9,40 @@ export { AUTO_RESUME_MESSAGE };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVENT_ID_PATTERN = /^[0-9a-f]{32}$/i;
+const execFileAsync = promisify(execFile);
+const queueLookupScript = fileURLToPath(new URL("./resolve-desktop-queue-cli.ps1", import.meta.url));
+
+export async function resolveDesktopQueueCli(port, run = execFileAsync) {
+  try {
+    const { stdout } = await run(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", queueLookupScript, "-Port", String(port)],
+      { windowsHide: true, timeout: 20000, maxBuffer: 16 * 1024, encoding: "utf8" });
+    const command = stdout.trim();
+    // The resolver returns either the desktop binary or its versioned Store mirror.
+    return path.win32.isAbsolute(command) && !/[\r\n\0]/.test(command) ? command : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createDesktopResumeSender({ sessions, resolveQueueCli, sendQueued = sendContinueThroughQueue }) {
+  return async (pending, canSubmit) => {
+    if (!canSubmit()) return { ok: false, reason: "not-authorized" };
+    if (pending.turnId) {
+      const command = await resolveQueueCli();
+      if (!canSubmit()) return { ok: false, reason: "not-authorized" };
+      const result = await sendQueued(command, pending, canSubmit);
+      if (result.reason !== "desktop-request-client-unavailable") return result;
+    }
+    for (const entry of sessions.values()) {
+      if (!canSubmit()) return { ok: false, reason: "not-authorized" };
+      if (entry.session.closed) continue;
+      const result = await sendContinueThroughDesktop(entry.session, pending, canSubmit);
+      if (result?.reason !== "desktop-request-client-unavailable") return result;
+    }
+    return { ok: false, reason: "desktop-request-client-unavailable" };
+  };
+}
 
 // The desktop's app-server consumes this durable queue in the process that
 // already owns the thread. The short-lived writer must never resume a thread.

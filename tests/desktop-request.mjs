@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import {
   buildDesktopAutoResumeExpression,
+  createDesktopResumeSender,
   probeDesktopRequestClient,
+  resolveDesktopQueueCli,
   sendContinueThroughDesktop,
   sendContinueThroughQueue,
 } from "../scripts/desktop-request.mjs";
@@ -10,6 +12,26 @@ import {
 const THREAD_ID = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f2";
 const EVENT_ID = "0123456789abcdef0123456789abcdef";
 const TURN_ID = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f3";
+
+const mirrorPath = String.raw`C:\本地 数据\runtime\codex-cli\codex-0123456789abcdef0123.exe`;
+for (const output of [mirrorPath, String.raw`C:\Codex\codex.exe`, "", "codex.exe", mirrorPath + "\r\nextra"]) {
+  const selected = await resolveDesktopQueueCli(9446, async (_command, args, options) => {
+    assert.deepEqual(args.slice(-2), ["-Port", "9446"]);
+    assert.equal(options.windowsHide, true);
+    return { stdout: output + "\r\n" };
+  });
+  assert.equal(selected, output === mirrorPath || output === String.raw`C:\Codex\codex.exe` ? output : null);
+}
+assert.equal(await resolveDesktopQueueCli(9446, async () => { throw Error("desktop closed"); }), null);
+
+// Discovery may outlive the opt-in. Neither transport may send after cancellation.
+let stillEnabled = true;
+const revoked = createDesktopResumeSender({
+  sessions: new Map(),
+  resolveQueueCli: async () => { stillEnabled = false; return mirrorPath; },
+  sendQueued: () => assert.fail("submitted after disabling resume"),
+});
+assert.deepEqual(await revoked({turnId: TURN_ID}, () => stillEnabled), {ok: false, reason: "not-authorized"});
 
 const calls = [];
 const context = vm.createContext({ calls });

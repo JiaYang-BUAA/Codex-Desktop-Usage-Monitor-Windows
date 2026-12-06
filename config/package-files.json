@@ -42,6 +42,7 @@
   "scripts/install-monitor-launcher.ps1",
   "scripts/launch-codex-monitor.ps1",
   "scripts/monitor-utils.ps1",
+  "scripts/resolve-desktop-queue-cli.ps1",
   "scripts/restore-monitor.ps1",
   "scripts/start-monitor.ps1",
   "scripts/ui-settings.mjs",

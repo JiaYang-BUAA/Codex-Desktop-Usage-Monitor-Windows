@@ -55,13 +55,15 @@ try {
   & {
     $queueExe = Join-Path $startupTestRoot 'codex.exe'
     [IO.File]::WriteAllBytes($queueExe, [byte[]](0, 1))
-    $desktopProcess = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=100; ParentProcessId=1; CommandLine='ChatGPT.exe'}
+    $desktopProcess = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=100; ParentProcessId=1; CommandLine='ChatGPT.exe'; ExecutablePath='C:\desktop\ChatGPT.exe'}
+    $nodeCommand = 'ChatGPT.exe --type=utility --utility-sub-type=node.mojom.NodeService'
+    $nodeHelper = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=101; ParentProcessId=100; CommandLine=$nodeCommand; ExecutablePath=$desktopProcess.ExecutablePath}
     $appServer = [pscustomobject]@{Name='codex.exe'; ProcessId=110; ParentProcessId=100; CommandLine='codex.exe -c feature=true app-server --analytics-default-enabled'; ExecutablePath=$queueExe}
     $otherInstance = [pscustomobject]@{Name='codex.exe'; ProcessId=120; ParentProcessId=200; CommandLine='codex.exe app-server'; ExecutablePath=$queueExe}
     $proxy = [pscustomobject]@{Name='codex.exe'; ProcessId=130; ParentProcessId=100; CommandLine='codex.exe app-server proxy'; ExecutablePath=$queueExe}
     $unrelated = [pscustomobject]@{Name='codex.exe'; ProcessId=140; ParentProcessId=100; CommandLine='codex.exe exec-server app-server'; ExecutablePath=$queueExe}
     $connection = [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=100}
-    $processesFixture = @($desktopProcess, $appServer, $otherInstance, $proxy, $unrelated)
+    $processesFixture = @($desktopProcess, $nodeHelper, $appServer, $otherInstance, $proxy, $unrelated)
     function Get-CimInstance($ClassName, $Filter, $Namespace, $ErrorAction) {
       if ($ClassName -eq 'MSFT_NetTCPConnection') {
         Assert-Startup ($Filter -eq 'LocalPort = 9336 AND State = 2') 'Queue selection must inspect the selected port.'
@@ -76,6 +78,23 @@ try {
       $otherInstance.ParentProcessId = 100
       Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Multiple matching app servers are ambiguous.'
       $otherInstance.ParentProcessId = 200
+      $appServer.ParentProcessId = 101
+      Assert-Startup ((Resolve-CodexUsageDesktopQueueCliPath 9336) -eq $queueExe) 'Select the app-server under this desktop Node utility alongside a direct exec-server.'
+      $otherInstance.ParentProcessId = 100
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A direct and a helper-owned app-server are ambiguous even when they share an executable.'
+      $otherInstance.ParentProcessId = 200
+      foreach ($invalidCommand in @('ChatGPT.exe --type=utility --utility-sub-type=network.mojom.NetworkService',
+                                    'ChatGPT.exe --type=renderer --utility-sub-type=node.mojom.NodeService')) {
+        $nodeHelper.CommandLine = $invalidCommand
+        Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Only Electron Node utilities can host this desktop service.'
+      }
+      $nodeHelper.CommandLine = $nodeCommand
+      $nodeHelper.ExecutablePath = 'C:\other\ChatGPT.exe'
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A similarly named helper from a different installation must be ignored.'
+      $nodeHelper.ExecutablePath = $desktopProcess.ExecutablePath
+      $nodeHelper.ParentProcessId = 200
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A helper owned by another desktop must be ignored.'
+      $nodeHelper.ParentProcessId = 100
       $appServer.ExecutablePath = Join-Path $startupTestRoot 'missing\codex.exe'
       Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A missing desktop CLI must not fall back to another executable.'
       $appServer.ExecutablePath = $queueExe
