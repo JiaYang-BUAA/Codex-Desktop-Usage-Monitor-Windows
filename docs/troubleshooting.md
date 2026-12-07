@@ -51,6 +51,8 @@ Invoke-RestMethod "http://127.0.0.1:$($state.port)/json/list"
 
 ## 3. Codex 更新后监视栏消失或位置异常
 
+如果监视栏盖住 Dot 的消息输入框，先比较 `state.json` 的 `runtimeVersion` 和桌面快捷方式指向的版本。更新快捷方式后，已打开的窗口可能仍在运行旧版监视器。如果当前窗口已开启 CDP，双击新版快捷方式即可在原会话中切换监视器。打开 Dot 时监视栏应消失，切回普通任务后应恢复。
+
 Codex 更新可能改变 Composer DOM。先检查：
 
 - `%LOCALAPPDATA%\CodexUsageMonitor\state.json` 中的 `runtimeVersion`、`port` 和 `injectorPid`。
