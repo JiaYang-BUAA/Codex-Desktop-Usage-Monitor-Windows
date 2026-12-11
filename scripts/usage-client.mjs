@@ -32,6 +32,9 @@ const SESSION_META_MARKER = Buffer.from('"session_meta"', "utf8");
 const CONTEXT_COMPACTED_MARKER = Buffer.from('"type":"compacted"', "utf8");
 const TASK_COMPLETE_MARKER = Buffer.from('"task_complete"', "utf8");
 const TASK_STARTED_MARKER = Buffer.from('"task_started"', "utf8");
+const AGENT_MESSAGE_MARKER = Buffer.from('"AgentMessage"', "utf8");
+// In very short replies a single buffered chunk and protocol tokens dominate the estimate.
+const MIN_ANSWER_SAMPLE_MS = 1000;
 const RESPONSE_ITEM_MARKER = Buffer.from('"response_item"', "utf8");
 const EXECUTION_ACTIVITY_WINDOW_MS = 5 * 60 * 1000;
 const TURN_ABORTED_MARKER = Buffer.from('"turn_aborted"', "utf8");
@@ -286,7 +289,9 @@ function localDateKey(now) {
 }
 
 function readTokenField(value, camelCase, snakeCase) {
-  const number = Number(value?.[camelCase] ?? value?.[snakeCase]);
+  const field = value?.[camelCase] ?? value?.[snakeCase];
+  if (typeof field !== "number" && !(typeof field === "string" && field.trim())) return null;
+  const number = Number(field);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
@@ -427,9 +432,26 @@ export function parseLocalTaskCompleteEvent(line) {
     timestamp,
     turnId,
     durationMs: Number.isSafeInteger(payload?.duration_ms) && payload.duration_ms >= 0 ? payload.duration_ms : null,
+    firstTokenMs: Number.isSafeInteger(payload.time_to_first_token_ms) && payload.time_to_first_token_ms >= 0
+      ? payload.time_to_first_token_ms : null,
+    failed: payload.error != null,
     errorInfo: typeof payload?.error?.codex_error_info === "string" ? payload.error.codex_error_info : null,
     errorMessage: typeof payload?.error?.message === "string" ? payload.error.message : null,
   };
+}
+
+function parseAgentMessageTiming(line) {
+  if (!line.includes('"AgentMessage"') || !line.includes('"item_completed"')) return null;
+  let row;
+  try { row = JSON.parse(line); } catch { return null; }
+  const p = row?.payload;
+  if (row?.type !== "event_msg" || p?.type !== "item_completed"
+    || p.item?.type !== "AgentMessage" || !["commentary", "final_answer"].includes(p.item.phase)) return null;
+  const turnId = normalizeLocalId(p.turn_id);
+  const start = p.started_at_ms, end = p.completed_at_ms;
+  if (!turnId || !Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end < start) return null;
+  // Never retain message content. The outer JSONL timestamp alone cannot measure streaming time.
+  return { threadId: normalizeLocalId(p.thread_id), turnId, timestamp: end, start, final: p.item.phase === "final_answer" };
 }
 
 export function parseLocalTaskStartedEvent(line) {
@@ -490,6 +512,7 @@ export function parseLocalTokenUsageEvent(line, expectedDate = null) {
     inputTokens,
     cachedInputTokens,
     outputTokens: readTokenField(last, "outputTokens", "output_tokens"),
+    reasoningOutputTokens: readTokenField(last, "reasoningOutputTokens", "reasoning_output_tokens"),
     identity: createHash("sha256").update(text).digest("hex").slice(0, 32),
   };
 }
@@ -773,6 +796,7 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
           || line.indexOf(CONTEXT_COMPACTED_MARKER) >= 0
           || line.indexOf(TASK_COMPLETE_MARKER) >= 0
           || line.indexOf(TASK_STARTED_MARKER) >= 0
+          || line.indexOf(AGENT_MESSAGE_MARKER) >= 0
           || line.indexOf(RESPONSE_ITEM_MARKER) >= 0
           || line.indexOf(TURN_ABORTED_MARKER) >= 0) {
           onLine(line.toString("utf8"));
@@ -787,6 +811,45 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
     if (handle !== null) closeSync(handle);
   }
   return appendedBytes;
+}
+
+function liveTurnSpeeds(active, sample, now) {
+  const durationMs = now - active.startAt;
+  const last = sample?.lastUsage;
+  const intervalMs = last ? last.timestamp - (sample.previousUsageAt ?? active.startAt) : 0;
+  const outputTokens = Number.isSafeInteger(sample?.output) && sample.output > 0 ? sample.output : null;
+  // Usage is emitted in batches, not per streamed token. A usage timestamp
+  // without a preceding assistant message only bounds the first-token time.
+  const messageAt = sample?.firstMessageAt;
+  const upperBound = sample?.firstUsageAt != null && (messageAt == null || sample.firstUsageAt < messageAt);
+  const firstAt = upperBound ? sample.firstUsageAt : messageAt;
+  const firstTokenLatencyMs = firstAt >= active.startAt && firstAt <= now ? firstAt - active.startAt : null;
+  return {
+    lastOutputSpeed: intervalMs >= MIN_ANSWER_SAMPLE_MS && last.timestamp <= now
+      && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens
+      ? (last.outputTokens - last.reasoningOutputTokens) * 1000 / intervalMs : null,
+    firstTokenLatencyMs,
+    turnOutputSpeed: outputTokens && durationMs > 0 ? outputTokens * 1000 / durationMs : null,
+    liveSpeed: { durationMs, outputTokens, upperBound, waiting: firstTokenLatencyMs === null },
+  };
+}
+
+function completedTurnSpeeds(completion, answer, turn) {
+  if (!completion || completion.failed) return {};
+  const { firstTokenMs, durationMs } = completion;
+  const sampleMs = answer ? answer.timestamp - answer.start : 0;
+  const last = turn.lastUsage;
+  // An earlier tool request is not a substitute if the final usage event is missing.
+  const missingFinalUsage = answer && (!last || last.timestamp < answer.timestamp);
+  const matched = sampleMs >= MIN_ANSWER_SAMPLE_MS && (durationMs === null || sampleMs <= durationMs)
+    && !missingFinalUsage && turn.previousUsageAt <= answer.start
+    && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens;
+  return {
+    lastOutputSpeed: matched ? (last.outputTokens - last.reasoningOutputTokens) * 1000 / sampleMs : null,
+    firstTokenLatencyMs: durationMs === null || firstTokenMs <= durationMs ? firstTokenMs : null,
+    turnOutputSpeed: !missingFinalUsage && durationMs > 0 && turn.output > 0 && Number.isSafeInteger(turn.output)
+      ? turn.output * 1000 / durationMs : null,
+  };
 }
 
 export class LocalCodexTokenTracker {
@@ -857,6 +920,10 @@ export class LocalCodexTokenTracker {
       executionTimeUpdatedAt: null,
       cacheHitRate: null,
       lastTurnCacheHitRate: null,
+      lastOutputSpeed: null,
+      firstTokenLatencyMs: null,
+      turnOutputSpeed: null,
+      liveSpeed: null,
       contextCompactions: null,
       quotaExceeded: null,
       autoResumeTasks: {},
@@ -933,12 +1000,18 @@ export class LocalCodexTokenTracker {
 
   emit(view) {
     view = { ...view, tokenAccountKey: this.tokenAccountKey ?? null };
+    const sampledAt = view.fetchedAt ?? this.now();
+    let active = view.executionTimeRunning;
     const visibleThreadSignature = JSON.stringify([...this.visibleThreadIds].map((threadId) => {
-      const task = this.getThreadView(threadId, view.fetchedAt ?? this.now());
+      const task = this.getThreadView(threadId, sampledAt);
+      active ||= task.executionTimeRunning;
       // Completed tasks need no update merely because another scan took place.
       if (!task.executionTimeRunning) delete task.executionTimeUpdatedAt;
       return task;
     }));
+    // A model or tool can run for longer than the idle scan threshold without
+    // writing a batch. Keep the active cadence until completion or inactivity.
+    if (active) this.lastActivityAt = sampledAt;
     const unchanged = this.view.status === view.status
       && this.view.tokenAccountKey === view.tokenAccountKey
       && this.view.dailyDate === view.dailyDate
@@ -956,6 +1029,9 @@ export class LocalCodexTokenTracker {
       && (!view.executionTimeRunning || this.view.executionTimeUpdatedAt === view.executionTimeUpdatedAt)
       && this.view.cacheHitRate === view.cacheHitRate
       && this.view.lastTurnCacheHitRate === view.lastTurnCacheHitRate
+      && this.view.lastOutputSpeed === view.lastOutputSpeed
+      && this.view.firstTokenLatencyMs === view.firstTokenLatencyMs
+      && this.view.turnOutputSpeed === view.turnOutputSpeed
       && this.view.contextCompactions === view.contextCompactions
       && this.view.quotaExceeded?.eventId === view.quotaExceeded?.eventId
       && JSON.stringify(this.view.autoResumeTasks) === JSON.stringify(view.autoResumeTasks)
@@ -1061,14 +1137,20 @@ export class LocalCodexTokenTracker {
       ? value.trim().toLowerCase().match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)?.[0] || null
       : null;
     const task = threadId ? this.threadLatest.get(threadId) : null;
-    const tokens = this.taskTokenView(threadId);
+    const { active, ...execution } = this.executionView(threadId, now);
+    const tokens = this.taskTokenView(threadId, active);
+    const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     return {
       currentThreadId: threadId,
       currentTaskTokens: tokens.tokens,
       lastTurnTokens: tokens.lastTokens,
       lastTurnCacheHitRate: tokens.lastCacheRate,
+      lastOutputSpeed: speeds.lastOutputSpeed ?? null,
+      firstTokenLatencyMs: speeds.firstTokenLatencyMs ?? null,
+      turnOutputSpeed: speeds.turnOutputSpeed ?? null,
+      liveSpeed: speeds.liveSpeed ?? null,
       currentStatus: SESSION_STATUS_VALUES.has(task?.currentStatus) ? task.currentStatus : null,
-      ...this.executionView(threadId, now),
+      ...execution,
       cacheHitRate: tokens.cacheRate,
       contextCompactions: task?.contextCompactions ?? (threadId ? 0 : null),
       quotaExceeded: task?.quotaExceeded ?? null,
@@ -1163,8 +1245,8 @@ export class LocalCodexTokenTracker {
     let known = false;
     let estimated = false;
     let incomplete = !turns?.size;
-    let running = false;
-    for (const turn of turns?.values() || []) {
+    let active = null;
+    for (const [id, turn] of turns || []) {
       if (turn.durationMs !== null) {
         total += turn.durationMs;
         known = true;
@@ -1178,7 +1260,7 @@ export class LocalCodexTokenTracker {
         total += duration;
         known = true;
         estimated = true;
-        running ||= live;
+        if (live && (!active || active.startAt < turn.startAt)) active = { id, startAt: turn.startAt };
       } else incomplete = true;
       incomplete ||= turn.incomplete || (!turn.ended && !live) || (turn.ended && duration === 0);
     }
@@ -1186,49 +1268,73 @@ export class LocalCodexTokenTracker {
       executionTimeMs: known && Number.isSafeInteger(total) ? total : null,
       executionTimeEstimated: estimated,
       executionTimeIncomplete: incomplete,
-      executionTimeRunning: running,
+      active,
+      executionTimeRunning: Boolean(active),
       executionTimeUpdatedAt: new Date(now).toISOString(),
     };
   }
 
-  observeTurnCache(state, event, completed = false) {
-    if (completed && event.turnId && state.currentTurnId && event.turnId !== state.currentTurnId) return;
+  observeTurnStats(state, event, kind) {
     const threadId = state.executionThreadId || state.threadId;
-    const turnId = event.turnId || state.currentTurnId;
-    if (!threadId || (state.executionForked && event.timestamp < state.executionSessionTimestamp)) return;
-    const stats = this.turnCacheStats.get(threadId) || { events: new Map(), completions: new Map(), dirty: true };
-    if (completed && turnId) stats.completions.set(turnId, Math.max(stats.completions.get(turnId) || 0, event.timestamp));
-    else if (!completed) stats.events.set(event.identity, { ...event, turnId });
+    const activeTurn = state.executionTurnId || state.currentTurnId;
+    const turnId = event.turnId || activeTurn;
+    if (!threadId || (event.threadId && event.threadId !== threadId)) return;
+    if (state.executionForked && (uuidV7Timestamp(turnId) ?? event.timestamp) < state.executionSessionTimestamp) return;
+    const stats = this.turnCacheStats.get(threadId) || { events: new Map(), messages: new Map(), lastCompletion: null };
+    if (kind === "complete") {
+      if (!turnId || (activeTurn && activeTurn !== turnId) || event.timestamp < stats.lastCompletion?.timestamp) return;
+      const { timestamp, durationMs, firstTokenMs, failed } = event;
+      stats.lastCompletion = { turnId, timestamp, durationMs, firstTokenMs, failed };
+    } else if (kind === "message") {
+      const messages = stats.messages.get(turnId) || { firstAt: event.start };
+      messages.firstAt = Math.min(messages.firstAt, event.start);
+      if (event.final && (!messages.answer || event.timestamp >= messages.answer.timestamp)) messages.answer = event;
+      stats.messages.set(turnId, messages);
+    } else {
+      stats.events.set(event.identity, { ...event, turnId });
+    }
     stats.dirty = true;
     this.turnCacheStats.set(threadId, stats);
   }
 
-  taskTokenView(threadId) {
+  taskTokenView(threadId, active) {
     const stats = this.turnCacheStats.get(threadId);
     if (!stats) return { tokens: null, cacheRate: null, lastTokens: null, lastCacheRate: null };
-    if (!stats.dirty) return stats.view;
+    if (!stats.dirty && stats.activeId === active?.id) return stats.view;
     let previousTotal = null, tokens = 0, input = 0, cached = 0;
-    const turns = new Map();
+    const last = stats.lastCompletion;
+    const live = active ? { output: 0, firstMessageAt: stats.messages.get(active.id)?.firstAt } : null;
+    const turn = { tokens: 0, input: 0, cached: 0, valid: true, output: 0, lastUsage: null, previousUsageAt: 0 };
     for (const event of [...stats.events.values()].sort((a, b) => a.timestamp - b.timestamp)) {
       if (event.totalTokens !== null && event.totalTokens === previousTotal) continue;
       if (event.totalTokens !== null) previousTotal = event.totalTokens;
       tokens += event.tokens;
       if (Number.isSafeInteger(event.inputTokens)) input += event.inputTokens;
       if (Number.isSafeInteger(event.cachedInputTokens)) cached += event.cachedInputTokens;
-      if (!event.turnId || event.timestamp > (stats.completions.get(event.turnId) ?? Infinity)) continue;
-      const turn = turns.get(event.turnId) || { tokens: 0, input: 0, cached: 0, valid: true };
+      if (active && event.turnId === active.id && event.timestamp >= active.startAt) {
+        if (event.outputTokens === null) live.output = null;
+        else if (event.outputTokens > 0) {
+          live.firstUsageAt ??= event.timestamp;
+          live.previousUsageAt = live.lastUsage?.timestamp;
+          live.lastUsage = event;
+          if (live.output !== null) live.output += event.outputTokens;
+        }
+      }
+      if (!last || event.turnId !== last.turnId || event.timestamp > last.timestamp) continue;
       turn.tokens += event.tokens;
+      turn.previousUsageAt = turn.lastUsage?.timestamp ?? 0;
+      turn.lastUsage = event;
+      turn.output = turn.output !== null && event.outputTokens !== null ? turn.output + event.outputTokens : null;
       if (Number.isSafeInteger(event.inputTokens) && Number.isSafeInteger(event.cachedInputTokens)) {
         turn.input += event.inputTokens; turn.cached += event.cachedInputTokens;
       } else turn.valid = false;
-      turns.set(event.turnId, turn);
     }
-    const last = [...stats.completions.entries()].sort((a, b) => b[1] - a[1])[0];
-    const turn = last ? turns.get(last[0]) : null;
     stats.view = { tokens: stats.events.size && Number.isSafeInteger(tokens) ? tokens : null,
       cacheRate: input > 0 ? Math.min(100, 100 * cached / input) : null,
-      lastTokens: last ? (turn?.tokens ?? 0) : null,
-      lastCacheRate: turn?.valid && turn.input > 0 ? Math.min(100, 100 * turn.cached / turn.input) : null };
+      lastTokens: last ? turn.tokens : null,
+      lastCacheRate: turn.valid && turn.input > 0 ? Math.min(100, 100 * turn.cached / turn.input) : null,
+      live, ...completedTurnSpeeds(last, stats.messages.get(last?.turnId)?.answer, turn) };
+    stats.activeId = active?.id;
     stats.dirty = false;
     return stats.view;
   }
@@ -1379,9 +1485,14 @@ export class LocalCodexTokenTracker {
               }
               return;
             }
+            const message = parseAgentMessageTiming(line);
+            if (message) {
+              this.observeTurnStats(state, message, "message");
+              return;
+            }
             const taskComplete = parseLocalTaskCompleteEvent(line);
             if (taskComplete) {
-              this.observeTurnCache(state, taskComplete, true);
+              this.observeTurnStats(state, taskComplete, "complete");
               this.observeExecution(state, taskComplete, "complete");
               const quotaExceeded = parseLocalQuotaExceededEvent(line);
               state.quotaExceeded = quotaExceeded
@@ -1453,7 +1564,7 @@ export class LocalCodexTokenTracker {
             }
             if (event.totalTokens !== null) state.lastTotalTokens = event.totalTokens;
             const delta = totalChanged ? event.tokens : 0;
-            if (totalChanged) this.observeTurnCache(state, event);
+            if (totalChanged) this.observeTurnStats(state, event, "usage");
             if (totalChanged) {
               const nextSessionTokens = (state.sessionTokens ?? 0) + event.tokens;
               if (Number.isSafeInteger(nextSessionTokens)) state.sessionTokens = nextSessionTokens;
@@ -1685,6 +1796,11 @@ export function mergeOfficialLocalUsage(officialView, localView, now = new Date(
     lastTurnTokens: Number.isSafeInteger(localView?.lastTurnTokens) && localView.lastTurnTokens >= 0 ? localView.lastTurnTokens : null,
     lastTurnCacheHitRate: Number.isFinite(localView?.lastTurnCacheHitRate)
       ? Math.max(0, Math.min(100, localView.lastTurnCacheHitRate)) : null,
+    lastOutputSpeed: Number.isFinite(localView?.lastOutputSpeed) && localView.lastOutputSpeed > 0 ? localView.lastOutputSpeed : null,
+    firstTokenLatencyMs: Number.isSafeInteger(localView?.firstTokenLatencyMs) && localView.firstTokenLatencyMs >= 0
+      ? localView.firstTokenLatencyMs : null,
+    turnOutputSpeed: Number.isFinite(localView?.turnOutputSpeed) && localView.turnOutputSpeed > 0 ? localView.turnOutputSpeed : null,
+    liveSpeed: localView?.executionTimeRunning === true ? localView.liveSpeed ?? null : null,
     currentStatus: SESSION_STATUS_VALUES.has(localView?.currentStatus) ? localView.currentStatus : null,
     executionTimeMs: Number.isSafeInteger(localView?.executionTimeMs) && localView.executionTimeMs >= 0 ? localView.executionTimeMs : null,
     executionTimeEstimated: localView?.executionTimeEstimated === true,
@@ -1869,6 +1985,18 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
     ? "--"
     : String(Math.max(0, Math.round(Number(view.contextCompactions))));
   const ready = typeof view?.currentThreadId === "string" && view.currentThreadId.length > 0;
+  const live = ready && view.executionTimeRunning ? view.liveSpeed : null;
+  const timing = live ? {
+    running: true, durationMs: live.durationMs, sampledAt: view.executionTimeUpdatedAt || new Date(now).toISOString(),
+  } : {};
+  const outputSpeed = ready && Number.isFinite(view.lastOutputSpeed) && view.lastOutputSpeed > 0
+    ? `≈${view.lastOutputSpeed.toFixed(1)} tok/s` : "--";
+  const latency = live?.waiting ? `…${(live.durationMs / 1000).toFixed(1)}s`
+    : live?.upperBound ? `≤${(Math.ceil(view.firstTokenLatencyMs / 100) / 10).toFixed(1)}s`
+    : ready && Number.isSafeInteger(view.firstTokenLatencyMs) && view.firstTokenLatencyMs >= 0
+      ? `${live ? "≈" : ""}${(view.firstTokenLatencyMs / 1000).toFixed(1)}s` : "--";
+  const turnSpeed = ready && Number.isFinite(view.turnOutputSpeed) && view.turnOutputSpeed > 0
+    ? `${live ? "≈" : ""}${view.turnOutputSpeed.toFixed(1)} tok/s` : "--";
   return {
     id: "session",
     label: "本会话",
@@ -1908,6 +2036,32 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         value: Number.isFinite(view?.lastTurnCacheHitRate) ? `${Number(view.lastTurnCacheHitRate.toFixed(1))}%` : "--",
         display: `上次缓存 ${Number.isFinite(view?.lastTurnCacheHitRate) ? `${Number(view.lastTurnCacheHitRate.toFixed(1))}%` : "--"}`,
         detail: "最近一次已完成回答的缓存输入 Token / 输入 Token；生成中保留上次完成值。",
+        defaultVisible: false,
+      },
+      {
+        id: "lastOutputSpeed",
+        ...timing,
+        label: "输出速度",
+        value: outputSpeed,
+        display: `速度 ${outputSpeed}`,
+        defaultVisible: false,
+      },
+      {
+        id: "firstTokenLatency",
+        ...timing,
+        waiting: live?.waiting === true,
+        label: "首字延迟",
+        value: latency,
+        display: `首字 ${latency}`,
+        defaultVisible: false,
+      },
+      {
+        id: "turnOutputSpeed",
+        ...timing,
+        outputTokens: live?.outputTokens ?? null,
+        label: "综合速度",
+        value: turnSpeed,
+        display: `均速 ${turnSpeed}`,
         defaultVisible: false,
       },
       {
@@ -2952,7 +3106,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.2" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.3" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

@@ -405,6 +405,8 @@ assert.deepEqual(parseLocalTaskCompleteEvent(JSON.stringify({
   timestamp: quotaObservedAt,
   turnId: "019fb3b1-2638-7bb0-9a90-ec83b5bca0f3",
   durationMs: null,
+  firstTokenMs: null,
+  failed: false,
   errorInfo: null,
   errorMessage: null,
 });
@@ -1361,6 +1363,119 @@ try {
   rmSync(cacheTrackerRoot, { recursive: true, force: true });
 }
 
+const speedRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-speed-test-"));
+try {
+  const base = localNoonTimestamp();
+  const thread = uuidAt(base, 501);
+  const other = uuidAt(base, 502);
+  const first = uuidAt(base, 503);
+  const file = path.join(speedRoot, `rollout-${thread}.jsonl`);
+  const rotated = path.join(speedRoot, `rollout-${thread}_${other}.jsonl`);
+  const append = (target, ...lines) => appendFileSync(target, [...lines, ""].join("\n"));
+  const event = (at, payload) => JSON.stringify({ type: "event_msg", timestamp: new Date(at).toISOString(), payload });
+  const answer = (turn, end, ms, phase = "final_answer", owner = thread) => event(end, {
+    type: "item_completed", turn_id: turn, thread_id: owner, item: { type: "AgentMessage", phase },
+    started_at_ms: end - ms, completed_at_ms: end,
+  });
+  const usage = (at, total, output, reasoning) => event(at, {
+    type: "token_count", info: {
+      total_token_usage: { total_tokens: total },
+      last_token_usage: { total_tokens: 2000, output_tokens: output, reasoning_output_tokens: reasoning },
+    },
+  });
+  const done = (turn, at, duration, latency) => event(at, {
+    type: "task_complete", turn_id: turn, duration_ms: duration, time_to_first_token_ms: latency,
+  });
+  const metrics = (view) => toSessionUsageSource(mergeOfficialLocalUsage(null, view)).metrics
+    .filter(m => ["lastOutputSpeed", "firstTokenLatency", "turnOutputSpeed"].includes(m.id));
+  const speeds = (view) => metrics(view).map(m => m.value);
+  let clock = base + 239_120;
+  const newTracker = () => new LocalCodexTokenTracker({ sessionRoot: speedRoot, counterPath: null, now: () => clock });
+  const tracker = newTracker();
+  const metadata = sessionMeta(base, thread, "openai");
+  const requests = [552, 390, 872, 1160, 720, 424, 379, 286, 548];
+  append(file, metadata, taskStarted(base, first), turnContext(base, first),
+    answer(first, base + 55_400, 1450, "commentary"),
+    ...requests.map((out, n) => usage(base + 60_000 + n * 15_000, (n + 1) * 2000, out, 0)),
+    answer(first, base + 239_119, 20_227));
+  tracker.setCurrentThreadId(thread);
+  const live = await tracker.refresh();
+  assert.deepEqual(speeds(live), ["≈36.5 tok/s", "≈54.0s", "≈22.3 tok/s"]);
+  assert.equal(live.lastTurnTokens, null, "live speed must not finalize answer tokens");
+  assert.equal(metrics(live)[2].outputTokens, 5331);
+  assert.equal(metrics(live)[2].durationMs, 239120);
+  assert.ok(metrics(live).every(m => m.running && m.sampledAt === new Date(clock).toISOString()));
+  clock = base + 240_000;
+  append(rotated, metadata, turnContext(base, first), usage(base + 180_010, 18_000, 548, 0),
+    usage(base + 239_127, 20_000, 908, 100), usage(base + 239_128, 20_000, 908, 100),
+    done(first, base + 239_176, 239_176, 55_383));
+  const completed = await tracker.refresh();
+  const expected = ["≈39.9 tok/s", "55.4s", "26.1 tok/s"];
+  assert.deepEqual(speeds(completed), expected);
+  assert.equal(completed.liveSpeed, null);
+  assert.ok(metrics(completed).every(m => !m.running));
+  assert.ok(metrics(completed).every(m => m.defaultVisible === false));
+  assert.equal(completed.lastOutputSpeed, 808_000 / 20_227);
+  assert.equal(completed.turnOutputSpeed, 6_239_000 / 239_176);
+  assert.equal(completed.firstTokenLatencyMs, 55_383);
+  assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
+  const restored = newTracker();
+  restored.setCurrentThreadId(thread);
+  assert.deepEqual(speeds(await restored.refresh()), expected, "rotated logs restore without double counting");
+  const next = uuidAt(base + 250_000, 504);
+  clock = base + 251_200;
+  append(file, taskStarted(base + 250_000, next));
+  const waiting = await tracker.refresh();
+  assert.deepEqual(speeds(waiting), ["--", "…1.2s", "--"], "clear previous speeds as soon as a new task starts");
+  assert.equal(metrics(waiting)[1].waiting, true);
+  assert.equal(waiting.lastTurnTokens, completed.lastTurnTokens);
+  clock = base + 255_000;
+  append(file, usage(base + 254_000, 22_000, 180, 20), usage(base + 254_100, 22_000, 180, 20));
+  assert.deepEqual(speeds(await tracker.refresh()), ["≈40.0 tok/s", "≤4.0s", "≈36.0 tok/s"]);
+  clock += 1000;
+  assert.deepEqual(speeds(await tracker.refresh()), ["≈40.0 tok/s", "≤4.0s", "≈30.0 tok/s"],
+    "time advances without recounting the last output batch");
+  append(file, answer(next, base + 256_000, 1500, "commentary"), usage(base + 257_000, 24_000, 90, 15));
+  clock = base + 259_000;
+  assert.deepEqual(speeds(await tracker.refresh()), ["≈25.0 tok/s", "≤4.0s", "≈30.0 tok/s"],
+    "a late progress message cannot become the first token of an earlier tool call");
+  assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
+  assert.deepEqual(speeds(tracker.getThreadView(thread, clock + 301_000)), expected, "a stale task stops ticking");
+  append(file, turnAborted(base + 259_000, next));
+  assert.deepEqual(speeds(await tracker.refresh()), expected, "interruption does not replace a completed answer");
+  clock = base + 500_000;
+  const verify = async (n, records, expected) => {
+    const start = base + 260_000 + n * 10_000, turn = uuidAt(start, n);
+    append(file, taskStarted(start, turn), ...records(turn, start + 5000, 24_000 + n * 4000));
+    assert.deepEqual(speeds(await tracker.refresh()), expected);
+  };
+  await verify(1, (id, end, total) => [
+    answer(id, end - 5, 130), usage(end - 2, total, 50, 0), done(id, end, 5000, 4820),
+  ], ["--", "4.8s", "10.0 tok/s"]);
+  await verify(2, (id, end, total) => [
+    answer(id, end - 5, 2000, "commentary"), answer(id, end - 5, 2000, "final_answer", other),
+    usage(end - 2, total, 50, 5), done(id, end, 5000, 6000),
+  ], ["--", "--", "10.0 tok/s"]);
+  await verify(3, (id, end, total) => [
+    answer(id, end - 5, 2000), usage(end - 2, total, 50, null), done(id, end, 5000, 0),
+  ], ["--", "0.0s", "10.0 tok/s"]);
+  await verify(4, (id, end, total) => [
+    usage(end - 4000, total - 2000, null, 0), answer(id, end - 5, 2000),
+    usage(end - 2, total, 50, 0), done(id, end, 5000, 1000),
+  ], ["≈25.0 tok/s", "1.0s", "--"]);
+  await verify(5, (id, end, total) => [
+    usage(end - 4000, total, 50, 5), answer(id, end - 5, 2000), taskComplete(end, id, null, 5000),
+  ], ["--", "--", "--"]);
+  await verify(6, (id, end, total) => [
+    answer(id, end - 5, 2000), usage(end - 2, total, 50, 5), taskComplete(end, id, { message: "failed" }, 5000),
+  ], ["--", "--", "--"]);
+  await verify(7, (id, end, total) => [
+    answer(id, end - 5, 1000), usage(end - 2, total, 50, 5), taskComplete(end, id),
+  ], ["≈45.0 tok/s", "--", "--"]);
+} finally {
+  rmSync(speedRoot, { recursive: true, force: true });
+}
+
 const lifetimeTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-official-lifetime-test-"));
 try {
   const sessionRoot = path.join(lifetimeTrackerRoot, "sessions");
@@ -1592,7 +1707,8 @@ const noOfficialWindows = toOfficialUsageSource({ ...view, windows: [] }, now.ge
 assert.equal(noOfficialWindows.metrics.find((item) => item.id === "primaryReset").value, "--");
 const noSessionUsage = toSessionUsageSource({ ...view, currentThreadId: null, currentStatus: null, currentTaskTokens: null, lastTurnTokens: null, cacheHitRate: null, contextCompactions: null }, now.getTime());
 assert.equal(noSessionUsage.status, "unavailable");
-assert.deepEqual(noSessionUsage.metrics.map((item) => item.value), ["--", "--", "--", "--", "--", "--", "--"]);
+assert.equal(noSessionUsage.metrics.length, 10);
+assert.ok(noSessionUsage.metrics.every(item => item.value === "--"));
 
 const cctq = normalizeCctqUsageView({
   data: { total_granted: 7500000, total_used: 2500000, unlimited_quota: false, expires_at: 0 },
