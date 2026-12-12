@@ -1962,7 +1962,16 @@
       ensure();
     }, PLACEMENT_DEBOUNCE_MS);
   };
-  const observer = new MutationObserver(scheduleEnsure);
+  const observer = new MutationObserver((records) => {
+    // The portal lives in document.body, so it stays visible when a task page
+    // is hidden. Recheck its anchor before the new page paints.
+    if ((preferredComposer && !preferredComposer.isConnected) || records.some(({ attributeName }) =>
+      attributeName === "data-app-shell-active-page" || attributeName === "data-tab-id")) {
+      ensure();
+    } else {
+      scheduleEnsure();
+    }
+  });
   const observerTarget = document.documentElement || document;
   observer.observe(observerTarget, {
     childList: true, subtree: true, attributes: true,

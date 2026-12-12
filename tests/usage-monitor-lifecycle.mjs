@@ -947,6 +947,18 @@ try {
   window.document.body.prepend(dotSide);
   assert.ok(window.__CODEX_USAGE_MONITOR_STATE__.ensure(), 'a Dot side composer must not hide the main monitor');
   assert.ok(wrapper.contains(placementModule.findPlacement('codex-usage-monitor').composer));
+  // The desktop retains the task DOM when navigating into Dot. Its body-level
+  // monitor must follow the active page before the browser paints the Dot input.
+  wrapper.setAttribute('data-composer-placement', 'thread');
+  wrapper.setAttribute('data-app-shell-active-page', 'false');
+  dotSide.setAttribute('data-app-shell-active-page', 'true');
+  await Promise.resolve();
+  assert.equal(window.document.getElementById('codex-usage-monitor'), null, 'switching to Dot must remove the old portal before paint');
+  wrapper.setAttribute('data-app-shell-active-page', 'true');
+  dotSide.setAttribute('data-app-shell-active-page', 'false');
+  await Promise.resolve();
+  assert.ok(window.document.getElementById('codex-usage-monitor'), 'switching back restores the active task monitor');
+  wrapper.removeAttribute('data-composer-placement');
   dotSide.remove();
   assert.equal(JSON.stringify(window.__CODEX_USAGE_MONITOR_STATE__.getSettings()), savedModeSettings);
 
