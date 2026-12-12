@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
+import { createDesktopRecovery } from "./desktop-recovery.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "./auto-resume.mjs";
 import { createDesktopResumeSender, resolveDesktopQueueCli } from "./desktop-request.mjs";
 import { isMainCodexRendererTarget, syncWindowThread } from "./current-thread.mjs";
@@ -571,6 +572,7 @@ async function runWatch(options) {
   const settingsStore = await createUiSettingsStore();
   const autoResumeStore = await createAutoResumeStateStore();
   const autoUpdater = createAutoUpdater({ root, port: options.port, settingsStore });
+  const recovery = createDesktopRecovery(options.port);
   let usageClient = null;
   let latestBaseUsage = null;
   let stopping = false;
@@ -702,6 +704,7 @@ async function runWatch(options) {
       const monitorTargets = targets.filter(isMonitorTarget);
       const endpointLoss = nextEndpointLoss(targetsMissingSince, reachable, Date.now());
       targetsMissingSince = endpointLoss.missingSince;
+      recovery.observe(targetsMissingSince, sessions.size);
       if (endpointLoss.shouldExit) {
         console.log(`[usage-monitor] Codex endpoint unreachable for ${TARGET_ABSENCE_EXIT_MS} ms; exiting`);
         break;

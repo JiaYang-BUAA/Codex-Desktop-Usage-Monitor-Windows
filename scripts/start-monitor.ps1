@@ -79,6 +79,7 @@ if (-not $Replace) {
     $liveCandidate = Get-CodexUsageInjectorById $candidate.ProcessId
     if (-not $liveCandidate -or $liveCandidate.InjectorPath -ne $currentInjectorPath -or $liveCandidate.Port -ne $Port) { continue }
     if ($candidateVerified) {
+      $state | Add-Member -NotePropertyName desktop -NotePropertyValue (Get-CodexUsageUpdateIdentity $Port) -Force
       $state | Add-Member -NotePropertyName startupPhase -NotePropertyValue 'ready' -Force
       $state | Add-Member -NotePropertyName startupVerifiedAt -NotePropertyValue (Get-Date).ToString('o') -Force
       Write-CodexUsageState $state
@@ -124,6 +125,7 @@ try {
   Write-CodexUsageState ([ordered]@{
     schemaVersion = 2
     runtimeVersion = $CodexUsageVersion
+    desktop = Get-CodexUsageUpdateIdentity $Port
     port = $Port
     injectorPid = $daemon.Id
     injectorPath = $currentInjectorPath

@@ -51,6 +51,12 @@ Invoke-RestMethod "http://127.0.0.1:$($state.port)/json/list"
 
 ## 3. Codex 更新后监视栏消失或位置异常
 
+从监视器快捷方式启动后，点击 Codex 内部的「更新并重启」即可。原端口恢复后，监视器可以直接重新连接。额外的恢复流程仅适用于 Windows 打包版，要求旧进程退出前留下本次按钮更新的交接记录，且系统已注册同一应用的更高版本。监视器最多等待到交接后的第 150 秒，不会因普通退出而重新打开 Codex。
+
+若新版还没启动，监视器会尝试带端口启动它。若新版已启动且端口改变，监视器会重新定位端口。若新版没有打开端口，监视器只会对刚启动且身份明确的单个主进程请求一次正常关窗，并在确认退出后重新打开。额外重开前有 8 秒可取消提示。任务库显示近期任务仍在运行、更新后已有新任务、队列中有消息或状态无法确认时，监视器会跳过这次重开。它不会强制结束 Codex。
+
+可在 `%LOCALAPPDATA%\CodexUsageMonitor\desktop-recovery.log` 查看恢复结果。`launched` 和 `reconnected` 表示已启动或已尝试重连，请结合 `state.json` 的 `startupPhase` 确认连接。`busy-or-unknown`、`cancelled`、`quit-timeout` 分别表示任务忙或无法确认、用户取消、正常关窗后未退出。若恢复跳过且监视栏未显示，等任务结束后正常退出 Codex，再使用监视器快捷方式。
+
 Codex 更新可能改变 Composer DOM。先检查：
 
 - `%LOCALAPPDATA%\CodexUsageMonitor\state.json` 中的 `runtimeVersion`、`port` 和 `injectorPid`。

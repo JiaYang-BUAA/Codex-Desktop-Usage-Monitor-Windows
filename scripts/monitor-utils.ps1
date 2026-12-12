@@ -972,12 +972,26 @@ function Resolve-CodexUsageCdpPort {
   return 0
 }
 
+function Get-CodexUsageUpdateIdentity([int]$Port) {
+  # Bind a later update handoff to the desktop that owned this monitor.
+  try {
+    $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction Stop | Where-Object {
+      $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' -and
+      $_.CommandLine -match "(?:^|\s)--remote-debugging-port(?:=|\s+)$Port(?:\s|$)"
+    })
+    if ($apps.Count -eq 1 -and $apps[0].ExecutablePath -match '\\WindowsApps\\OpenAI\.Codex_(\d+\.\d+\.\d+\.\d+)_[^\\]+__2p2nqsd0c76g0\\app\\ChatGPT\.exe$') {
+      return @{ processId = [int]$apps[0].ProcessId; version = $Matches[1] }
+    }
+  } catch { return $null }
+}
+
 function Start-CodexUsagePackagedCodex {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory = $true)]
     [ValidateRange(1024, 65535)]
-    [int]$Port
+    [int]$Port,
+    $Package = $null
   )
   $arguments = @(
     "--remote-debugging-port=$Port",
@@ -985,12 +999,11 @@ function Start-CodexUsagePackagedCodex {
     "--remote-allow-origins=http://127.0.0.1:$Port"
   )
   $desktopPath = $null
-  $package = $null
   if ($env:CODEX_USAGE_DESKTOP_PATH) {
     $desktopPath = [IO.Path]::GetFullPath($env:CODEX_USAGE_DESKTOP_PATH)
     if (-not (Test-Path -LiteralPath $desktopPath -PathType Leaf)) { throw "CODEX_USAGE_DESKTOP_PATH 不存在：$desktopPath" }
   } else {
-    $package = Get-CodexUsageAppPackage
+    if (-not $package) { $package = Get-CodexUsageAppPackage }
     if (-not $package) { $desktopPath = Resolve-CodexUsageNonStoreDesktopPath }
   }
   if ($desktopPath) {

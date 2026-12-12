@@ -1,9 +1,70 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createDesktopRecovery, desktopIdle, handoffTime, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
 import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
 import { syncWindowThread } from "../scripts/current-thread.mjs";
 
 const now = Date.now();
+{
+  const local = await fs.mkdtemp(path.join(os.tmpdir(), "monitor-recovery-"));
+  try {
+    const time = new Date(now).toISOString();
+    const family = "OpenAI.Codex_2p2nqsd0c76g0";
+    const desktop = { version: "26.1.2.3", processId: 456 };
+    const event = time + " info [windows-updater] Windows update attempt family=" + family +
+      " from=" + desktop.version + " handoffAtMs=" + now + " outcome=handoff source=store trigger=user";
+    for (const invalid of ["quit", event.replace("handoff ", "accepted "), event.replace("trigger=user", "trigger=background"),
+        event.replace(time, new Date(now+60000).toISOString()), event.replace(family,"Other")]) {
+      assert.equal(handoffTime(invalid, now, desktop.version), null);
+    }
+    assert.equal(handoffTime(event, now + 70000, desktop.version), null);
+    const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...time.slice(0,10).split("-"));
+    await fs.mkdir(logs, {recursive:true});
+    await fs.writeFile(path.join(logs, "codex-desktop-fixture-456-t0-i1-000000-0.log"), "x".repeat(70000) + "\n" + event);
+    assert.equal(await recentHandoff(local, {...desktop, processId: 123}, now), null);
+    assert.equal(await recentHandoff(local, desktop, now), now);
+    const state = path.join(local, "CodexUsageMonitor");
+    await fs.mkdir(state);
+    await fs.writeFile(path.join(state,"state.json"), JSON.stringify({injectorPid:process.pid, desktop, port:9335}));
+    const launches = [];
+    let clock = now + 5000;
+    const recovery = createDesktopRecovery(9335,{local,now:()=>clock,
+      spawnImpl: (_,args) => { launches.push(args); return {on(){},unref(){}}; }});
+    await recovery.observe(now,0);
+    await recovery.observe(null,1);
+    await recovery.observe(now,1);
+    await recovery.observe(now+4000,0);
+    assert.equal(launches.length,0,"no recovery on cold start, a live socket or brief disconnect");
+    await recovery.observe(now,0);
+    clock += 10000;
+    await recovery.observe(now,0);
+    await recovery.observe(null,1);
+    await recovery.observe(now+3000,0);
+    assert.equal(launches.length,1,"a single handoff must never trigger a restart loop");
+    assert.equal(launches[0].at(-3), String(now));
+    assert.equal(await desktopIdle(local,now),false,"unknown activity is not idle");
+    const sqlite = await import("node:sqlite").catch(()=>null);
+    if (sqlite) {
+      const history = new sqlite.DatabaseSync(path.join(local,"thread_history_1.sqlite"));
+      const queue = new sqlite.DatabaseSync(path.join(local,"queue_1.sqlite"));
+      try {
+        history.exec("CREATE TABLE thread_turns (started_at INTEGER,status TEXT); INSERT INTO thread_turns VALUES(1,'inProgress'),(2,'completed')");
+        queue.exec("CREATE TABLE queued_items (id INTEGER)");
+        assert.equal(await desktopIdle(local,now),true);
+        queue.exec("INSERT INTO queued_items VALUES (1)");
+        assert.equal(await desktopIdle(local,now),false);
+        queue.exec("DELETE FROM queued_items");
+        history.prepare("INSERT INTO thread_turns VALUES (?, 'inProgress')").run(Math.floor(now/1000)-10);
+        assert.equal(await desktopIdle(local,now),false);
+        history.prepare("UPDATE thread_turns SET status='completed',started_at=?").run(Math.floor(now/1000)+3);
+        assert.equal(await desktopIdle(local,now),false,"user activity after launch blocks restart");
+      } finally { history.close(); queue.close(); }
+    }
+  } finally { await fs.rm(local,{recursive:true,force:true}); }
+}
 const document = { getElementById: () => ({ shadowRoot: {} }) };
 const window = { __CODEX_USAGE_MONITOR_STATE__: { usage: { currentThreadId: "preserve-me" } } };
 const context = vm.createContext({ window, document });

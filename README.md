@@ -33,6 +33,8 @@
 2. 安装完成后，**正常退出 Codex**。
 3. 从桌面的 **Codex Usage Monitor** 快捷方式重新打开。它会一起启动 Codex 和监视器；从原生 Codex 图标启动不会开启监视端口。
 
+**在 Codex 内点击「更新并重启」后**，监视器会尝试恢复连接。Windows 打包版已切换到新版、但新窗口没有监视端口时，监视器会检查任务和待发消息。确认空闲后会显示 8 秒提示，可点「取消」阻止额外重开。普通退出不会触发恢复。[查看恢复条件](docs/troubleshooting.md#3-codex-更新后监视栏消失或位置异常)
+
 只看官方订阅和会话用量，**不需要 API Key**。支持 Windows 10/11、Microsoft Store 和非 Store 版 Codex；需要 Node.js 22+，推荐 PowerShell 7。
 
 ## 把常看的数字留在输入框旁
@@ -67,7 +69,7 @@
 
 - [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
 - [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.5 减少启动时的重复读盘和面板重绘，修复周额度更新遗漏与历史图表刷新问题。可在设置中开启自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+- v3.3.6 支持在 Codex 内点击「更新并重启」后自动恢复监视栏。可在设置中开启监视器自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 
 <details>
 <summary>手动安装、API 配置与技术细节</summary>
