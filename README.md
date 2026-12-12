@@ -67,7 +67,7 @@
 
 - [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
 - [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.4 减少后台扫描和图表传输开销，修复多窗口刷新和额度续跑问题。可在设置中开启自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+- v3.3.5 减少启动时的重复读盘和面板重绘，修复周额度更新遗漏与历史图表刷新问题。可在设置中开启自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 
 <details>
 <summary>手动安装、API 配置与技术细节</summary>

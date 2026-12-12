@@ -1268,7 +1268,8 @@
     return errors;
   };
 
-  const render = (host, value, forceColumns = false, { officialReset, threadChanged } = {}) => {
+  const columnSnapshots = new WeakMap();
+  const render = (host, value, forceColumns = false, { refresh, threadChanged } = {}) => {
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
     const settings = loadSettings();
@@ -1377,10 +1378,12 @@
     const summaryRoot = shadow.querySelector(".usage-summary-items");
     if (summaryRoot) {
       const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
-      summaryRoot.replaceChildren(...items.map(({ source, metric }) => {
-        const item = document.createElement("span");
-        item.className = "usage-summary-item";
-        if (metric.id === "autoResume") {
+      const reusable = refresh && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
+        summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
+      const renderedItems = items.map(({ source, metric }, index) => {
+        const item = reusable ? summaryRoot.children[index] : document.createElement("span");
+        if (!reusable) item.className = "usage-summary-item";
+        if (!reusable && metric.id === "autoResume") {
           item.classList.add("usage-summary-auto-resume");
           if (!settings.minimalMode) item.append(document.createTextNode(t.compact("autoResume", metric.label)));
           const toggle = document.createElement("label");
@@ -1390,28 +1393,35 @@
           toggleInput.type = "checkbox";
           toggleInput.dataset.setting = "autoResume";
           toggleInput.dataset.summarySetting = "autoResume";
-          toggleInput.checked = currentAutoResume.enabled;
-          toggleInput.disabled = !usage.currentThreadId;
           toggleInput.setAttribute("aria-label", t("autoResume"));
           const track = document.createElement("span");
           track.className = "usage-toggle-track";
           track.setAttribute("aria-hidden", "true");
           toggle.append(toggleInput, track);
           item.append(toggle);
-        } else item.textContent = summaryDisplay(metric, settings.minimalMode, host.dataset.density);
+        }
+        if (metric.id === "autoResume") {
+          const toggleInput = item.querySelector("input");
+          toggleInput.checked = currentAutoResume.enabled;
+          toggleInput.disabled = !usage.currentThreadId;
+        } else setText(item, summaryDisplay(metric, settings.minimalMode, host.dataset.density));
         if (source) {
-          item.dataset.source = source.id;
-          item.dataset.metric = metric.id;
-          item.title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
+          if (!reusable) {
+            item.dataset.source = source.id;
+            item.dataset.metric = metric.id;
+          }
+          const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
+          if (item.title !== title) item.title = title;
         }
         return item;
-      }));
+      });
+      if (!reusable) summaryRoot.replaceChildren(...renderedItems);
     }
     shadow.querySelector(".usage-summary")?.setAttribute("aria-label", t("displayedItems", { count: selected.length }));
     shadow.querySelector(".usage-popover")?.setAttribute("aria-label", t("displaySettings"));
     const columns = shadow.querySelector(".usage-columns");
     const editing = shadow.activeElement?.closest?.(".usage-config-form,.usage-auto-resume-field");
-    if (columns && (forceColumns || !editing || officialReset || threadChanged)) {
+    if (columns && (forceColumns || !editing || refresh)) {
       const visibleSources = sources.filter((source) => {
         if (["api-account", "api-key"].includes(source.accountType)) return settings.showApiColumns;
         if (source.accountType === "forecast") return settings.showResetForecast;
@@ -1422,12 +1432,24 @@
       host.dataset.columnCount = String(visibleSources.length);
       columns.style.setProperty("--usage-column-count", String(visibleSources.length));
       const selectedKeys = new Set(selected.map((item) => `${item.source.id}:${item.metric.id}`));
-      // A focused input can outlive the active thread. Retire that thread's
-      // controls without disturbing a draft in an unrelated API form.
-      const partial = editing && !forceColumns;
-      const refreshed = visibleSources.filter(source => !partial
-        || (officialReset && source.id === "official") || (threadChanged && source.id === "session")).map((source) => {
+      // Keep other columns live while the user types. Ordinary usage refreshes
+      // should not remove unrelated controls or restart their hover timers.
+      const partial = refresh && !settingsChanged && columns.children.length === visibleSources.length &&
+        visibleSources.every((source, index) => columns.children[index].dataset.source === source.id);
+      const refreshed = visibleSources.map((source, index) => {
+        const previous = columns.children[index];
+        if (partial && editing && previous.contains(editing) && !(threadChanged && source.id === "session")) {
+          columnSnapshots.delete(previous);
+          return null;
+        }
+        const snapshot = JSON.stringify([
+          source.label, source.status, source.error, source.latestActivity, source.resetMethod, source.accountType,
+          source.metrics.map(metric => [metric.id, metric.label, metric.value, metric.resetsAt, metric.running, metric.detail]),
+          source.id === "session" ? [usage.currentThreadId, usage.autoResume] : null, [...selectedKeys],
+        ]);
+        if (partial && columnSnapshots.get(previous) === snapshot) return null;
         const column = document.createElement("section");
+        columnSnapshots.set(column, snapshot);
         column.className = "usage-column";
         column.dataset.status = source.status;
         column.dataset.source = source.id;
@@ -1694,7 +1716,7 @@
         return column;
       });
       if (partial) {
-        for (const column of refreshed) columns.querySelector(`.usage-column[data-source="${column.dataset.source}"]`)?.replaceWith(column);
+        refreshed.forEach((column, index) => { if (column) columns.children[index].replaceWith(column); });
       } else columns.replaceChildren(...refreshed);
     }
     updateCountdowns(host, usage);
@@ -2040,11 +2062,10 @@
     updateUsage(value) {
       const usage = preserveMetricsWhileLoading(this.usage, normalizeUsage(value));
       const threadChanged = this.usage.currentThreadId !== usage.currentThreadId;
-      const officialReset = usage.sources.official.status === "loading" && usage.sources.official.fetchedAt === null;
       this.usage = usage;
       window[USAGE_KEY] = usage;
       const host = ensure();
-      if (host) render(host, usage, false, { officialReset, threadChanged });
+      if (host) render(host, usage, false, { refresh: true, threadChanged });
       return true;
     },
     configurationResult(requestId, result) {

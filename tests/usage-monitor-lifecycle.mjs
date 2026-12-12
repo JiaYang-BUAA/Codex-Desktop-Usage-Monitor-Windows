@@ -620,6 +620,18 @@ try {
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
   assert.equal(host.shadowRoot.activeElement, focusedApiInput, "switching threads preserves the unrelated API editor");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
+  const changedQuota = structuredClone(usage);
+  changedQuota.sources.official.metrics[0].value = "63%";
+  const compactQuota = host.shadowRoot.querySelector('.usage-summary-item[data-metric="primaryRemaining"]');
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(changedQuota);
+  assert.match(host.shadowRoot.querySelector('.usage-column[data-source="official"]').textContent, /63%/,
+    "typing in the API form must not freeze the official quota in the expanded panel");
+  assert.equal(host.shadowRoot.activeElement, focusedApiInput);
+  assert.equal(host.shadowRoot.querySelector('.usage-summary-item[data-metric="primaryRemaining"]'), compactQuota,
+    "a data update must keep the collapsed hover target mounted");
+  assert.match(compactQuota.title, /63%/);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
+  assert.match(compactQuota.title, /75%/);
   host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, true);
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
@@ -669,6 +681,14 @@ try {
 
   const stableInput = host.shadowRoot.querySelector('[data-source="api-account"][data-metric="totalTokens"]');
   stableInput.focus();
+  const initialColumns = [...host.shadowRoot.querySelectorAll(".usage-column")];
+  const refreshedSession = structuredClone(usage);
+  refreshedSession.sources.session.metrics.find(metric => metric.id === "currentTaskTokens").value = "3900万";
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(refreshedSession);
+  assert.equal(host.shadowRoot.activeElement, stableInput, "a session update keeps keyboard focus in an unchanged column");
+  assert.match(host.shadowRoot.querySelector('.usage-column[data-source="session"]').textContent, /3900万/);
+  assert.ok(initialColumns.slice(1).every(column => column.isConnected), "only the changed column should be rebuilt");
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
   await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(host.shadowRoot.querySelector('[data-source="api-account"][data-metric="totalTokens"]'), stableInput);
   stableInput.blur();
@@ -1258,8 +1278,7 @@ try {
     delete window.__CODEX_USAGE_MONITOR_BACKEND__;
     delete window.__CODEX_USAGE_MONITOR_PERSISTED_SETTINGS__;
   }
-  // History is narrower than the five-column panel. Refreshes also replace its
-  // entry button, so neither positioning nor focus may keep those old nodes.
+  // A new official sample can replace the history entry while its chart is open.
   window.localStorage.clear();
   window.document.getElementById("composer-wrapper").innerHTML = composerMarkup();
   const historyNow = new Date(2026, 9, 13, 12).getTime();
@@ -1321,7 +1340,9 @@ try {
     const originalBack = shadow.querySelector('[data-history-close]');
     monitor.updateUsage(historyUsage);
     assert.equal(shadow.querySelector('[data-history-close]'), originalBack, 'unchanged history should retain its chart DOM');
-    assert.equal(originalEntry.isConnected, false, 'ordinary refresh replaces the column entry button');
+    assert.equal(originalEntry.isConnected, true, 'unchanged quota should retain the column entry button');
+    monitor.updateUsage({ ...historyUsage, todayTokens: 999000 });
+    assert.equal(originalEntry.isConnected, false, 'a changed quota column replaces its entry button');
     originalBack.click();
     assert.equal(shadow.activeElement, shadow.querySelector('[data-history-open]'), 'Back focuses the live entry button after refresh');
     for (const viewport of [1280, 1024, 480, 320]) {

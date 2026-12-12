@@ -287,10 +287,28 @@ async function readConfigurationSummary() {
   return summary;
 }
 
+// Each window has one transfer in flight. While waiting for its acknowledgement
+// a newer snapshot supersedes earlier ones, including their reinjection fallback.
+export async function sendUsage(session, value) {
+  const request = Symbol();
+  session.latestUsageRequest = request;
+  if (session.sendingUsage) {
+    await session.sendingUsage.catch(() => {});
+    if (session.latestUsageRequest !== request) return true;
+  }
+  session.sendingUsage = transmitUsage(session, value, request);
+  try {
+    const updated = await session.sendingUsage;
+    return session.latestUsageRequest !== request || updated;
+  } finally {
+    session.sendingUsage = null;
+  }
+}
+
 // UsageHistory.snapshot() returns the same immutable object until a chart
 // changes. Only reuse it after this renderer acknowledged a full transfer.
 let historySequence = 0;
-export async function sendUsage(session, value) {
+async function transmitUsage(session, value, request) {
   const history = value.usageHistory;
   const cache = session.historyCache;
   if (history && cache?.snapshot === history) {
@@ -302,10 +320,10 @@ export async function sendUsage(session, value) {
     })()`);
     if (result !== null) return result;
     // A reload lost the renderer cache. Never replay an old update over a newer one.
-    if (session.historyCache !== cache) return true;
+    if (session.latestUsageRequest !== request) return true;
   }
   const key = `${process.pid}:${++historySequence}`;
-  session.historyCache = { key };
+  session.historyCache = null;
   const updated = await session.evaluate(`(() => {
     const state = window[${JSON.stringify(STATE_KEY)}];
     if (typeof state?.updateUsage !== "function") return false;
@@ -313,7 +331,7 @@ export async function sendUsage(session, value) {
     if (result) state.historyKey = ${JSON.stringify(key)};
     return result;
   })()`);
-  if (updated && session.historyCache.key === key) session.historyCache.snapshot = history;
+  if (updated && history) session.historyCache = { key, snapshot: history };
   return updated;
 }
 

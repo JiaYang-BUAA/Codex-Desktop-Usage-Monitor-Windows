@@ -23,6 +23,8 @@ import {
 
 const DEFAULT_REFRESH_MS = 60000;
 const LOCAL_TOKEN_COUNTER_SCHEMA_VERSION = 8;
+// Large or long-offline sessions fall back to replaying logs on provider resolution.
+const MAX_UNCLASSIFIED_EVENTS = 32768;
 const LOCAL_TOKEN_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"', "utf8");
 const TURN_CONTEXT_MARKER = Buffer.from('"turn_context"', "utf8");
@@ -261,7 +263,7 @@ function normalizeWindow(window, snapshot, position) {
   const usedPercent = clampPercent(window.usedPercent);
   if (usedPercent === null) return null;
   const duration = Number.isFinite(Number(window.windowDurationMins)) ? Number(window.windowDurationMins) : null;
-  const resetsAt = Number.isFinite(Number(window.resetsAt)) ? Number(window.resetsAt) : null;
+  const resetsAt = readTokenField(window, "resetsAt") || null;
   return {
     label: labelWindow(duration),
     remainingPercent: 100 - usedPercent,
@@ -287,7 +289,7 @@ function localDateKey(now) {
   return `${year}-${month}-${day}`;
 }
 
-function readTokenField(value, camelCase, snakeCase) {
+function readTokenField(value, camelCase, snakeCase = camelCase) {
   const field = value?.[camelCase] ?? value?.[snakeCase];
   if (typeof field !== "number" && !(typeof field === "string" && field.trim())) return null;
   const number = Number(field);
@@ -946,6 +948,7 @@ export class LocalCodexTokenTracker {
 
   resetDate(now) {
     this.dailyDate = localDateKey(now);
+    this.unclassified = this.classificationReady ? null : [];
     const saved = loadLocalTokenCounter(this.counterPath, this.dailyDate);
     this.tokenAccountKey = saved.tokenAccountKey ?? null;
     this.todayTokens = saved.todayTokens;
@@ -1189,6 +1192,41 @@ export class LocalCodexTokenTracker {
     return tasks;
   }
 
+  recordProviderUsage(event, identity, modelProvider, delta) {
+    const officialUsage = delta > 0 && this.officialModelProviders.has(modelProvider);
+    if (officialUsage) this.history?.recordToken(event, identity);
+    if (officialUsage
+      && Number.isSafeInteger(this.officialLifetimeTokens)
+      && Number.isFinite(this.officialLifetimeCheckpointAt)
+      && event.timestamp > this.officialLifetimeCheckpointAt
+      && !this.officialLifetimeSeenEvents.has(identity)) {
+      const nextPendingTokens = this.officialLifetimePendingTokens + delta;
+      if (Number.isSafeInteger(nextPendingTokens)) {
+        this.officialLifetimePendingTokens = nextPendingTokens;
+        this.officialLifetimeSeenEvents.add(identity);
+        this.counterDirty = true;
+      }
+    }
+    if (officialUsage
+      && Number.isSafeInteger(this.officialLast7DaysTokens)
+      && Number.isFinite(this.officialLast7DaysCheckpointAt)
+      && event.timestamp > this.officialLast7DaysCheckpointAt
+      && !this.officialLast7DaysSeenEvents.has(identity)) {
+      const nextPendingTokens = this.officialLast7DaysPendingTokens + delta;
+      if (Number.isSafeInteger(nextPendingTokens)) {
+        this.officialLast7DaysPendingTokens = nextPendingTokens;
+        this.officialLast7DaysSeenEvents.add(identity);
+        this.counterDirty = true;
+      }
+    }
+    if (event.date !== this.dailyDate || this.seenEvents.has(identity)) return;
+    this.seenEvents.add(identity);
+    this.counterDirty = true;
+    if (!officialUsage) return;
+    const nextTodayTokens = this.todayTokens + delta;
+    if (Number.isSafeInteger(nextTodayTokens)) this.todayTokens = nextTodayTokens;
+  }
+
   setOfficialModelProviders(values) {
     const normalized = new Set(
       Array.isArray(values)
@@ -1202,7 +1240,7 @@ export class LocalCodexTokenTracker {
     if (wasReady && nextKey === previousKey) return false;
     this.officialModelProviders = normalized;
     if (this.dailyDate === null) this.resetDate(this.now());
-    else {
+    else if (wasReady || !this.unclassified) {
       this.fileStates.clear();
       this.threadLatest.clear();
       this.threadExecutions.clear();
@@ -1357,6 +1395,14 @@ export class LocalCodexTokenTracker {
       const now = this.now();
       const date = localDateKey(now);
       if (date !== this.dailyDate) this.resetDate(now);
+      // The first CLI response often arrives after the initial log scan.
+      // Classify that scan against the resolved providers without reading it again.
+      if (this.classificationReady && this.unclassified) {
+        for (const { event, identity, modelProvider, delta } of this.unclassified) {
+          this.recordProviderUsage(event, identity, modelProvider, delta);
+        }
+        this.unclassified = null;
+      }
       const dayStart = localStartOfDay(now);
       const checkpoints = [this.officialLifetimeCheckpointAt, this.officialLast7DaysCheckpointAt]
         .filter((value) => Number.isFinite(value));
@@ -1557,45 +1603,20 @@ export class LocalCodexTokenTracker {
                 quotaProvider: state.quotaProvider,
               });
             }
-            if (!this.classificationReady) return;
             if (state.forked && !state.forkReady) return;
             const identityScope = state.currentTurnId || state.logicalSessionId || state.threadId || "unknown";
             const identity = event.totalTokens === null
               ? `${identityScope}:last:${event.tokens}:${event.identity}`
               : `${identityScope}:epoch:${state.totalEpoch}:total:${event.totalTokens}`;
             const modelProvider = state.currentProvider || state.fallbackProvider;
-            const officialUsage = delta !== null && delta > 0 && this.officialModelProviders.has(modelProvider);
-            if (officialUsage) this.history?.recordToken(event, identity);
-            if (officialUsage
-              && Number.isSafeInteger(this.officialLifetimeTokens)
-              && Number.isFinite(this.officialLifetimeCheckpointAt)
-              && event.timestamp > this.officialLifetimeCheckpointAt
-              && !this.officialLifetimeSeenEvents.has(identity)) {
-              const nextPendingTokens = this.officialLifetimePendingTokens + delta;
-              if (Number.isSafeInteger(nextPendingTokens)) {
-                this.officialLifetimePendingTokens = nextPendingTokens;
-                this.officialLifetimeSeenEvents.add(identity);
-                this.counterDirty = true;
-              }
+            if (this.classificationReady) {
+              this.recordProviderUsage(event, identity, modelProvider, delta);
+            } else if (this.unclassified) {
+              // Retain token metadata only, never log text or tool results.
+              if (this.unclassified.length < MAX_UNCLASSIFIED_EVENTS) {
+                this.unclassified.push({ event, identity, modelProvider, delta });
+              } else this.unclassified = null;
             }
-            if (officialUsage
-              && Number.isSafeInteger(this.officialLast7DaysTokens)
-              && Number.isFinite(this.officialLast7DaysCheckpointAt)
-              && event.timestamp > this.officialLast7DaysCheckpointAt
-              && !this.officialLast7DaysSeenEvents.has(identity)) {
-              const nextPendingTokens = this.officialLast7DaysPendingTokens + delta;
-              if (Number.isSafeInteger(nextPendingTokens)) {
-                this.officialLast7DaysPendingTokens = nextPendingTokens;
-                this.officialLast7DaysSeenEvents.add(identity);
-                this.counterDirty = true;
-              }
-            }
-            if (event.date !== this.dailyDate || this.seenEvents.has(identity)) return;
-            this.seenEvents.add(identity);
-            this.counterDirty = true;
-            if (!officialUsage) return;
-            const nextTodayTokens = this.todayTokens + delta;
-            if (Number.isSafeInteger(nextTodayTokens)) this.todayTokens = nextTodayTokens;
           });
           state.initialized = true;
           if (appendedBytes > 0) activityDetected = true;
@@ -1685,7 +1706,7 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
   const buckets = Array.isArray(tokenUsageResponse?.dailyUsageBuckets) ? tokenUsageResponse.dailyUsageBuckets : null;
   const todayKey = localDateKey(now);
   const todayBucket = buckets?.find((item) => item?.startDate === todayKey);
-  const todayTokens = todayBucket ? Math.max(0, Number(todayBucket.tokens) || 0) : null;
+  const todayTokens = readTokenField(todayBucket, "tokens");
   const bucketByDate = new Map((buckets || [])
     .filter((item) => typeof item?.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(item.startDate))
     .map((item) => [item.startDate, item]));
@@ -1693,8 +1714,9 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
     const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
     return bucketByDate.get(localDateKey(date)) || null;
   }).filter(Boolean);
-  const last7DaysTokens = last7DaysBuckets.length
-    ? last7DaysBuckets.reduce((total, item) => total + Math.max(0, Number(item.tokens) || 0), 0)
+  const weekCounts = last7DaysBuckets.map(item => readTokenField(item, "tokens"));
+  const last7DaysTokens = weekCounts.length && weekCounts.every(Number.isSafeInteger)
+    ? weekCounts.reduce((total, count) => total + count, 0)
     : null;
   const latestUsageDate = buckets
     ?.map((item) => typeof item?.startDate === "string" ? item.startDate : null)
@@ -1705,9 +1727,7 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
   const tokenUsageNotice = tokenUsageAvailable && !todayBucket
     ? `官方接口暂无 ${todayKey} 的 Token 数据${latestUsageDate ? `，最新数据截至 ${latestUsageDate}` : ""}`
     : null;
-  const lifetimeTokens = Number.isFinite(Number(tokenUsageResponse?.summary?.lifetimeTokens))
-    ? Math.max(0, Number(tokenUsageResponse.summary.lifetimeTokens))
-    : null;
+  const lifetimeTokens = readTokenField(tokenUsageResponse?.summary, "lifetimeTokens", "lifetime_tokens");
   return {
     status: windows.length || todayTokens !== null ? "ready" : "unavailable",
     planType,
@@ -1869,10 +1889,8 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
       defaultVisible,
     });
   }
-  const resetWindow = officialWindows.find(({ item }) => item)?.item || null;
-  const resetValue = resetWindow && Number.isFinite(Number(resetWindow.resetsAt)) && Number(resetWindow.resetsAt) > 0
-    ? formatMetricReset(resetWindow.resetsAt)
-    : "--";
+  const resetAt = metrics.find(metric => metric.resetsAt > 0)?.resetsAt;
+  const resetValue = resetAt ? formatMetricReset(resetAt) : "--";
   metrics.push({
     id: "primaryReset",
     label: "重置时间",
@@ -2190,7 +2208,7 @@ function formatAccountQuota(value, decimals = 1) {
 }
 
 function formatAccountTokens(value) {
-  if (!Number.isFinite(Number(value))) return "--";
+  if (value == null || !Number.isFinite(Number(value))) return "--";
   const number = Math.max(0, Number(value));
   if (number >= 100000000) return `${(number / 100000000).toFixed(2)}亿`;
   if (number >= 10000) return `${Math.round(number / 10000)}万`;
@@ -2303,19 +2321,20 @@ export function normalizeApiAccountView(profileResponse, logs, {
     };
   }
   const items = Array.isArray(logs) ? logs.filter((item) => item && typeof item === "object") : [];
-  const latest = [...items].sort((left, right) => (normalizeLogTimestamp(right.created_at) || 0) - (normalizeLogTimestamp(left.created_at) || 0))[0] || null;
   const dayStart = localStartOfDay(now);
-  const visibleTokens = items.reduce((sum, item) => sum + Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0), 0);
-  const totalTokens = Number.isSafeInteger(cumulativeTokens) && cumulativeTokens >= 0 ? cumulativeTokens : visibleTokens;
-  const visibleDayTokens = items.reduce((sum, item) => {
+  let latest = null, latestAt = 0, visibleTokens = 0, visibleDayTokens = 0;
+  for (const item of items) {
     const timestamp = normalizeLogTimestamp(item.created_at);
-    return timestamp && timestamp >= dayStart
-      ? sum + Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0)
-      : sum;
-  }, 0);
+    if (!latest || timestamp > latestAt) { latest = item; latestAt = timestamp || 0; }
+    const tokens = Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0);
+    visibleTokens += tokens;
+    if (timestamp && timestamp >= dayStart) visibleDayTokens += tokens;
+  }
+  const totalTokens = Number.isSafeInteger(cumulativeTokens) && cumulativeTokens >= 0
+    ? cumulativeTokens : truncated ? null : visibleTokens;
   const dayTokens = Number.isSafeInteger(persistentTodayTokens) && persistentTodayTokens >= 0
     ? persistentTodayTokens
-    : visibleDayTokens;
+    : truncated ? null : visibleDayTokens;
   const metrics = [
     { id: "balance", label: "账户余额", value: formatAccountQuota(profile.quota), display: `余额 ${formatAccountQuota(profile.quota)}`, defaultVisible: true },
     { id: "usedQuota", label: "累计已用额度", value: formatAccountQuota(profile.used_quota), display: `已用 ${formatAccountQuota(profile.used_quota)}`, defaultVisible: false },
@@ -2487,7 +2506,6 @@ export class ApiAccountUsageClient {
     this.timer = null;
     this.refreshing = null;
     this.stopped = true;
-    this.cachedLogs = [];
     this.view = normalizeApiAccountView(null, [], { refreshMs });
   }
 
@@ -2612,9 +2630,17 @@ export class ApiAccountUsageClient {
   }
 
   async readLogs() {
-    const response = await this.requestJson("/api/log/self", { p: 1, size: CCTQ_ACCOUNT_PAGE_SIZE });
-    const data = response?.data && typeof response.data === "object" ? response.data : response;
-    const items = Array.isArray(data?.items) ? [...data.items] : [];
+    const readPage = async (page) => {
+      const response = await this.requestJson("/api/log/self", { p: page, size: CCTQ_ACCOUNT_PAGE_SIZE });
+      const data = response?.data ?? response;
+      if (response?.success === false || !Array.isArray(data?.items)
+        || (!data.items.length && (page > 1 || Number(data.total) > 0))) {
+        throw new Error("API 账户日志分页缺失");
+      }
+      return data;
+    };
+    const data = await readPage(1);
+    const items = [...data.items];
     const total = Math.max(items.length, Number(data?.total) || 0);
     const pageSize = Math.max(1, Number(data?.page_size) || CCTQ_ACCOUNT_PAGE_SIZE);
     const pageCount = Math.ceil(total / pageSize);
@@ -2631,13 +2657,12 @@ export class ApiAccountUsageClient {
     if (!reachedCheckpoint && availablePages > 1) {
       for (let page = 2; page <= availablePages && !reachedCheckpoint; page += 1) {
         try {
-          const result = await this.requestJson("/api/log/self", { p: page, size: CCTQ_ACCOUNT_PAGE_SIZE });
-          const historyData = result?.data && typeof result.data === "object" ? result.data : result;
-          const historyItems = Array.isArray(historyData?.items) ? historyData.items : [];
+          const { items: historyItems } = await readPage(page);
           items.push(...historyItems);
           if (reachesCheckpoint(historyItems)) reachedCheckpoint = true;
         } catch {
           historyFailed = true;
+          break;
         }
       }
     }
@@ -2647,24 +2672,22 @@ export class ApiAccountUsageClient {
 
   async refresh() {
     if (this.refreshing) return this.refreshing;
+    if (!this.token || !this.userId) {
+      this.emit({ ...this.view, status: "unavailable", error: "未配置 API 账户令牌", nextRefreshAt: this.now() + this.refreshMs });
+      return;
+    }
     this.refreshing = (async () => {
-      if (!this.token || !this.userId) {
-        this.emit({ ...this.view, status: "unavailable", error: "未配置 API 账户令牌", nextRefreshAt: Date.now() + this.refreshMs });
-        return;
-      }
       try {
         const [profile, logResult] = await Promise.all([
           this.requestJson("/api/user/self"),
           this.readLogs(),
         ]);
-        const merged = new Map();
-        for (const item of logResult.items) merged.set(accountLogIdentity(item), item);
-        this.cachedLogs = [...merged.values()];
+        const now = this.now();
         const counters = logResult.complete
           ? this.updateCounter(logResult.items)
-          : this.counter && { totalTokens: this.counter.totalTokens, dailyTokens: this.counter.dailyTokens };
-        const now = this.now();
-        this.emit(normalizeApiAccountView(profile, this.cachedLogs, {
+          : this.counter && { totalTokens: this.counter.totalTokens,
+              dailyTokens: this.counter.dailyDate === localDateKey(now) ? this.counter.dailyTokens : null };
+        this.emit(normalizeApiAccountView(profile, logResult.items, {
           now,
           refreshMs: this.refreshMs,
           truncated: logResult.truncated,
@@ -2700,8 +2723,7 @@ export class ApiAccountUsageClient {
 }
 
 const resetForecastMetric = (id, label, hours, probability = null) => {
-  const valid = Number.isFinite(Number(probability)) && Number(probability) >= 0 && Number(probability) <= 1;
-  const value = valid ? `${(Number(probability) * 100).toFixed(1)}%` : "--";
+  const value = probability === null ? "--" : `${(probability * 100).toFixed(1)}%`;
   return {
     id,
     label,
@@ -2741,11 +2763,12 @@ export function normalizeResetForecastView(payload, {
   const valid = payload?.schemaVersion === "public-v1" && viewModel && typeof viewModel === "object";
   const probabilities = valid
     ? [viewModel.probability12h, viewModel.probability24h, viewModel.probability48h, viewModel.probability72h]
+      .map(value => typeof value === "string" && value.trim() ? Number(value) : value)
     : [];
   const probabilitiesValid = probabilities.length === 4
-    && probabilities.every((value) => Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1);
+    && probabilities.every(value => Number.isFinite(value) && value >= 0 && value <= 1);
   if (!valid || !probabilitiesValid) {
-    if (previous?.metrics?.length) {
+    if (Number.isFinite(previous?.fetchedAt) && previous.metrics?.length) {
       return { ...previous, status: "stale", error: "重置概率预测接口暂不可用，显示上次数据", nextRefreshAt: now + refreshMs };
     }
     return {
@@ -3066,7 +3089,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.4" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.5" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
@@ -3173,7 +3196,7 @@ export class UsageClient {
     this.authRevision = undefined;
     this.lastConfirmedAccountKey = undefined;
     this.resumeAccountSince = null;
-    this.quotaNotificationGeneration = 0;
+    this.pollQuotaUpdates = null;
     this.stopGeneration = 0;
     this.timer = null;
     this.refreshing = null;
@@ -3257,7 +3280,6 @@ export class UsageClient {
 
   handleNotification(method, params) {
     if (method !== "account/rateLimits/updated" || !params?.rateLimits) return;
-    this.quotaNotificationGeneration += 1;
     const byId = { ...(this.rateLimits?.rateLimitsByLimitId || {}) };
     const legacy = this.rateLimits?.rateLimits;
     if (legacy) {
@@ -3265,6 +3287,9 @@ export class UsageClient {
       byId[legacyId] = mergeRateLimitSnapshot(legacy, byId[legacyId]);
     }
     const limitId = params.rateLimits.limitId || "codex";
+    if (this.pollQuotaUpdates) {
+      this.pollQuotaUpdates.set(limitId, mergeRateLimitSnapshot(this.pollQuotaUpdates.get(limitId), params.rateLimits));
+    }
     // Sparse notifications must only inherit fields from their own quota pool.
     const rateLimits = mergeRateLimitSnapshot(byId[limitId], { ...params.rateLimits, limitId });
     byId[limitId] = rateLimits;
@@ -3300,7 +3325,7 @@ export class UsageClient {
       try {
         const rpc = await this.ensureConnected();
         const readStartedAt = Date.now();
-        const quotaGeneration = this.quotaNotificationGeneration;
+        const updates = this.pollQuotaUpdates = new Map();
         const [limitsResult, usageResult, accountResult, configResult] = await Promise.allSettled([
           rpc.request("account/rateLimits/read"),
           rpc.request("account/usage/read"),
@@ -3319,13 +3344,24 @@ export class UsageClient {
             : null;
           this.lastConfirmedAccountKey = accountKey;
         }
-        if (this.view.resumeAccountKey && accountResult.status === "fulfilled" && this.view.resumeAccountKey !== accountKey) {
+        const accountChanged = this.view.resumeAccountKey && accountResult.status === "fulfilled"
+          && this.view.resumeAccountKey !== accountKey;
+        if (accountChanged) {
           this.clearAccountUsage();
         }
-        // Another RPC may still be pending after the quota read returned.
-        // A notification received meanwhile takes precedence until the next full read.
-        const freshQuotaRead = limitsResult.status === "fulfilled" && quotaGeneration === this.quotaNotificationGeneration;
-        if (freshQuotaRead) this.rateLimits = limitsResult.value;
+        // Only a newer main-pool notice supersedes the subscription read.
+        // Keep concurrent model-specific patches separate from resume authorization.
+        const freshQuotaRead = limitsResult.status === "fulfilled" && !updates.has("codex");
+        if (freshQuotaRead) {
+          this.rateLimits = limitsResult.value;
+          if (updates.size && !accountChanged) {
+            const byId = { ...this.rateLimits?.rateLimitsByLimitId };
+            const legacy = this.rateLimits?.rateLimits;
+            if (legacy) byId[legacy.limitId || "codex"] ??= legacy;
+            for (const [id, patch] of updates) byId[id] = mergeRateLimitSnapshot(byId[id], patch);
+            this.rateLimits = { ...this.rateLimits, rateLimitsByLimitId: byId };
+          }
+        }
         if (usageResult.status === "fulfilled") this.tokenUsage = usageResult.value;
         if (accountResult.status === "fulfilled") this.accountSnapshot = accountResult.value;
         if (configResult.status === "fulfilled") this.configSnapshot = configResult.value;
@@ -3353,6 +3389,7 @@ export class UsageClient {
         }
         this.emitFailure(error);
       } finally {
+        this.pollQuotaUpdates = null;
         this.refreshing = null;
       }
     })();

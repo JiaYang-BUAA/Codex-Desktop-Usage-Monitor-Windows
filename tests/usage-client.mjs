@@ -195,6 +195,23 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     await client.refresh();
     assert.equal(children.length, 1, "an unchanged login reuses the connection");
 
+    // A Spark notification is not a more recent reading of the main subscription.
+    client.handleNotification("account/rateLimits/updated", { rateLimits: {
+      limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 10080 },
+    } });
+    duringLimits = () => {
+      duringLimits = null;
+      client.handleNotification("account/rateLimits/updated", { rateLimits: {
+        limitId: "codex_bengalfox", primary: { usedPercent: 27, windowDurationMins: 300 },
+      } });
+    };
+    await client.refresh();
+    assert.equal(toOfficialUsageSource(client.view).metrics.find(m => m.id === "secondaryRemaining").value, "59%",
+      "a model-only notification cannot suppress a fresh subscription read");
+    assert.equal(client.view.windows.find(w => w.limitId === "codex_bengalfox").remainingPercent, 73);
+    assert.equal(client.view.resumeQuota.windows[0].remainingPercent, 59, "only the full subscription read authorizes recovery");
+    await client.refresh();
+
     // Hold another RPC after the full quota RPC already returned a positive
     // balance. A later exhausted notification must survive completion of the poll.
     const request = client.rpc.request.bind(client.rpc);
@@ -334,6 +351,18 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     await client.refresh();
     assert.notEqual(client.view.resumeAccountKey, workspaceMember, "members of a shared workspace have separate keys");
     assert.doesNotMatch(JSON.stringify(client.view), /fixture-[ab]@/);
+    const previousMember = client.view.resumeAccountKey;
+    account.identity.email = "fixture-c@example.test";
+    duringLimits = () => {
+      duringLimits = null;
+      client.handleNotification("account/rateLimits/updated", { rateLimits: {
+        limitId: "codex_bengalfox", primary: { usedPercent: 27, windowDurationMins: 300 },
+      } });
+    };
+    await client.refresh();
+    assert.notEqual(client.view.resumeAccountKey, previousMember);
+    assert.equal(client.view.windows.some(w => w.limitId === "codex_bengalfox"), false,
+      "a notification overlapping an RPC account switch must not follow the new account");
     rmSync(marker);
     account.identity = {workspaceId: "shared-workspace"};
     await client.refresh();
@@ -468,6 +497,14 @@ assert.deepEqual(view.windows, [
 assert.equal(view.todayTokens, 18400);
 assert.equal(view.last7DaysTokens, 27400);
 assert.equal(view.lifetimeTokens, 1250000);
+for (const missing of [null, false, "", " ", []]) {
+  const result = normalizeUsageView(rateLimits, { summary: { lifetimeTokens: missing },
+    dailyUsageBuckets: [{startDate: "2026-07-22", tokens: missing}] }, now);
+  assert.equal(result.lifetimeTokens, null, "an empty account response must not reset an official token baseline");
+  assert.equal(result.todayTokens, null);
+  assert.equal(result.last7DaysTokens, null);
+}
+assert.equal(normalizeUsageView(rateLimits, {summary: {lifetimeTokens: 0}}, now).lifetimeTokens, 0);
 for (const invalidPercent of [null, undefined, "", "   ", false, [], [0], {}]) {
   const missingPercent = normalizeUsageView({ rateLimits: {
     limitId: "codex", primary: { usedPercent: invalidPercent, windowDurationMins: 300 },
@@ -518,6 +555,9 @@ assert.equal(official.metrics.find((item) => item.id === "secondaryRemaining").r
 assert.notEqual(expectedPrimaryReset, expectedSecondaryReset);
 assert.ok(!official.metrics.some((item) => item.id === "secondaryReset"));
 assert.equal(official.metrics.find((item) => item.id === "primaryReset").value, expectedPrimaryReset);
+const noShortReset = toOfficialUsageSource({ ...view, windows: [{ ...view.windows[0], resetsAt: null }, view.windows[1]] });
+assert.equal(noShortReset.metrics.find(m => m.id === "primaryReset").value, expectedSecondaryReset,
+  "a missing short reset time falls back to the weekly reset");
 assert.match(official.metrics.find((item) => item.id === "primaryReset").value, /^\d{2}-\d{2} \d{2}:\d{2}$/);
 assert.equal(official.metrics.find((item) => item.id === "todayTokens").value, "2万");
 assert.equal(official.metrics.find((item) => item.id === "last7DaysTokens").value, "3万");
@@ -990,8 +1030,11 @@ try {
   });
   tracker.setCurrentThreadId(threadId);
   assert.equal((await tracker.refresh()).todayTokens, 0);
+  const firstScan = tracker.fileStates.get(sessionPath);
   tracker.setOfficialModelProviders(["openai"]);
   const firstView = await tracker.refresh();
+  assert.equal(tracker.fileStates.get(sessionPath), firstScan, "resolving the provider must reuse the initial log scan");
+  assert.equal(tracker.unclassified, null, "release pending token metadata after classification");
   assert.equal(firstView.todayTokens, 73);
   assert.equal(firstView.currentTaskTokens, 103);
   assert.equal(firstView.lastTurnTokens, 33);
@@ -1983,10 +2026,20 @@ const persistedToday = normalizeApiAccountView({ data: { quota: 5000000, used_qu
   persistentTodayTokens: 123456,
 });
 assert.equal(persistedToday.metrics.find((item) => item.id === "todayTokens").value, "12万");
+const partialAccount = normalizeApiAccountView({ data: { quota: 5000000 } }, [
+  { created_at: accountNow / 1000, prompt_tokens: 100 },
+], { now: accountNow, truncated: true });
+for (const id of ["todayTokens", "totalTokens"]) {
+  assert.equal(partialAccount.metrics.find(item => item.id === id).value, "--",
+    "an incomplete first fetch cannot provide a reliable token baseline");
+}
 
 const automaticCounterRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-auto-counter-test-"));
 try {
   const automaticCounterPath = path.join(automaticCounterRoot, "counter.json");
+  const missingCredentials = new ApiAccountUsageClient({ token: null, userId: null, counterPath: automaticCounterPath });
+  await missingCredentials.refresh();
+  assert.equal(missingCredentials.refreshing, null, "missing credentials must not leave a completed request latched");
   const accountUpdates = [];
   const accountClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath: automaticCounterPath, now: () => accountNow, onUpdate: (value) => accountUpdates.push(value) });
   const requestedLogPages = [];
@@ -2032,6 +2085,22 @@ try {
   assert.equal(incompleteUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
   assert.equal(incompleteUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "36");
   assert.match(incompleteUpdates.at(-1).error, /账本保留原值/);
+  for (const badPage of [{ success: false }, { data: {} }, { data: { items: [] } }]) {
+    const requested = [];
+    incompleteClient.requestJson = async (pathname, query) => {
+      if (pathname === "/api/user/self") return { data: { quota: 1000000, used_quota: 500000 } };
+      requested.push(query.p);
+      if (query.p === 1) return { data: { total: 3, page_size: 1, items: [
+        { id: 1001, created_at: Math.floor(accountNow / 1000) + 1, prompt_tokens: 71, completion_tokens: 19 },
+      ] } };
+      return badPage;
+    };
+    await incompleteClient.refresh();
+    assert.deepEqual(requested, [1, 2], "stop at the first gap instead of fetching every remaining page");
+    assert.equal(incompleteClient.view.metrics.find(m => m.id === "totalTokens").value, "36");
+    assert.match(incompleteClient.view.error, /账本保留原值/);
+    assert.equal(JSON.parse(readFileSync(automaticCounterPath, "utf8")).totalTokens, 36);
+  }
 
   const boundaryClient = new ApiAccountUsageClient({ token: "fixture", userId: "1", counterPath: automaticCounterPath, now: () => accountNow });
   const checkpointSecond = Math.floor(accountNow / 1000);
@@ -2187,6 +2256,17 @@ const forecastPayload = {
   },
 };
 const forecastView = normalizeResetForecastView(forecastPayload, { now: 1000 });
+const missingForecast = normalizeResetForecastView(null, { now: 500 });
+assert.ok(missingForecast.metrics.every(m => m.value === "--"));
+assert.equal(normalizeResetForecastView(null, { previous: missingForecast }).status, "unavailable",
+  "a failed first request has no valid previous prediction");
+for (const missing of [null, false, "", " ", []]) {
+  const broken = { ...forecastPayload, viewModel: { ...forecastPayload.viewModel, probability12h: missing } };
+  assert.equal(normalizeResetForecastView(broken).status, "unavailable");
+  assert.equal(normalizeResetForecastView(broken, { previous: forecastView }).metrics[0].value, "33.5%");
+}
+assert.equal(normalizeResetForecastView({ ...forecastPayload,
+  viewModel: { ...forecastPayload.viewModel, probability12h: 0 } }).metrics[0].value, "0.0%");
 assert.equal(forecastView.accountType, "forecast");
 assert.equal(forecastView.status, "ready");
 assert.equal(forecastView.resetMethod, "unknown");
@@ -2236,6 +2316,13 @@ assert.equal(forecastUpdates.at(-1).status, "ready");
 await forecastClient.refresh();
 assert.equal(forecastRequests, 1);
 await forecastClient.stop();
+const offlineForecast = new ResetForecastClient({
+  managed: true, fetchImpl: async () => { throw new Error("fixture offline"); },
+});
+await offlineForecast.start();
+assert.equal(offlineForecast.view.status, "unavailable");
+assert.ok(offlineForecast.view.metrics.every(metric => metric.value === "--"));
+await offlineForecast.stop();
 
 console.log("PASS: official usage, reset forecast, API account aggregation, generic API mapping, provider validation, CCTQ compatibility, and sparse updates.");
 

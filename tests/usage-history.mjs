@@ -216,9 +216,9 @@ try {
     point(0, 80, 100), point(15, 80, 101, true), point(16, 80, 102),
     point(17, 79, 102, false), point(33, 78, 102), point(34, null, 102), point(35, 78, 102, true),
   ]}, false);
-  const segments = host.shadowRoot.querySelectorAll('.usage-history-line');
+  const segments = host.shadowRoot.querySelector('.usage-history-line').getAttribute('d').match(/M[^M]+/g);
   assert.equal(segments.length, 5, 'honor explicit and legacy gaps, resets and missing windows');
-  assert.match(segments[0].getAttribute('d'), /^M[^H]+H/, 'join verified continuous observations spaced 15 minutes apart');
+  assert.match(segments[0], /^M[^H]+H/, 'join verified continuous observations spaced 15 minutes apart');
   assert.equal(host.shadowRoot.querySelectorAll('.usage-history-reset').length, 1,
     'ignore a one-second wobble, but detect a two-second change from the stable anchor');
   const dense = Array.from({ length: 601 }, (_, i) => point(i / 2, i === 1 ? 40 : 90, 100));
@@ -226,9 +226,36 @@ try {
   assert.match(host.shadowRoot.querySelector('.usage-history-line').getAttribute('d'), /V56\.40H[\d.]+V19\.40/,
     'a brief drop between displayed hover points must remain in the step curve');
   assert.ok(host.shadowRoot.querySelectorAll('.usage-history-dot').length <= 301, 'bound interactive chart nodes');
+  const fragmented = Array.from({ length: 1000 }, (_, i) => point(i, i % 60, 100, false));
+  render(host, {...data, updatedAt: now + 4, quotaSamples: fragmented}, false);
+  const dots = host.shadowRoot.querySelectorAll('.usage-history-dot');
+  assert.ok(dots.length <= 301, 'the hover point limit applies across all segments, including isolated samples');
+  assert.equal(dots[0].dataset.historyFocus, 'quota:secondary:' + fragmented[0].at);
+  assert.equal(dots[dots.length - 1].dataset.historyFocus, 'quota:secondary:' + fragmented.at(-1).at);
+  const isolatedPath = host.shadowRoot.querySelector('.usage-history-line');
+  assert.equal((isolatedPath.getAttribute('d').match(/M/g) || []).length, fragmented.length, 'preserve every isolated observation');
+  assert.equal(isolatedPath.getAttribute('stroke-linecap'), 'round');
+  assert.equal((isolatedPath.getAttribute('d').match(/h0/g) || []).length, fragmented.length, 'draw singleton subpaths without connecting gaps');
   host.shadowRoot.querySelector('[data-history-choice="window:primary"]').click();
   assert.match(host.shadowRoot.querySelector('.usage-history-panel').textContent,/暂无此周期/);
   host.shadowRoot.querySelector('[data-history-close]').click();assert.equal(host.dataset.historyOpen,'false');
+  const {renderCharts} = w.__CODEX_USAGE_MONITOR_MODULES__.history;
+  host.dataset.open = 'true';
+  renderCharts(host, data, false, true);
+  host.shadowRoot.querySelector('[data-chart-step="1"]').click();
+  const daily = () => host.shadowRoot.querySelector('.usage-chart-slide:not([inert]) .usage-activity-meta').textContent;
+  assert.match(daily(), /500/);
+  entry.click();
+  const newer = {...data, updatedAt: now + 5, tokenBuckets:[{start:sampleTime,totalTokens:875}]};
+  render(host, newer, false);
+  renderCharts(host, newer, false, true);
+  assert.match(daily(), /500/, 'do not rebuild the hidden slides during a history refresh');
+  host.shadowRoot.querySelector('[data-history-close]').click();
+  assert.match(daily(), /875/, 'back displays the new daily total without waiting for another usage event');
+  entry.click();
+  renderCharts(host, newer, false, false);
+  host.shadowRoot.querySelector('[data-history-close]').click();
+  assert.equal(host.shadowRoot.querySelector('.usage-activity'), null, 'back respects a disabled chart setting');
   dom.window.close();
   console.log('Usage history persistence, dedup, retention, quota freshness and chart interaction tests passed.');
 } finally {await fs.rm(temp,{recursive:true,force:true});}

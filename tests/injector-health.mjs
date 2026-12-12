@@ -78,6 +78,18 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
   await sendUsage(session, changed);
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.tokenBuckets[0].totalTokens, 17, "reload restores the full history");
+  // Polling, thread changes and quota updates can arrive together while the
+  // renderer has lost its chart cache. Only the latest thread may win.
+  page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
+  await Promise.all(["A", "B", "C"].map(currentThreadId => sendUsage(session, { ...changed, currentThreadId })));
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "C", "cache recovery must not lose a later thread");
+  const nextHistory = { ...history, updatedAt: 2 };
+  requests.length = 0;
+  await Promise.all(Array.from({ length: 10 }, (_, i) =>
+    sendUsage(session, { usageHistory: nextHistory, currentTaskTokens: i })));
+  assert.equal(requests.filter(source => source.includes("quotaSamples")).length, 1, "one full transfer per new snapshot");
+  assert.equal(requests.length, 2, "only send the initial and newest updates during a burst");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentTaskTokens, 9);
   const other = { evaluate: session.evaluate };
   await sendUsage(other, changed);
   assert.ok(requests.at(-1).includes("quotaSamples"), "each new connection receives its own copy");
@@ -86,6 +98,13 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   broken.evaluate = session.evaluate;
   await sendUsage(broken, changed);
   assert.ok(requests.at(-1).includes("quotaSamples"), "retry a failed full transfer");
+  broken.evaluate = async () => { throw new Error("renderer reloading"); };
+  const failed = sendUsage(broken, changed);
+  broken.evaluate = session.evaluate;
+  const recovered = sendUsage(broken, { ...changed, currentThreadId: "recovered" });
+  await assert.rejects(failed, /renderer reloading/);
+  assert.equal(await recovered, true, "a previous failure must not strand the next update");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "recovered");
   await sendUsage(session, { usageHistory: null });
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, null);
 }

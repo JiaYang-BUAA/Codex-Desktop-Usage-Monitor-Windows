@@ -217,6 +217,7 @@
   }
 
   function renderCharts(host, data, english, enabled) {
+    host._usageChartsEnabled = enabled;
     const shadow = host.shadowRoot;
     let card = shadow.querySelector(".usage-activity");
     if (!enabled) {
@@ -373,10 +374,13 @@
       segment.push(sample);
       if (num(resetAt) && (resetChanged || !num(resetAnchor))) resetAnchor = resetAt;
     }
-    const stride = Math.max(1, Math.ceil(samples.length / 300));
+    // Keep separate subpaths for outages and resets, but one SVG element.
+    // A zero-length stroke with round caps also shows an isolated reading.
+    let quotaPath = "";
     for (const points of paths) {
       const first = points[0];
       let d = `M${x(first.at).toFixed(2)},${y(first[valueKey]).toFixed(2)}`;
+      if (points.length === 1) d += "h0";
       for (let i = 1; i < points.length; i++) {
         const sample = points[i];
         if (sample[valueKey] !== points[i - 1][valueKey]) {
@@ -385,23 +389,31 @@
           d += `H${x(sample.at).toFixed(2)}`;
         }
       }
-      quotaSvg += `<path class="usage-history-line" d="${d}"/>`;
-      // Limit interactive DOM nodes without discarding steps from the line itself.
-      for (const [i, sample] of points.entries()) {
-        if (i % stride !== 0 && i !== points.length - 1) continue;
-        const label = `${new Date(sample.at).toLocaleString()} · ${sample[valueKey].toFixed(1)}%`;
-        quotaSvg += `<circle class="usage-history-dot" cx="${x(sample.at)}" cy="${y(sample[valueKey])}" r="2.5" tabindex="0" role="img" aria-label="${esc(label)}" data-history-detail="${esc(label)}" data-history-focus="quota:${windowKey}:${sample.at}"><title>${esc(label)}</title></circle>`;
-      }
+      quotaPath += d;
+    }
+    if (quotaPath) quotaSvg += `<path class="usage-history-line" stroke-linecap="round" d="${quotaPath}"/>`;
+    const known = samples.filter(valid), last = known.at(-1);
+    const stride = Math.max(1, Math.ceil(known.length / 300));
+    for (const [i, sample] of known.entries()) {
+      if (i % stride !== 0 && sample !== last) continue;
+      const label = `${new Date(sample.at).toLocaleString()} · ${sample[valueKey].toFixed(1)}%`;
+      quotaSvg += `<circle class="usage-history-dot" cx="${x(sample.at)}" cy="${y(sample[valueKey])}" r="2.5" tabindex="0" role="img" aria-label="${esc(label)}" data-history-detail="${esc(label)}" data-history-focus="quota:${windowKey}:${sample.at}"><title>${esc(label)}</title></circle>`;
     }
     for(const s of resets.slice(-30))quotaSvg+=`<line class="usage-history-reset" x1="${x(s.at)}" x2="${x(s.at)}" y1="${T}" y2="${B}"><title>${text('重置时间变化','Reset time changed')}</title></line>`;
     quotaSvg+=`<text x="${L}" y="104">${esc(dateLabel(+start,hourly))}</text><text x="${R}" y="104" text-anchor="end">${esc(dateLabel(hourly?end-60000:end,hourly))}</text>`;
-    const known=samples.filter(valid);const last=known.at(-1);
     panel.innerHTML=`<div class="usage-history-header"><strong>${text('用量历史','Usage history')}</strong><button type="button" data-history-close class="usage-history-button">${text('返回','Back')}</button></div>
       <div class="usage-history-controls">${['1','7','30'].map(v=>button(v==='1'?text('今日','Today'):v+text(' 天',' days'),'range',v,range===v)).join('')}</div>
       <div class="usage-history-card"><div class="usage-history-heading"><strong>${text('Token · 本机记录','Tokens · local records')}</strong><span>${esc(compact(total))}</span></div>${buckets.some(b=>b.known)?`<svg class="usage-history-chart" viewBox="0 0 ${W} ${H}" aria-label="${text('Token 用量柱状图','Token usage bar chart')}">${tokenSvg}</svg>`:`<div class="usage-history-empty">${text('此时段暂无已采集的 Token 记录','No collected token records in this period')}</div>`}<div class="usage-history-detail">${text('悬停或键盘聚焦查看数值；短横线表示无记录。','Hover or focus for values; dashes mean no records.')}</div></div>
       <div class="usage-history-card"><div class="usage-history-heading"><strong>${text('额度剩余','Quota remaining')}</strong><span>${last?last[valueKey].toFixed(1)+'%':'--'}</span></div><div class="usage-history-controls">${button(text('5 小时','5 hours'),'window','primary',windowKey==='primary')}${button(text('7 天','7 days'),'window','secondary',windowKey==='secondary')}</div>${known.length?`<svg class="usage-history-chart" viewBox="0 0 ${W} ${H}" aria-label="${text('额度剩余阶梯图','Remaining quota step chart')}">${quotaSvg}</svg>`:`<div class="usage-history-empty">${text('暂无此周期的额度记录','No quota samples for this window')}</div>`}<div class="usage-history-detail">${text('从启用后开始记录；断线留空，虚线标记重置时间变化。','Recorded since enabled; gaps stay blank, dashed markers indicate reset-time changes.')}</div></div>
       <p class="usage-history-caption">${text('本机时区 · 仅已采集记录，可能不完整；Token 不含其他设备用量。','Local timezone · collected records may be incomplete; tokens exclude other devices.')}</p>${data?.error?`<p class="usage-history-caption">${esc(data.error)}</p>`:''}`;
-    panel.querySelector('[data-history-close]').onclick=()=>{host.dataset.historyOpen='false';const s=host._usageHistory;render(host,s.data,s.english);window.__CODEX_USAGE_MONITOR_STATE__?.ensure?.();shadow.querySelector('[data-history-open]')?.focus();};
+    panel.querySelector('[data-history-close]').onclick = () => {
+      host.dataset.historyOpen = 'false';
+      const { data, english } = host._usageHistory;
+      render(host, data, english);
+      renderCharts(host, data, english, host._usageChartsEnabled);
+      window.__CODEX_USAGE_MONITOR_STATE__?.ensure?.();
+      shadow.querySelector('[data-history-open]')?.focus();
+    };
     panel.querySelectorAll('[data-history-choice]').forEach(b=>b.onclick=()=>{const[k,v]=b.dataset.historyChoice.split(':');host.dataset[k==='range'?'historyRange':'historyWindow']=v;render(host,host._usageHistory.data,english);panel.querySelector(`[data-history-choice="${k}:${v}"]`)?.focus();});
     for(const node of panel.querySelectorAll('[data-history-detail]')){const show=()=>{node.closest('.usage-history-card').querySelector('.usage-history-detail').textContent=node.dataset.historyDetail;};node.onmouseenter=show;node.onfocus=show;}
     if(focusKey)panel.querySelector(`[data-history-choice="${focusKey}"]`)?.focus();
