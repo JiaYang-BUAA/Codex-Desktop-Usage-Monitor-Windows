@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, runOnce } from "../scripts/injector.mjs";
+import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
+import { syncWindowThread } from "../scripts/current-thread.mjs";
 
 const now = Date.now();
 const document = { getElementById: () => ({ shadowRoot: {} }) };
@@ -22,6 +23,72 @@ const loss = nextEndpointLoss(null, false, now);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 179999).shouldExit, false);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 180000).shouldExit, true, "closed desktop eventually releases daemon");
 assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { missingSince: null, shouldExit: false });
+
+{
+  const threadId = "01a0f260-c8d0-7890-8c72-81e0efc8ace9";
+  const marker = { getAttribute: () => threadId, getBoundingClientRect: () => assert.fail("single marker needs no layout") };
+  document.querySelectorAll = () => [marker];
+  const state = {};
+  let requests = 0;
+  await syncWindowThread({ evaluate(expression) { requests++; return evaluate(expression); } }, state, backendHeartbeatExpression(789, now));
+  assert.equal(requests, 1, "one renderer request per poll");
+  assert.equal(state.threadId, threadId);
+  assert.equal(evaluate(backendVerificationExpression(789, now)).backendRunning, true);
+  delete document.querySelectorAll;
+
+  const inFlight = new Set();
+  const calls = [];
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const tick = () => pollMonitorWindows([{ id: "slow" }, { id: "fast" }], inFlight, async ({ id }) => {
+    calls.push(id);
+    if (id === "slow") await blocked;
+  });
+  tick();
+  await new Promise(setImmediate);
+  tick();
+  assert.deepEqual(calls, ["slow", "fast", "fast"], "only the slow window skips a poll");
+  release();
+  await new Promise(setImmediate);
+  assert.equal(inFlight.size, 0);
+  tick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.slice(3), ["slow", "fast"]);
+}
+
+{
+  const makeRenderer = () => ({ updateUsage(value) { this.usage = value; return true; } });
+  const page = { __CODEX_USAGE_MONITOR_STATE__: makeRenderer() };
+  const requests = [];
+  const session = { evaluate(source) {
+    requests.push(source);
+    return vm.runInNewContext(source, { window: page });
+  } };
+  const history = { updatedAt: 1, tokenBuckets: [{ totalTokens: 17 }], quotaSamples: Array(500).fill(98) };
+  const usage = { usageHistory: history, currentThreadId: "first" };
+  assert.equal(await sendUsage(session, usage), true);
+  const initial = page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory;
+  await sendUsage(session, { ...usage, currentThreadId: "second" });
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "second");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, initial);
+  assert.ok(!requests.at(-1).includes("quotaSamples"), "unchanged chart data stays in the renderer");
+  const changed = { ...usage, usageHistory: { ...history, error: "save failed" } };
+  await sendUsage(session, changed);
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.error, "save failed", "same timestamp can carry a new snapshot");
+  page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
+  await sendUsage(session, changed);
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.tokenBuckets[0].totalTokens, 17, "reload restores the full history");
+  const other = { evaluate: session.evaluate };
+  await sendUsage(other, changed);
+  assert.ok(requests.at(-1).includes("quotaSamples"), "each new connection receives its own copy");
+  const broken = { evaluate() { throw new Error("lost acknowledgement"); } };
+  await assert.rejects(sendUsage(broken, changed), /lost acknowledgement/);
+  broken.evaluate = session.evaluate;
+  await sendUsage(broken, changed);
+  assert.ok(requests.at(-1).includes("quotaSamples"), "retry a failed full transfer");
+  await sendUsage(session, { usageHistory: null });
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, null);
+}
 
 // Exercise the actual CLI verification route with an isolated CDP transport.
 // Any injected code, settings writes or runtime bindings would fail these checks.
@@ -59,6 +126,29 @@ try {
   assert.equal(results.at(-1).verified, false);
   assert.equal(process.exitCode, 1);
   assert.equal(JSON.stringify(window.__CODEX_USAGE_MONITOR_STATE__), previousUsage);
+
+  // A pop-out can disappear between /json/list and Runtime.enable. That
+  // window must not invalidate a matching heartbeat on a different page.
+  process.exitCode = originalExitCode;
+  const [main] = await (await fetch()).json();
+  const gone = { ...main, id: "gone", webSocketDebuggerUrl: main.webSocketDebuggerUrl.replace("/main", "/gone") };
+  globalThis.fetch = async () => ({ ok: true, json: async () => [gone, main] });
+  const sockets = [];
+  globalThis.WebSocket = class extends FakeSocket {
+    constructor(url) { super(); this.url = url; sockets.push(this); }
+    send(text) {
+      if (this.url === gone.webSocketDebuggerUrl) throw new Error("window gone");
+      super.send(text);
+    }
+  };
+  await runOnce({ mode: "verify", port: 9335, timeoutMs: 1000, expectedPid: 456 });
+  assert.equal(results.at(-1).verified, true);
+  assert.equal(results.at(-1).targets[0].verified.backendRunning, false);
+  assert.equal(results.at(-1).targets[1].verified.backendRunning, true);
+  assert.equal(process.exitCode, originalExitCode);
+  assert.equal(sockets.length, 2);
+  assert.ok(sockets.every((socket) => socket.readyState === FakeSocket.CLOSED), "failed opens also release their sockets");
+  globalThis.WebSocket = FakeSocket;
 
   const session = new CdpSession({ webSocketDebuggerUrl: "ws://127.0.0.1:9335/devtools/page/main" }, 1000);
   await session.open();

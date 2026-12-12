@@ -597,7 +597,13 @@ try {
 
   const otherUsage = structuredClone(usage);
   otherUsage.currentThreadId = otherThreadId;
+  const previousEditor = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
+  previousEditor.focus();
+  previousEditor.value = "Uncommitted text for A";
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(otherUsage), true);
+  assert.equal(previousEditor.isConnected, false, "changing threads must retire the previous thread's focused editor");
+  previousEditor.dispatchEvent(new window.Event("change", { bubbles: true }));
+  assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "继续");
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
   host.shadowRoot.querySelector('input[data-setting="autoResume"]').click();
   const otherMessageInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
@@ -608,7 +614,13 @@ try {
   assert.equal(independentSettings.autoResumeThreads[currentThreadId].message, "请继续完成当前任务");
   assert.equal(independentSettings.autoResumeThreads[otherThreadId].enabled, true);
   assert.equal(independentSettings.autoResumeThreads[otherThreadId].message, "继续 B");
+  host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
+  const focusedApiInput = host.shadowRoot.querySelector('[data-config-field="baseUrl"]');
+  focusedApiInput.focus();
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
+  assert.equal(host.shadowRoot.activeElement, focusedApiInput, "switching threads preserves the unrelated API editor");
+  assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
+  host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, true);
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
 
@@ -887,6 +899,17 @@ try {
   assert.ok(window.__CODEX_USAGE_MONITOR_STATE__.ensure(), "a ChatGPT side composer must not hide the main Codex monitor");
   const placement = placementModule.findPlacement("codex-usage-monitor");
   assert.ok(wrapper.contains(placement.composer), "fresh selection must exclude the ChatGPT side composer");
+  const sideField = chatSide.querySelector('[contenteditable]');
+  const sideRect = sideField.getBoundingClientRect.bind(sideField);
+  let sideMeasurements = 0;
+  sideField.getBoundingClientRect = () => { sideMeasurements++; return sideRect(); };
+  for (let i = 0; i < 5; i++) assert.ok(window.__CODEX_USAGE_MONITOR_STATE__.ensure());
+  assert.equal(sideMeasurements, 0, "a valid preferred composer should avoid measuring unrelated editors");
+  wrapper.setAttribute("inert", "");
+  chatSide.querySelector('[contenteditable]').removeAttribute("aria-label");
+  assert.ok(chatSide.contains(placementModule.findPlacement("codex-usage-monitor", placement.composer).composer),
+    "an ineligible preferred composer must fall back to a new eligible composer");
+  wrapper.removeAttribute("inert");
   chatSide.remove();
   assert.equal(JSON.stringify(window.__CODEX_USAGE_MONITOR_STATE__.getSettings()), savedModeSettings);
 

@@ -12,10 +12,6 @@
   } = modules.constants;
   const { createTranslator } = modules.i18n;
   const { findPlacement, configurePosition, clearPlacement } = modules.placement;
-  const isVisible = (node) => {
-    const rect = node?.getBoundingClientRect?.();
-    return Boolean(rect && rect.width > 0 && rect.height > 0);
-  };
   const SESSION_METRIC_FALLBACKS = [
     { id: "currentTaskTokens", label: "当前会话累计 Token", display: "会话 --", value: "--", defaultVisible: true },
     { id: "lastTurnTokens", label: "上次回答消耗 Token", display: "上次回答 --", value: "--", defaultVisible: false },
@@ -1272,7 +1268,7 @@
     return errors;
   };
 
-  const render = (host, value, forceColumns = false, officialReset = false) => {
+  const render = (host, value, forceColumns = false, { officialReset, threadChanged } = {}) => {
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
     const settings = loadSettings();
@@ -1415,7 +1411,7 @@
     shadow.querySelector(".usage-popover")?.setAttribute("aria-label", t("displaySettings"));
     const columns = shadow.querySelector(".usage-columns");
     const editing = shadow.activeElement?.closest?.(".usage-config-form,.usage-auto-resume-field");
-    if (columns && (forceColumns || !editing || officialReset)) {
+    if (columns && (forceColumns || !editing || officialReset || threadChanged)) {
       const visibleSources = sources.filter((source) => {
         if (["api-account", "api-key"].includes(source.accountType)) return settings.showApiColumns;
         if (source.accountType === "forecast") return settings.showResetForecast;
@@ -1426,8 +1422,11 @@
       host.dataset.columnCount = String(visibleSources.length);
       columns.style.setProperty("--usage-column-count", String(visibleSources.length));
       const selectedKeys = new Set(selected.map((item) => `${item.source.id}:${item.metric.id}`));
-      const onlyOfficial = officialReset && editing && !forceColumns;
-      const refreshed = (onlyOfficial ? visibleSources.filter(source => source.id === "official") : visibleSources).map((source) => {
+      // A focused input can outlive the active thread. Retire that thread's
+      // controls without disturbing a draft in an unrelated API form.
+      const partial = editing && !forceColumns;
+      const refreshed = visibleSources.filter(source => !partial
+        || (officialReset && source.id === "official") || (threadChanged && source.id === "session")).map((source) => {
         const column = document.createElement("section");
         column.className = "usage-column";
         column.dataset.status = source.status;
@@ -1694,8 +1693,9 @@
         }
         return column;
       });
-      if (onlyOfficial) columns.querySelector('[data-source="official"]')?.replaceWith(refreshed[0]);
-      else columns.replaceChildren(...refreshed);
+      if (partial) {
+        for (const column of refreshed) columns.querySelector(`.usage-column[data-source="${column.dataset.source}"]`)?.replaceWith(column);
+      } else columns.replaceChildren(...refreshed);
     }
     updateCountdowns(host, usage);
     host.dataset.rendered = "true";
@@ -1712,7 +1712,6 @@
   let preferredComposer = null;
   const ensure = () => {
     const state = window[STATE_KEY];
-    if (preferredComposer && (!preferredComposer.isConnected || !isVisible(preferredComposer))) preferredComposer = null;
     const placement = findPlacement(HOST_ID, preferredComposer);
     if (!placement.composer) {
       preferredComposer = null;
@@ -2040,11 +2039,12 @@
     },
     updateUsage(value) {
       const usage = preserveMetricsWhileLoading(this.usage, normalizeUsage(value));
+      const threadChanged = this.usage.currentThreadId !== usage.currentThreadId;
       const officialReset = usage.sources.official.status === "loading" && usage.sources.official.fetchedAt === null;
       this.usage = usage;
       window[USAGE_KEY] = usage;
       const host = ensure();
-      if (host) render(host, usage, false, officialReset);
+      if (host) render(host, usage, false, { officialReset, threadChanged });
       return true;
     },
     configurationResult(requestId, result) {

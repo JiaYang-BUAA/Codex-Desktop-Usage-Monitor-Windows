@@ -55,12 +55,9 @@
   };
 
   const findPlacement = (hostId, preferredComposer = null) => {
-    const composers = [...document.querySelectorAll(composerSelector)]
-      .filter((node) => isVisible(node) && !isChatGptComposer(node) && !isDotComposer(node));
-    const visibleEditables = [...document.querySelectorAll(EDITABLE_SELECTOR)]
-      .filter((node) => isVisible(node) && !node.closest(`#${hostId}`));
-    const editables = visibleEditables.filter((node) => !isChatGptComposer(node) && !isDotComposer(node));
-    const nearestComposer = (editable) => {
+    const isEligible = (node) => !isChatGptComposer(node) && !isDotComposer(node);
+    const visibleEditable = (node) => isVisible(node) && !node.closest(`#${hostId}`);
+    const nearestComposer = (editable, composers) => {
       const composer = editable.closest(composerSelector);
       if (!composers.includes(composer) || editable.closest('[hidden], [inert], [aria-hidden="true"]')) return null;
       // Document tabs use the same ComposerLayoutRoot for a floating input.
@@ -88,9 +85,23 @@
       }
       return { composer, strategy: "explicit-editable" };
     };
+    // Revalidate the previously selected composer first. Streaming replies can
+    // trigger frequent layout checks on pages with many unrelated editors.
+    if (preferredComposer?.isConnected && preferredComposer.matches(composerSelector)
+        && isVisible(preferredComposer) && isEligible(preferredComposer)) {
+      for (const editable of preferredComposer.querySelectorAll(EDITABLE_SELECTOR)) {
+        if (!visibleEditable(editable) || !isEligible(editable)) continue;
+        const match = nearestComposer(editable, [preferredComposer]);
+        if (match) return { ...match, editable, reason: null };
+      }
+    }
+    const composers = [...document.querySelectorAll(composerSelector)]
+      .filter((node) => isVisible(node) && isEligible(node));
+    const visibleEditables = [...document.querySelectorAll(EDITABLE_SELECTOR)].filter(visibleEditable);
+    const editables = visibleEditables.filter(isEligible);
     const candidates = editables
       .map((editable, order) => {
-        const match = nearestComposer(editable);
+        const match = nearestComposer(editable, composers);
         return match ? { ...match, editable, order } : null;
       })
       .filter(Boolean)
@@ -106,8 +117,7 @@
         order: candidate.order,
       };
     };
-    const preferredMatch = candidates.find(candidate => candidate.composer === preferredComposer);
-    const fallbackMatch = candidates.sort((left, right) => {
+    const match = candidates.sort((left, right) => {
       const leftScore = candidateScore(left);
       const rightScore = candidateScore(right);
       return rightScore.approval - leftScore.approval
@@ -115,7 +125,6 @@
         || leftScore.x - rightScore.x
         || leftScore.order - rightScore.order;
     })[0];
-    const match = preferredMatch || fallbackMatch;
     if (!match) {
       return {
         composer: null,

@@ -776,6 +776,27 @@ function quotaExceeded(timestamp, turnId) {
   });
 }
 
+const chunkRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-chunks-"));
+try {
+  const clock = localNoonTimestamp();
+  const id = uuidAt(clock - 5000, 399);
+  const file = path.join(chunkRoot, "rollout-" + id + ".jsonl");
+  const tracker = new LocalCodexTokenTracker({ sessionRoot: chunkRoot, counterPath: null, now: () => clock });
+  const header = sessionMeta(clock - 5000, id, "openai") + "\r\n";
+  const large = JSON.stringify({ timestamp: new Date(clock - 3000).toISOString(), type: "event_msg",
+    payload: { type: "token_count", padding: "测".repeat(3 * 1024 * 1024), info: { last_token_usage: { total_tokens: 17 } } } });
+  writeFileSync(file, header + large);
+  tracker.setCurrentThreadId(id);
+  assert.equal((await tracker.refresh()).currentTaskTokens, null);
+  assert.equal(tracker.fileStates.get(file).offset, Buffer.byteLength(header), "incomplete line stays uncommitted");
+  tracker.lastActivityAt = null;
+  await tracker.refresh();
+  assert.equal(tracker.lastActivityAt, null, "an unchanged partial line must not keep the scanner busy");
+  appendFileSync(file, "\r\n" + tokenCount(clock - 1000, 8) + "\n");
+  assert.equal((await tracker.refresh()).currentTaskTokens, 25, "consume a multi-chunk UTF-8 line and the following row once");
+  assert.equal((await tracker.refresh()).currentTaskTokens, 25);
+} finally { rmSync(chunkRoot, { recursive: true, force: true }); }
+
 const durationTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-duration-test-"));
 try {
   let clock = localNoonTimestamp();
@@ -1152,6 +1173,15 @@ try {
   assert.equal(completed.todayTokens, 18);
   tracker.setCurrentThreadId(backgroundId);
   assert.equal((await tracker.refresh()).todayTokens, 18, "visible and background tracking do not count the same file twice");
+  appendFileSync(backgroundPath, quotaExceeded(trackerNow - 1800, nextTurn) + "\n");
+  assert.equal((await tracker.refresh()).autoResumeTasks[backgroundId].currentStatus, "quota-paused");
+  const manualTurn = uuidAt(trackerNow - 1500, 91);
+  appendFileSync(backgroundPath, taskStarted(trackerNow - 1500, manualTurn) + "\n");
+  const manual = await tracker.refresh();
+  assert.equal(manual.currentStatus, "running", "a new task starts before turn_context arrives");
+  assert.equal(manual.autoResumeTasks[backgroundId].quotaExceeded, null, "a manual start cancels the previous quota wait immediately");
+  assert.equal(manual.autoResumeTasks[backgroundId].turnId, manualTurn);
+  assert.equal(manual.lastTurnTokens, 5);
   tracker.setAutoResumeThreadIds([]);
   const disabled = await tracker.refresh();
   assert.deepEqual(disabled.autoResumeTasks, {});

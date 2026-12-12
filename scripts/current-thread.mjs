@@ -26,6 +26,10 @@ export function selectCurrentCodexThread(rootDocument) {
       if (threadId) candidates.push({ node, threadId });
     }
 
+    // Geometry only breaks ties. Avoid forcing layout on the common one-chat
+    // page (including its empty, zero-sized composer marker).
+    if (!candidates.length) continue;
+    if (candidates.length === 1) return { threadId: candidates[0].threadId, auxiliaryConversationPresent };
     const visible = candidates.filter(({ node }) => {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
@@ -52,8 +56,10 @@ export function selectCurrentCodexThread(rootDocument) {
   return { threadId: null, auxiliaryConversationPresent };
 }
 
+const selectionExpression = `(${selectCurrentCodexThread.toString()})(document)`;
+
 export function currentThreadSelectionExpression() {
-  return `(${selectCurrentCodexThread.toString()})(document)`;
+  return selectionExpression;
 }
 
 export function isMainCodexRendererTarget(target) {
@@ -72,8 +78,8 @@ export function isMainCodexRendererTarget(target) {
   }
 }
 
-export async function syncCurrentThread(session, usageClient) {
-  const selection = await session.evaluate(currentThreadSelectionExpression());
+export async function syncCurrentThread(session, usageClient, beforeSelection) {
+  const selection = await session.evaluate(beforeSelection ? `(${beforeSelection}, ${selectionExpression})` : selectionExpression);
   const threadId = typeof selection?.threadId === "string" ? selection.threadId : null;
   const auxiliaryConversationPresent = selection?.auxiliaryConversationPresent === true;
 
@@ -91,10 +97,10 @@ export async function syncCurrentThread(session, usageClient) {
 }
 
 // Keep the selection on its renderer, never on the shared usage collector.
-export async function syncWindowThread(session, windowState) {
+export async function syncWindowThread(session, windowState, beforeSelection) {
   const previous = windowState.threadId ?? null;
   const selection = await syncCurrentThread(session, {
     setCurrentThreadId: (threadId) => { windowState.threadId = threadId; },
-  });
+  }, beforeSelection);
   return { ...selection, changed: previous !== (windowState.threadId ?? null) };
 }

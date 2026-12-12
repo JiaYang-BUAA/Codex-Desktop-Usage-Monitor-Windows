@@ -133,6 +133,33 @@ try {
       : { ok: true, queued: true, queueId: TURN_ID },
   });
   const readyQuota = usage({ remaining: "55%" });
+  // The desktop can already be on a newer turn while local scans still
+  // report the old quota pause. Rechecking the desktop launches a CLI.
+  let probeClock = resetAt + 5_000;
+  let probes = 0;
+  const makeProbe = async () => new AutoResumeController({
+    store: await createAutoResumeStateStore(path.join(root, "turn-mismatch.json")),
+    now: () => probeClock,
+    sendContinue: async () => ++probes === 1 ? { ok: false, reason: "not-authorized" } : { ok: true },
+  });
+  let probe = await makeProbe();
+  await probe.settingsChanged(on);
+  for (let i = 0; i < 8; i++) await probe.observeUsage(readyQuota);
+  assert.equal(probes, 1, "unrelated usage updates must not repeatedly launch desktop probes");
+  assert.equal(probe.status.status, "waiting");
+  assert.equal(probe.status.reason, undefined, "a rejected preflight did not submit a turn");
+  await probe.stop();
+  probe = await makeProbe();
+  await probe.settingsChanged(on);
+  probeClock += 29_999;
+  await probe.observeUsage(readyQuota);
+  assert.equal(probes, 1, "the retry delay survives restart");
+  probeClock++;
+  await probe.observeUsage(readyQuota);
+  assert.equal(probes, 2);
+  assert.equal(probe.status.status, "sent");
+  await probe.stop();
+
   let queued = await queueController();
   await queued.settingsChanged(on);
   await queued.observeUsage(readyQuota);

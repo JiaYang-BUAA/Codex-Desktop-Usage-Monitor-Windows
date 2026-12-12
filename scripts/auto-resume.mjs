@@ -383,11 +383,11 @@ export class AutoResumeController {
         await this.store.save(this.state);
         if (result.queued !== true) this.publish("sent", { threadId, sentAt: this.now(), resetAt: pending.resetAt });
       } else if (["desktop-request-client-unavailable", "desktop-queue-pending", "not-authorized"].includes(result?.reason)) {
+        // A desktop turn mismatch also rejects preflight. The local rollout
+        // may lag, so wait before starting another CLI on the same event.
+        pending.nextAttemptAt = this.now() + RETRY_DELAY_MS;
         if (result.reason === "not-authorized") delete pending.reason;
-        else {
-          pending.reason = result.reason;
-          pending.nextAttemptAt = this.now() + RETRY_DELAY_MS;
-        }
+        else pending.reason = result.reason;
         await this.store.save(this.state);
       }
     }
