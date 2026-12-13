@@ -14,7 +14,7 @@ export function handoffTime(text, lostAt, version) {
     if (!stamp) continue;
     const fields = Object.fromEntries(line.slice(stamp[0].length).split(" ").map(pair => pair.split("=")));
     const at = Number(fields.handoffAtMs);
-    if (fields.family === family && fields.from === version && fields.trigger === "user" &&
+    if (fields.family === family && fields.from === version && ["user", "idle"].includes(fields.trigger) &&
         fields.outcome === "handoff" && fields.source === "store" && Number.isSafeInteger(at) &&
         Math.abs(Date.parse(stamp[1]) - at) < 2000 && at <= lostAt + 2000 && lostAt - at <= 60000) return at;
   }
@@ -53,7 +53,10 @@ export async function recentHandoff(local, desktop, lostAt) {
 
 export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, now = Date.now,
   spawnImpl = spawn, probe = recentHandoff } = {}) {
+  const delays = [3000, 8000, 16000, 30000];
   let connected = false, loss = null, attempts = 0, pending = false, lastHandoff = 0;
+  const log = (status) => fs.appendFile(path.join(local, "CodexUsageMonitor", "desktop-recovery.log"),
+    `${new Date().toISOString()} monitor=${process.pid} port=${port} ${status}\n`).catch(() => {});
   return {
     async observe(missingSince, sessions) {
       if (missingSince === null) {
@@ -62,25 +65,43 @@ export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, 
         attempts = 0;
         return;
       }
-      if (!local || !connected || sessions || pending || attempts >= 3 ||
-          now() - missingSince < [3000, 8000, 16000][attempts]) return;
+      if (!local || !connected || pending || attempts >= delays.length) return;
+      if (sessions || now() - missingSince < delays[attempts]) return;
       loss = missingSince;
-      attempts++;
+      const attempt = ++attempts;
       pending = true;
       try {
         const state = JSON.parse((await fs.readFile(path.join(local, "CodexUsageMonitor", "state.json"), "utf8")).replace(/^\uFEFF/, ""));
-        if (state.injectorPid !== process.pid || state.port !== port || !state.desktop) return;
+        if (state.injectorPid !== process.pid || state.port !== port) return await log("superseded");
+        if (!state.desktop) return await log(`probe=${attempt} missing-desktop`);
         const at = await probe(local, state.desktop, missingSince);
-        if (!at || at <= lastHandoff || loss !== missingSince) return;
-        lastHandoff = at;
+        if (loss !== missingSince) return;
+        if (!at) {
+          if (attempt === delays.length) await log(`desktop=${state.desktop.processId} no-matching-handoff`);
+          return;
+        }
+        if (at <= lastHandoff) { attempts = delays.length; return; }
+        // A detached Windows pwsh can exit 0 before it runs the script.
+        // Keep the hidden worker attached to the monitor that owns this handoff.
         const child = spawnImpl(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
           ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
             "-MonitorId", String(process.pid), "-DesktopId", String(state.desktop.processId),
             "-HandoffMs", String(at), "-Port", String(port)],
-          { windowsHide: true, detached: true, stdio: "ignore" });
-        child.on("error", () => console.error("[usage-monitor] Desktop recovery could not start"));
+          { windowsHide: true, stdio: "ignore" });
+        lastHandoff = at;
+        child.on("error", (error) => {
+          // Only a failed spawn is safe to retry. Never replay a cancelled restart.
+          if (!child.pid && lastHandoff === at) lastHandoff = 0;
+          void log(`worker-error handoff=${at} code=${error.code || "unknown"}`);
+        });
+        child.on("exit", (code) => {
+          if (code !== 0) void log(`worker-exit handoff=${at} code=${code}`);
+        });
         child.unref();
-      } catch { /* Missing or superseded state must not initiate a launch. */ }
+        await log(`worker-requested desktop=${state.desktop.processId} handoff=${at} probe=${attempt}`);
+      } catch (error) {
+        await log(`probe=${attempt} failed code=${error.code || error.name}`);
+      }
       finally { pending = false; }
     },
   };

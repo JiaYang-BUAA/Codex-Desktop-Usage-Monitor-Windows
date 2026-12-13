@@ -590,7 +590,7 @@ async function runWatch(options) {
       lastPendingPromotionAt = Date.now();
       const child = spawn(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
         ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(root, "scripts", "start-monitor.ps1"), "-Port", String(options.port)],
-        { detached: true, windowsHide: true, stdio: "ignore" });
+        { windowsHide: true, stdio: "ignore" });
       child.on("error", () => {});
       child.unref();
     } catch {}

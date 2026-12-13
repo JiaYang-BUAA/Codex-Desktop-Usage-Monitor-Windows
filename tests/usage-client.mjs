@@ -147,7 +147,7 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
         if (rejectLimits) error = { message: "fixture quota unavailable" };
         duringLimits?.();
       } else if (message.method === "account/usage/read") {
-        result = { summary: { lifetimeTokens: cached.lifetimeTokens } };
+        result = { summary: { lifetimeTokens: cached.lifetimeTokens, currentStreakDays: 7, longestStreakDays: 14 } };
         if (rejectUsage) error = { message: "fixture token usage unavailable" };
       } else if (message.method === "account/read") {
         assert.equal(message.params.refreshToken, false, "polling must not force token rotation");
@@ -221,7 +221,10 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     const configGate = new Promise(resolve => { finishConfig = resolve; });
     client.rpc.request = async (method, params) => {
       const value = await request(method, params);
-      if (method === "account/rateLimits/read") noticeAfterQuota();
+      if (method === "account/rateLimits/read") {
+        value.rateLimitResetCredits = {availableCount: 2, credits: null};
+        noticeAfterQuota();
+      }
       if (method === "config/read") await configGate;
       return value;
     };
@@ -237,6 +240,8 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     }
     await poll;
     assert.equal(remaining(), 0, "the pending batch must not roll back a newer quota notification");
+    assert.equal(client.view.freeResetCount, 2, "window notifications cannot suppress a new reset inventory");
+    assert.equal(client.view.currentStreakDays, 7);
     assert.equal(client.view.resumeQuota, null, "an overlapping read cannot authorize recovery");
     assert.equal(client.view.quotaObservedAt, null, "the interrupted read is not a new history observation");
     await client.refresh();
@@ -254,6 +259,9 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     assert.equal(client.view.resumeAccountSince, client.view.resumeQuota.observedAt, "an observed switch starts a new binding boundary");
     assert.equal(client.view.resumeQuota.accountKey, client.view.resumeAccountKey);
     assert.equal(client.view.lifetimeTokens, null, "a partial new-account result cannot inherit old token totals");
+    assert.equal(client.view.currentStreakDays, null);
+    assert.equal(client.view.longestStreakDays, null);
+    assert.equal(client.view.freeResetCount, null);
     assert.equal(client.view.tokenUsageFetchedAt, null, "the new account cannot inherit an old token checkpoint");
     assert.ok(updates.slice(updatesBeforeSwitch).some((item) => item.status === "loading" && item.windows.length === 0));
     const currentView = client.view;
@@ -497,6 +505,30 @@ assert.deepEqual(view.windows, [
 assert.equal(view.todayTokens, 18400);
 assert.equal(view.last7DaysTokens, 27400);
 assert.equal(view.lifetimeTokens, 1250000);
+{
+  const expiry = new Date(2026, 6, 24, 13, 56, 40).getTime() / 1000;
+  const credits = [
+    { status: "available", expiresAt: expiry + 86400 },
+    { status: "available", expiresAt: null },
+    { status: "consumed", expiresAt: expiry - 3600 },
+    { status: "available", expiresAt: now.getTime() / 1000 },
+    { status: "available", expiresAt: expiry, id: "private-reset-id" },
+  ];
+  const stats = (availableCount, rows, currentStreakDays, longestStreakDays) =>
+    normalizeUsageView({ ...rateLimits, rateLimitResetCredits: { availableCount, credits: rows } },
+      { summary: { currentStreakDays, longestStreakDays } }, now);
+  const values = (sample, clock = now.getTime()) => toOfficialUsageSource(sample, clock).metrics
+    .filter(m => /freeReset|StreakDays/.test(m.id)).map(m => m.value);
+  const known = stats(8, credits, 28, 32);
+  assert.deepEqual(values(mergeOfficialLocalUsage(known, null, now)), ["8", "07-24 13:56", "28", "32"]);
+  assert.doesNotMatch(JSON.stringify(known), /private-reset-id/);
+  assert.deepEqual(values(stats(0, credits, 0, 0)), ["0", "--", "0", "0"]);
+  assert.deepEqual(values(stats(2, null, null, 12)), ["2", "--", "--", "12"]);
+  assert.deepEqual(values(stats(1, [{status:"available",expiresAt:null}], 1, 1)), ["1", "--", "1", "1"]);
+  assert.deepEqual(values(stats(-1, [], false, 1.5)), ["--", "--", "--", "--"]);
+  assert.deepEqual(values(view), ["--", "--", "--", "--"]);
+  assert.equal(values(known, expiry * 1000)[1], "--", "expired dates must not linger in a cached sample");
+}
 for (const missing of [null, false, "", " ", []]) {
   const result = normalizeUsageView(rateLimits, { summary: { lifetimeTokens: missing },
     dailyUsageBuckets: [{startDate: "2026-07-22", tokens: missing}] }, now);
@@ -1473,7 +1505,7 @@ try {
     answer(first, base + 239_119, 20_227));
   tracker.setCurrentThreadId(thread);
   const live = await tracker.refresh();
-  assert.deepEqual(speeds(live), ["≈36.5 tok/s", "≈54.0s", "≈22.3 tok/s"]);
+  assert.deepEqual(speeds(live), ["36.5 tok/s", "54.0s", "22.3 tok/s"]);
   assert.equal(live.lastTurnTokens, null, "live speed must not finalize answer tokens");
   assert.equal(metrics(live)[2].outputTokens, 5331);
   assert.equal(metrics(live)[2].durationMs, 239120);
@@ -1483,7 +1515,7 @@ try {
     usage(base + 239_127, 20_000, 908, 100), usage(base + 239_128, 20_000, 908, 100),
     done(first, base + 239_176, 239_176, 55_383));
   const completed = await tracker.refresh();
-  const expected = ["≈39.9 tok/s", "55.4s", "26.1 tok/s"];
+  const expected = ["39.9 tok/s", "55.4s", "26.1 tok/s"];
   assert.deepEqual(speeds(completed), expected);
   assert.equal(completed.liveSpeed, null);
   assert.ok(metrics(completed).every(m => !m.running));
@@ -1504,13 +1536,15 @@ try {
   assert.equal(waiting.lastTurnTokens, completed.lastTurnTokens);
   clock = base + 255_000;
   append(file, usage(base + 254_000, 22_000, 180, 20), usage(base + 254_100, 22_000, 180, 20));
-  assert.deepEqual(speeds(await tracker.refresh()), ["≈40.0 tok/s", "≤4.0s", "≈36.0 tok/s"]);
+  const bounded = await tracker.refresh();
+  assert.deepEqual(speeds(bounded), ["40.0 tok/s", "4.0s", "36.0 tok/s"]);
+  assert.equal(metrics(bounded)[1].upperBound, true);
   clock += 1000;
-  assert.deepEqual(speeds(await tracker.refresh()), ["≈40.0 tok/s", "≤4.0s", "≈30.0 tok/s"],
+  assert.deepEqual(speeds(await tracker.refresh()), ["40.0 tok/s", "4.0s", "30.0 tok/s"],
     "time advances without recounting the last output batch");
   append(file, answer(next, base + 256_000, 1500, "commentary"), usage(base + 257_000, 24_000, 90, 15));
   clock = base + 259_000;
-  assert.deepEqual(speeds(await tracker.refresh()), ["≈25.0 tok/s", "≤4.0s", "≈30.0 tok/s"],
+  assert.deepEqual(speeds(await tracker.refresh()), ["25.0 tok/s", "4.0s", "30.0 tok/s"],
     "a late progress message cannot become the first token of an earlier tool call");
   assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
   assert.deepEqual(speeds(tracker.getThreadView(thread, clock + 301_000)), expected, "a stale task stops ticking");
@@ -1535,7 +1569,7 @@ try {
   await verify(4, (id, end, total) => [
     usage(end - 4000, total - 2000, null, 0), answer(id, end - 5, 2000),
     usage(end - 2, total, 50, 0), done(id, end, 5000, 1000),
-  ], ["≈25.0 tok/s", "1.0s", "--"]);
+  ], ["25.0 tok/s", "1.0s", "--"]);
   await verify(5, (id, end, total) => [
     usage(end - 4000, total, 50, 5), answer(id, end - 5, 2000), taskComplete(end, id, null, 5000),
   ], ["--", "--", "--"]);
@@ -1544,7 +1578,7 @@ try {
   ], ["--", "--", "--"]);
   await verify(7, (id, end, total) => [
     answer(id, end - 5, 1000), usage(end - 2, total, 50, 5), taskComplete(end, id),
-  ], ["≈45.0 tok/s", "--", "--"]);
+  ], ["45.0 tok/s", "--", "--"]);
 } finally {
   rmSync(speedRoot, { recursive: true, force: true });
 }
@@ -2285,6 +2319,11 @@ assert.deepEqual(forecastView.metrics.map((item) => item.value), ["33.5%", "55.8
 assert.equal(forecastView.latestActivity.text, "Codex usage has been reset for all paid plans.");
 assert.equal(forecastView.latestActivity.sourceUrl, "https://x.com/thsottiaux/status/2094588317245509959");
 assert.equal(forecastView.latestActivity.nextRefreshAt, 1000 + TIBO_ACTIVITY_REFRESH_MS);
+const longPost = "First paragraph\n\n" + "Codex update. ".repeat(40) + "\nLast line 🚀";
+assert.equal(normalizeResetForecastView({
+  ...forecastPayload,
+  latestTiboActivity: { ...forecastPayload.latestTiboActivity, text: longPost },
+}).latestActivity.text, longPost);
 const changedTiboPayload = {
   ...forecastPayload,
   latestTiboActivity: {

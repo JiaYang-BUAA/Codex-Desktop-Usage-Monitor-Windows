@@ -891,7 +891,7 @@ function Get-CodexUsageProcessCdpPorts {
   return @(Get-CodexUsageProcessCdpCandidates | Select-Object -ExpandProperty Port -Unique)
 }
 
-function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMilliseconds = 400) {
+function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMilliseconds = 400, [int]$ExitGraceMilliseconds = 0) {
   $candidates = @(Get-CodexUsageProcessCdpCandidates)
   $now = [DateTime]::UtcNow
   $pending = @($candidates | Where-Object {
@@ -903,11 +903,30 @@ function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMil
       return $candidate.Port
     }
   }
-  if ($candidates.Count -gt 0) {
-    $details = ($candidates | Select-Object -First 3 | ForEach-Object { "PID $($_.ProcessId)，端口 $($_.Port)" }) -join '；'
-    throw "Codex 调试端口未就绪（$details）。调试启动进程已超过 $TimeoutSeconds 秒启动期限、已退出或状态无法确认，可能存在上次启动残留。脚本未结束 Codex，请正常退出后重试。"
+  if (!$candidates.Count) { return 0 }
+  # The port can disappear several seconds before the old main process exits.
+  # Share one short grace period across old PIDs, never renew a startup timeout.
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $remaining = if ($pending.Count) { 0 } else { $ExitGraceMilliseconds }
+  while ($true) {
+    $current = @(Get-CodexUsageProcessCdpCandidates)
+    # Both callers check all desktop processes again before allowing a launch.
+    if (!$current.Count) { return 0 }
+    $remaining = [Math]::Min([int]$remaining, [int]($ExitGraceMilliseconds - $timer.ElapsedMilliseconds))
+    if ($remaining -le 0) { break }
+    $delay = [Math]::Min([Math]::Max(1, $PollMilliseconds), $remaining)
+    Start-Sleep -Milliseconds $delay
+    $remaining -= $delay
   }
-  return 0
+  if ($ExitGraceMilliseconds -gt 0) {
+    foreach ($item in $current) {
+      if (Test-CodexUsageCdpPort $item.Port) { return $item.Port }
+    }
+    $current = @(Get-CodexUsageProcessCdpCandidates)
+    if (!$current.Count) { return 0 }
+  }
+  $details = ($current | Select-Object -First 3 | ForEach-Object { "PID $($_.ProcessId)，端口 $($_.Port)" }) -join '；'
+  throw "Codex 调试端口未就绪（$details）。仍检测到 Codex 进程，可能正在退出或存在上次启动残留。脚本未结束 Codex，请正常退出后重试。"
 }
 
 function Test-CodexUsageTcpPortAvailable([int]$Port) {

@@ -72,7 +72,7 @@ try {
   if ($codexRunning -and -not $debugReady) {
     # A process launched with CDP can exist well before its renderer is ready.
     # Do not mistake that loading interval for a native launch without CDP.
-    $activePort = Wait-CodexUsagePendingCdpPort
+    $activePort = Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000
     $debugReady = [bool]$activePort
   }
   if (-not $debugReady) {

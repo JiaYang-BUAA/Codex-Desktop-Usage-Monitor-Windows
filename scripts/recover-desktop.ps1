@@ -4,6 +4,13 @@ param([int]$MonitorId, [int]$DesktopId, [long]$HandoffMs, [int]$Port)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'monitor-utils.ps1')
 
+function Write-RecoveryLog([string]$Result) {
+  try {
+    $stamp = [datetime]::UtcNow.ToString('o')
+    Add-Content -LiteralPath (Join-Path $CodexUsageStateRoot 'desktop-recovery.log') -Value "$stamp monitor=$MonitorId desktop=$DesktopId $Result" -Encoding UTF8
+  } catch {}
+}
+
 function Test-RecoveryOwner {
   $state = Get-CodexUsageState
   return ($state -and $state.injectorPid -eq $MonitorId -and $state.port -eq $Port -and
@@ -55,10 +62,17 @@ function Invoke-DesktopRecovery {
   $candidateId = 0
   $activated = $false
   $reopened = $false
+  $packageErrors = 0
+  $connectionErrors = 0
   while ([datetime]::UtcNow -lt $deadline) {
     if (!(Test-RecoveryOwner)) { return 'superseded' }
     if (!(Get-Process -Id $DesktopId -ErrorAction SilentlyContinue)) {
-      if (!$package) { $package = Get-UpdatedDesktopPackage $previous }
+      if (!$package) {
+        try { $package = Get-UpdatedDesktopPackage $previous } catch {
+          if (++$packageErrors -ge 3) { throw }
+          Write-RecoveryLog "package-retry attempt=$packageErrors"
+        }
+      }
       if ($package) {
         $apps = @(Get-CodexUsageDesktopProcesses)
         if ($apps.Count -gt 1) { return 'ambiguous' }
@@ -85,20 +99,25 @@ function Invoke-DesktopRecovery {
         $expected = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
         $process = Get-Process -Id $candidateId -ErrorAction SilentlyContinue
         if (!$process -or $process.Path -ne $expected) { return 'changed' }
-        if ($app.CommandLine -match '(?:^|\s)--remote-debugging-port(?:=|\s+)') {
+        $hasPort = $app.CommandLine -match '(?:^|\s)--remote-debugging-port(?:=|\s+)'
+        if ($hasPort -or ($app.HasWindow -and ([datetime]::UtcNow - $app.CreationDate.ToUniversalTime()).TotalSeconds -ge 6)) {
           $active = Resolve-CodexUsageCdpPort $Port
-          if ($active -and (Test-RecoveryOwner)) {
-            Connect-RecoveredMonitor $active
+          if (!(Test-RecoveryOwner)) { return 'superseded' }
+          if ($active) {
+            try { Connect-RecoveredMonitor $active } catch {
+              if (++$connectionErrors -ge 3) { throw }
+              Write-RecoveryLog "connect-retry attempt=$connectionErrors port=$active"
+              Start-Sleep -Milliseconds 1000
+              continue
+            }
             if ($activated) { return 'launched' }
             return 'reconnected'
           }
-        } elseif ($app.HasWindow -and ([datetime]::UtcNow - $app.CreationDate.ToUniversalTime()).TotalSeconds -ge 6) {
-          if ($reopened -or !(Test-RecoveryWindow $app $process $expected)) { return 'unconfirmed' }
-          $active = Resolve-CodexUsageCdpPort $Port
-          if ($active -and (Test-RecoveryOwner)) {
-            Connect-RecoveredMonitor $active
-            return 'reconnected'
+          if ($hasPort -or $connectionErrors) {
+            Start-Sleep -Milliseconds 500
+            continue
           }
+          if ($reopened -or !(Test-RecoveryWindow $app $process $expected)) { return 'unconfirmed' }
           $node = Resolve-CodexUsageNodePath
           if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
           if (!(Confirm-DesktopReopen)) { return 'cancelled' }
@@ -120,6 +139,7 @@ function Invoke-DesktopRecovery {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+  Write-RecoveryLog 'worker-started'
   try { $result = Invoke-DesktopRecovery } catch { $result = "unavailable ($($_.Exception.GetType().Name))" }
-  Add-Content -LiteralPath (Join-Path $CodexUsageStateRoot 'desktop-recovery.log') -Value "$(Get-Date -Format s) $result" -Encoding UTF8
+  Write-RecoveryLog $result
 }

@@ -79,12 +79,13 @@ const now = Date.now();
 const currentThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f2";
 const otherThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f4";
 const speedMetrics = [
-  { id: "lastOutputSpeed", value: "≈39.9 tok/s", label: "输出速度", short: "速度", english: "Output speed", hint: /扣除推理.*不足 1 秒/ },
+  { id: "lastOutputSpeed", value: "39.9 tok/s", label: "输出速度", short: "速度", english: "Output speed", hint: /扣除推理.*不足 1 秒/ },
   { id: "firstTokenLatency", value: "55.4s", label: "首字延迟", short: "首字", english: "Time to first token", hint: /首个 Token/ },
   { id: "turnOutputSpeed", value: "26.1 tok/s", label: "综合速度", short: "均速", english: "Turn average speed", hint: /等待工具/ },
 ];
 const primaryResetsAt = new Date(2026, 6, 24, 12, 0).getTime() / 1000;
 const secondaryResetsAt = new Date(2026, 6, 30, 7, 0).getTime() / 1000;
+const tiboPost = "Codex 使用额度已面向所有付费套餐重置。\n\n" + "More details. ".repeat(40) + "\n最后一行";
 const usage = {
   schemaVersion: 2,
   currentThreadId,
@@ -110,6 +111,10 @@ const usage = {
         { id: "primaryRemaining", label: "5小时剩余", display: "5小时 75%", value: "75%", resetsAt: primaryResetsAt, defaultVisible: true },
         { id: "secondaryRemaining", label: "7天剩余", display: "7天 44%", value: "44%", resetsAt: secondaryResetsAt, defaultVisible: false },
         { id: "primaryReset", label: "5小时重置", display: "重置 07-24 12:00", value: "07-24 12:00", defaultVisible: false },
+        { id: "freeResetCount", value: "1", defaultVisible: false },
+        { id: "freeResetExpiresAt", value: "12-26 13:56", defaultVisible: false },
+        { id: "currentStreakDays", value: "28", defaultVisible: false },
+        { id: "longestStreakDays", value: "32", defaultVisible: false },
         { id: "todayTokens", label: "今日 token", display: "今日 128k", value: "128,000", defaultVisible: true },
         { id: "last7DaysTokens", label: "近7天 Token", display: "近7天 240万", value: "240万", defaultVisible: false },
         { id: "lifetimeTokens", label: "累计 token", display: "累计 12m", value: "12,000,000", defaultVisible: false },
@@ -142,7 +147,7 @@ const usage = {
       id: "reset-forecast", label: "重置概率预测（仅供参考）", accountType: "forecast", status: "ready", nextRefreshAt: now + 300000,
       resetMethod: "banked",
       latestActivity: {
-        text: "Codex 使用额度已面向所有付费套餐重置。",
+        text: tiboPost,
         createdAt: now - 3600000,
         sourceUrl: "https://x.com/thsottiaux/status/2094588317245509959",
       },
@@ -288,7 +293,7 @@ try {
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-222px");
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
-  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [10, 6, 4, 8, 4]);
+  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [10, 10, 4, 8, 4]);
   const checkMetricHints = (language) => {
     const hints = new Map();
     for (const row of host.shadowRoot.querySelectorAll(".usage-detail-row")) {
@@ -305,7 +310,7 @@ try {
       if (source === "reset-forecast") assert.ok(hint.includes(metric.match(/\d+/)[0]));
       hints.set(key, hint);
     }
-    assert.equal(hints.size, 32);
+    assert.equal(hints.size, 36);
     assert.notEqual(hints.get("official:todayTokens"), hints.get("api-account:todayTokens"));
     assert.match(hints.get("api-account:todayTokens"), /API/);
     for (const item of host.shadowRoot.querySelectorAll(".usage-summary-item[data-metric]")) {
@@ -320,11 +325,14 @@ try {
   const tiboActivity = columns[2].querySelector(".usage-tibo-activity");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-label").textContent, "Tibo 最新动态");
   assert.equal(host.shadowRoot.querySelector(".usage-reset-method").textContent, "预告方式：发放重置卡");
-  assert.equal(tiboActivity.querySelector(".usage-tibo-activity-text").textContent, "Codex 使用额度已面向所有付费套餐重置。");
+  assert.equal(tiboActivity.querySelector(".usage-tibo-activity-text").textContent, tiboPost);
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").textContent, "打开 X");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").href, "https://x.com/thsottiaux/status/2094588317245509959");
   assert.match(tiboActivity.querySelector(".usage-tibo-activity-time").textContent, /^发布于 \d{2}-\d{2} \d{2}:\d{2}$/);
-  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-tibo-activity-text\s*\{[\s\S]*?-webkit-line-clamp:\s*3;/);
+  const activityStyle = host.shadowRoot.querySelector("style").textContent.match(/\.usage-tibo-activity-text\s*\{([^}]*)\}/)[1];
+  assert.doesNotMatch(activityStyle, /line-clamp|overflow:\s*hidden/);
+  assert.match(activityStyle, /white-space:\s*pre-wrap/);
+  assert.match(activityStyle, /overflow-wrap:\s*anywhere/);
   assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric), ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", ...speedMetrics.map(({ id }) => id), "contextCompactions", "executionTime", "autoResume"]);
   for (const { id } of speedMetrics) {
     const input = columns[0].querySelector(`input[data-metric="${id}"]`);
@@ -363,6 +371,18 @@ try {
   assert.equal(columns[1].querySelector('[data-metric="last7DaysTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "240万");
   assert.equal(columns[1].querySelector('[data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "1200万");
   assert.equal(columns[1].querySelector('[data-metric="requestStatus"]'), null);
+  const officialInput = id => host.shadowRoot.querySelector(`input[data-source="official"][data-metric="${id}"]`);
+  const officialText = id => officialInput(id).closest(".usage-detail-row").querySelector(".usage-detail-value").textContent;
+  for (const [id, value] of Object.entries({
+    freeResetCount: "1 次", freeResetExpiresAt: "12-26 13:56", currentStreakDays: "28 天", longestStreakDays: "32 天",
+  })) {
+    assert.equal(officialText(id),value);
+    assert.equal(officialInput(id).checked,false);
+    officialInput(id).click();
+    const summary = host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+    assert.ok(summary.textContent.includes(value.replace(/ (次|天)/,"$1")) || summary.textContent.includes(value));
+    officialInput(id).click();
+  }
   const usageWithoutTaskMetrics = structuredClone(usage);
   usageWithoutTaskMetrics.sources.session.status = "unavailable";
   usageWithoutTaskMetrics.sources.session.metrics = [];
@@ -759,6 +779,10 @@ try {
   assert.equal(host.shadowRoot.querySelector('input[data-metric="secondaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "resets 07-30 07:00 · 44%");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="todayTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "128K");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "12M");
+  assert.equal(officialText("freeResetCount"), "1 reset");
+  assert.equal(officialText("freeResetExpiresAt"), "12-26 13:56");
+  assert.equal(officialText("currentStreakDays"), "28 days");
+  assert.equal(officialText("longestStreakDays"), "32 days");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Current session tokens");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Total execution time");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "11m31s");
@@ -1127,17 +1151,18 @@ try {
     assert.equal(host.shadowRoot.querySelector('[data-metric="currentStatus"]'), null);
     const durationDetail = () => host.shadowRoot.querySelector('[data-duration-value]');
     const durationSummary = () => host.shadowRoot.querySelector('.usage-summary-item[data-metric="executionTime"]');
-    assert.equal(durationDetail().textContent, "≈1时00分00秒");
-    assert.equal(durationSummary().textContent, "耗时 ≈1时00分00秒");
+    assert.equal(durationDetail().textContent, "1时00分00秒");
+    assert.equal(durationSummary().textContent, "耗时 1时00分00秒");
+    assert.match(durationSummary().title, /含估算值/);
     const unchangedInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
     clockNow += 2500;
     tick();
-    assert.equal(durationDetail().textContent, "≈1时00分02秒");
-    assert.equal(durationSummary().textContent, "耗时 ≈1时00分02秒");
+    assert.equal(durationDetail().textContent, "1时00分02秒");
+    assert.equal(durationSummary().textContent, "耗时 1时00分02秒");
     assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'), unchangedInput, "clock does not rebuild controls");
     clockNow = now + 86400000;
     tick();
-    assert.equal(durationDetail().textContent, "≈1时01分00秒+", "stale feed cannot count an entire offline day");
+    assert.equal(durationDetail().textContent, "1时01分00秒+", "stale feed cannot count an entire offline day");
     assert.match(durationDetail().title, /记录不完整/);
     monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
     assert.equal(durationDetail().textContent, "59分59秒", "official duration replaces estimate");
@@ -1147,17 +1172,18 @@ try {
     const speedRow = (id) => host.shadowRoot.querySelector(`input[data-metric="${id}"]`).closest(".usage-detail-row");
     const speedSummary = (id) => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
     const speedDetail = (id) => speedRow(id).querySelector(".usage-detail-value");
-    const liveUsage = (durationMs, outputTokens, latency) => {
+    const liveUsage = (durationMs, outputTokens, latency, upperBound = false) => {
       const snapshot = timedUsage();
       for (const metric of snapshot.sources.session.metrics) {
         if (!speedMetrics.some(({ id }) => id === metric.id)) continue;
         Object.assign(metric, { running: true, durationMs, sampledAt: new Date(clockNow).toISOString() });
         if (metric.id === "firstTokenLatency") {
           metric.waiting = !latency;
+          metric.upperBound = upperBound;
           metric.value = latency || `…${(durationMs / 1000).toFixed(1)}s`;
         } else if (metric.id === "turnOutputSpeed") {
           metric.outputTokens = outputTokens;
-          metric.value = outputTokens ? `≈${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s` : "--";
+          metric.value = outputTokens ? `${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s` : "--";
         } else metric.value = outputTokens ? "≈31.2 tok/s" : "--";
       }
       return snapshot;
@@ -1183,18 +1209,18 @@ try {
     assert.equal(speedSummary("firstTokenLatency").textContent, "首字 …4.0s");
     assert.match(speedSummary("firstTokenLatency").title, /…4\.0s[\s\S]*等待首条/);
     assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 --", "no fabricated speed before the first usage sample");
-    monitor.updateUsage(liveUsage(5000, 150, "≈2.2s"));
+    monitor.updateUsage(liveUsage(5000, 150, "=2.2s"));
     clockNow += 1000;
     tick();
-    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 ≈2.2s", "first observed latency stops the running wait");
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 ≈25.0 tok/s");
-    assert.match(speedSummary("turnOutputSpeed").title, /≈25\.0 tok\/s[\s\S]*按秒更新/);
-    assert.equal(speedDetail("turnOutputSpeed").textContent, "≈25.0 tok/s");
-    assert.equal(speedDetail("lastOutputSpeed").textContent, "≈31.2 tok/s", "latest call rate holds between snapshots");
+    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 2.2s", "first observed latency stops the running wait");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 25.0 tok/s");
+    assert.match(speedSummary("turnOutputSpeed").title, /25\.0 tok\/s[\s\S]*按秒更新/);
+    assert.equal(speedDetail("turnOutputSpeed").textContent, "25.0 tok/s");
+    assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest call rate holds between snapshots");
     assert.equal(host.shadowRoot.activeElement, editor, "updating metrics does not rebuild focused controls");
     clockNow += 86400000;
     tick();
-    assert.equal(speedDetail("turnOutputSpeed").textContent, "≈2.3 tok/s", "elapsed extrapolation is capped at 60 seconds");
+    assert.equal(speedDetail("turnOutputSpeed").textContent, "2.3 tok/s", "elapsed extrapolation is capped at 60 seconds");
     monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
     clockNow += 2000;
     tick();
@@ -1211,21 +1237,22 @@ try {
       assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, english);
       assert.match(speedRow(id).title, /previous turn/i);
     }
-    assert.equal(speedSummary("lastOutputSpeed").textContent, "Speed ≈39.9 tok/s");
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "Speed 39.9 tok/s");
     host.shadowRoot.querySelector('[data-setting="minimalMode"]').click();
     assert.equal(durationSummary().textContent, "59m59s", "minimal mode omits the label only");
-    assert.equal(speedSummary("lastOutputSpeed").textContent, "≈39.9tok/s");
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "39.9tok/s");
     monitor.updateUsage(timedUsage({ durationMs: 0, estimated: false, incomplete: true, running: false }));
     assert.equal(durationDetail().textContent, "0s+");
     speedRow("firstTokenLatency").querySelector("input").click();
     speedRow("turnOutputSpeed").querySelector("input").click();
-    monitor.updateUsage(liveUsage(8000, 240, "≤3.7s"));
+    monitor.updateUsage(liveUsage(8000, 240, "3.7s", true));
     clockNow += 2000;
     tick();
-    assert.equal(speedSummary("firstTokenLatency").textContent, "≤3.7s");
+    assert.equal(speedSummary("firstTokenLatency").textContent, "3.7s");
+    assert.equal(speedDetail("firstTokenLatency").textContent, "3.7s");
     assert.match(speedSummary("firstTokenLatency").title, /upper bound/);
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "≈24.0tok/s");
-    assert.match(speedSummary("turnOutputSpeed").title, /≈24\.0 tok\/s[\s\S]*every second/);
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "24.0tok/s");
+    assert.match(speedSummary("turnOutputSpeed").title, /24\.0 tok\/s[\s\S]*every second/);
     assert.match(speedRow("lastOutputSpeed").title, /latest call/);
     monitor.updateUsage({ ...usage, currentThreadId: otherThreadId, sources: { ...usage.sources,
       session: { ...usage.sources.session, status: "loading", metrics: [] },

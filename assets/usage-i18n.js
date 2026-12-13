@@ -110,7 +110,8 @@
       probabilityHint: "社区估算的未来 {hours} 小时内发生额外额度重置的概率。与个人额度的定期重置分开计算，不触发续跑。",
       runningHints: Object.freeze({
         lastOutputSpeed: "本轮最近一次调用的非推理输出 Token 除以本次记录间隔，含等待时间。每次写入新用量时更新，结束后改用最终回答的正文速度。",
-        firstTokenLatency: "… 表示正在等待首条输出记录。≈ 按首条助手消息的开始时间估算，≤ 表示仅能从首次用量记录确定上限。本轮结束后用 Codex 记录校准。",
+        firstTokenLatency: "… 表示正在等待首条输出记录。收到后按首条助手消息的开始时间估算，本轮结束后用 Codex 记录校准。",
+        latencyUpperBound: "当前数值是根据首次用量记录推算的首字延迟上限，实际等待时间可能更短。本轮结束后用 Codex 记录校准。",
         turnOutputSpeed: "本轮已记录的输出 Token（含推理）除以已用时间，包含工具等待。用量分批写入，均速按秒更新，本轮结束后校准。",
       }),
       maximum: "最多显示 {count} 项",
@@ -126,11 +127,16 @@
         firstTokenLatency: "Codex 记录的上一轮首个 Token 等待时间。如果先有进度消息，首个 Token 可能早于最终回答。",
         turnOutputSpeed: "上一轮全部输出 Token（含推理）除以整轮用时，计入等待工具执行的时间。",
         contextCompactions: "Codex 为腾出上下文空间而自动压缩本对话历史的次数，按本机日志中的窗口编号统计。",
-        executionTime: "本会话各轮执行耗时之和，包含工具等待，不计两次提问之间的空闲时间。≈ 表示含估算，+ 表示记录不完整。",
+        executionTime: "本会话各轮执行耗时之和，包含工具等待，不计两次提问之间的空闲时间。+ 表示记录不完整。",
+        estimatedDuration: "当前耗时含估算值。",
         autoResume: "开启后，若本对话因官方额度用尽而暂停，确认额度恢复后会向原对话发送一次续跑消息。",
         primaryRemaining: "官方 5 小时额度还剩的百分比。Pro 方案或未返回该周期时显示 --。",
         secondaryRemaining: "官方 7 天额度还剩的百分比。旁边的时间是这个周期的预计重置时间，按本地时区显示。",
         primaryReset: "优先显示官方 5 小时额度的重置时间。没有该周期时，显示 7 天额度的重置时间。",
+        freeResetCount: "官方账户中尚未使用的免费重置次数。勾选只会在监视条显示次数，不会使用重置机会。",
+        freeResetExpiresAt: "已知可用的免费重置中，最早到期的本地时间。没有可用次数或官方未提供到期时间时显示 --。",
+        currentStreakDays: "官方统计的当前连续使用天数。按官方汇总更新，今天的使用可能尚未计入。",
+        longestStreakDays: "官方统计的历史最长连续使用天数。中断后重新开始连续使用，历史纪录仍会保留。",
         todayTokens: "从本机今天零点起，使用官方订阅产生的输入和输出 Token 总和。只统计本机记录。",
         last7DaysTokens: "今天和前六个自然日的订阅用量。以官方汇总为准，更新前先加上本机新增的 Token。",
         lifetimeTokens: "官方返回的累计订阅 Token 数。官方汇总尚未更新时，先加上本机新记录的用量。",
@@ -149,6 +155,8 @@
       }),
       metrics: Object.freeze({
         primaryRemaining: "5小时剩余", secondaryRemaining: "7天剩余", primaryReset: "重置时间",
+        freeResetCount: "免费重置次数", freeResetExpiresAt: "免费重置到期",
+        currentStreakDays: "当前连续使用天数", longestStreakDays: "历史最长连续使用天数",
         todayTokens: "今日 Token", last7DaysTokens: "近7天 Token", lifetimeTokens: "累计 Token", executionTime: "执行总耗时", autoResume: "额度恢复续跑", currentTaskTokens: "当前会话累计 Token",
         lastTurnTokens: "上次回答消耗 Token", cacheHitRate: "总缓存命中率", lastTurnCacheHitRate: "上次回答缓存命中率", contextCompactions: "自动压缩上下文次数", balance: "账户余额", usedQuota: "累计已用额度",
         lastOutputSpeed: "输出速度", firstTokenLatency: "首字延迟", turnOutputSpeed: "综合速度",
@@ -159,6 +167,7 @@
       }),
       compact: Object.freeze({
         primaryRemaining: "5时", secondaryRemaining: "7天", primaryReset: "重置", todayTokens: "今日", last7DaysTokens: "近7天",
+        freeResetCount: "免费重置", freeResetExpiresAt: "重置到期", currentStreakDays: "连续", longestStreakDays: "最长连续",
         lifetimeTokens: "累计", executionTime: "耗时", autoResume: "续跑", currentTaskTokens: "会话", lastTurnTokens: "回答", cacheHitRate: "总缓存", lastTurnCacheHitRate: "上次缓存", contextCompactions: "压缩", balance: "余额",
         lastOutputSpeed: "速度", firstTokenLatency: "首字", turnOutputSpeed: "均速",
         usedQuota: "已用", totalTokens: "累计", lastQuota: "消耗", lastModel: "模型",
@@ -276,7 +285,8 @@
       probabilityHint: "Community estimate of an extra quota reset in the next {hours} hours. This is separate from your scheduled reset and cannot trigger auto-resume.",
       runningHints: Object.freeze({
         lastOutputSpeed: "Non-reasoning output tokens from the latest call divided by the time since the preceding usage sample, including waits. Updates with each sample, then switches to the final answer’s speed.",
-        firstTokenLatency: "… counts the wait for the first output record. ≈ uses the first assistant message’s start time. ≤ is an upper bound from the first usage sample. Codex confirms the timing when the turn ends.",
+        firstTokenLatency: "… counts the wait for the first output record. The first assistant message’s start time gives an estimate until Codex confirms the timing at the end of the turn.",
+        latencyUpperBound: "The first usage sample gives an upper bound. The actual wait may be shorter. Codex confirms the timing when the turn ends.",
         turnOutputSpeed: "Output tokens logged so far, including reasoning, divided by elapsed time including tool waits. Tokens arrive in batches. The average updates every second until the final measurement.",
       }),
       maximum: "Up to {count} items",
@@ -292,11 +302,16 @@
         firstTokenLatency: "Time to the first token recorded by Codex for the previous turn. A progress update may arrive before the final answer.",
         turnOutputSpeed: "All output tokens in the previous turn, including reasoning, divided by the full turn duration, including time spent waiting for tools.",
         contextCompactions: "How often Codex automatically condensed the chat history to free context space, based on the window number in local logs.",
-        executionTime: "Time spent running turns in this chat, including tool waits. Idle gaps between turns are excluded. ≈ includes estimates and + indicates incomplete records.",
+        executionTime: "Time spent running turns in this chat, including tool waits. Idle gaps between turns are excluded. + indicates incomplete records.",
+        estimatedDuration: "This duration includes estimates.",
         autoResume: "If this chat pauses because subscription quota runs out, send one resume message to the original chat after quota recovery is confirmed.",
         primaryRemaining: "Percentage of the official 5-hour allowance left. Shows -- for Pro plans or when this window is unavailable.",
         secondaryRemaining: "Percentage of the official 7-day allowance left. The accompanying reset time uses your local time zone.",
         primaryReset: "Reset time for the 5-hour allowance. When that window is unavailable, the monitor uses the 7-day window.",
+        freeResetCount: "Free resets saved to your account. Selecting this item only displays the count and never redeems a reset.",
+        freeResetExpiresAt: "Earliest known expiration of an available free reset in local time. A dash means there are no resets or the date is unavailable.",
+        currentStreakDays: "Consecutive days of use reported by Codex. Today's activity may not be included yet.",
+        longestStreakDays: "Longest streak of consecutive days of use reported by Codex for this account.",
         todayTokens: "Input and output tokens used with your subscription on this device since local midnight.",
         last7DaysTokens: "Subscription tokens for today and the previous six calendar days. New local usage is added until the official total updates.",
         lifetimeTokens: "Cumulative subscription tokens reported by the service, plus new local usage until the next official total arrives.",
@@ -315,6 +330,8 @@
       }),
       metrics: Object.freeze({
         primaryRemaining: "5-hour remaining", secondaryRemaining: "7-day remaining", primaryReset: "Reset time",
+        freeResetCount: "Free resets", freeResetExpiresAt: "Reset expires",
+        currentStreakDays: "Current streak", longestStreakDays: "Longest streak",
         todayTokens: "Tokens today", last7DaysTokens: "Tokens in last 7 days", lifetimeTokens: "Lifetime tokens", executionTime: "Total execution time", autoResume: "Resume after reset", currentTaskTokens: "Current session tokens",
         lastTurnTokens: "Last answer tokens", cacheHitRate: "Total cache hit rate", lastTurnCacheHitRate: "Last answer cache hit rate", contextCompactions: "Automatic context compactions", balance: "Balance", usedQuota: "Total quota used",
         lastOutputSpeed: "Output speed", firstTokenLatency: "Time to first token", turnOutputSpeed: "Turn average speed",
@@ -325,6 +342,7 @@
       }),
       compact: Object.freeze({
         primaryRemaining: "5h", secondaryRemaining: "7d", primaryReset: "Reset", todayTokens: "Today", last7DaysTokens: "7d tokens",
+        freeResetCount: "Free", freeResetExpiresAt: "Expires", currentStreakDays: "Streak", longestStreakDays: "Longest",
         lifetimeTokens: "Total", executionTime: "Time", autoResume: "Resume", currentTaskTokens: "Session", lastTurnTokens: "Answer", cacheHitRate: "Total cache", lastTurnCacheHitRate: "Last cache", contextCompactions: "Compactions", balance: "Balance",
         lastOutputSpeed: "Speed", firstTokenLatency: "TTFT", turnOutputSpeed: "Avg",
         usedQuota: "Used", totalTokens: "Total", lastQuota: "Cost", lastModel: "Model",
@@ -341,13 +359,25 @@
     const dictionary = messages[locale];
     const t = (key, variables) => interpolate(dictionary[key] ?? messages.zh[key] ?? key, variables);
     t.metric = (id, fallback = id) => dictionary.metrics[id] ?? messages.zh.metrics[id] ?? fallback;
-    t.metricHint = (id, accountType, running = false) => {
-      if (running && accountType === "session" && dictionary.runningHints[id]) return dictionary.runningHints[id];
+    t.metricHint = (id, accountType, metric = {}) => {
+      if (accountType === "session") {
+        if (id === "executionTime" && (metric.estimated || metric.running)) {
+          return `${dictionary.metricHints.executionTime} ${dictionary.metricHints.estimatedDuration}`;
+        }
+        if (id === "firstTokenLatency" && metric.upperBound) return dictionary.runningHints.latencyUpperBound;
+        if (metric.running && dictionary.runningHints[id]) return dictionary.runningHints[id];
+      }
       const hours = /^probability(12|24|48|72)h$/.exec(id)?.[1];
       if (hours) return t("probabilityHint", { hours });
       return dictionary.metricHints[`${accountType}:${id}`] ?? dictionary.metricHints[id] ?? "";
     };
     t.compact = (id, fallback = id) => dictionary.compact[id] ?? messages.zh.compact[id] ?? fallback;
+    t.subscriptionCount = (id, value) => {
+      if (!/^\d+$/.test(value)) return "--";
+      const resets = id === "freeResetCount";
+      if (locale === "zh") return `${value} ${resets ? "次" : "天"}`;
+      return `${value} ${resets ? "reset" : "day"}${value === "1" ? "" : "s"}`;
+    };
     t.language = locale;
     return t;
   };

@@ -17,6 +17,26 @@ try {
   assert.equal(store.recordToken(event,'turn:1'),false);
   assert.equal(store.snapshot().tokenBuckets[0].totalTokens,120);
   store.flush(true);
+  {
+    const live = path.join(temp,'usage-history.json');
+    const archive = path.join(temp,'usage-history-archive.json');
+    const before = await fs.readFile(filePath,'utf8');
+    await fs.writeFile(live,before);
+    const late = () => now + 32*86400000;
+    const rollover = new UsageHistory({filePath:live,now:late});
+    await fs.writeFile(archive,'{');
+    rollover.flush(true);
+    assert.equal(await fs.readFile(live,'utf8'),before);
+    assert.equal(await fs.readFile(archive,'utf8'),'{');
+    await fs.unlink(archive);
+    rollover.flush(true);
+    assert.deepEqual(JSON.parse(await fs.readFile(live,'utf8')).tokenBuckets,[]);
+    await fs.writeFile(live,before);
+    new UsageHistory({filePath:live,now:late}).flush(true);
+    const saved = JSON.parse(await fs.readFile(archive,'utf8'));
+    assert.deepEqual(saved.tokenBuckets,JSON.parse(before).tokenBuckets);
+    assert.equal(saved.seen,undefined);
+  }
   const restored=new UsageHistory({filePath,now:()=>now});
   assert.equal(restored.recordToken(event,'turn:1'),false,'restart must not double count');
   restored.recordToken({...event,tokens:80,outputTokens:null},'turn:2');

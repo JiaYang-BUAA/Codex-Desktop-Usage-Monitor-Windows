@@ -222,6 +222,7 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   $script:pendingCdpProbes = [Collections.Generic.List[int]]::new()
   $script:pendingCdpSleeps = [Collections.Generic.List[int]]::new()
   $script:pendingReadyPort = 0
+  $script:shutdownPolls = 0
   $script:pendingCreateDuringDiscovery = $false
   function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
     if ($Filter -match '^ProcessId = (\d+)$') {
@@ -245,7 +246,7 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   function Start-Sleep([int]$Milliseconds) {
     $script:pendingCdpSleeps.Add($Milliseconds)
     # Simulate the same process exiting between polls, without sleeping.
-    $script:pendingCdpProcesses = @()
+    if (--$script:shutdownPolls -le 0) { $script:pendingCdpProcesses = @() }
   }
   $oldProcess = [pscustomobject]@{
     ProcessId = 501; CreationDate = [DateTime]::UtcNow.AddHours(-2)
@@ -264,6 +265,22 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
     Assert-Startup ($staleFailure -match '调试端口未就绪' -and $staleFailure -match '残留' -and $staleFailure -match 'PID 501') 'Repeated shortcut clicks must identify stale startup processes instead of waiting another 180 seconds.'
   }
   Assert-Startup ($script:pendingCdpProbes.Count -eq 0 -and $script:pendingCdpSleeps.Count -eq 0) 'Expired candidates should return without probing or sleeping.'
+
+  $script:pendingCdpProcesses = @($oldProcess)
+  $script:shutdownPolls = 13
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) -eq 0) 'An exiting desktop must release the same click for a fresh launch.'
+  Assert-Startup ($script:pendingCdpSleeps.Count -eq 13 -and @(Get-CodexUsageDesktopProcesses).Count -eq 0) 'Confirm shutdown before launching.'
+  $script:pendingCdpSleeps.Clear()
+  $script:pendingCdpProcesses = @($oldProcess)
+  $script:shutdownPolls = 100
+  $failure = ''
+  try { [void](Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) } catch { $failure = $_.Exception.Message }
+  Assert-Startup ($failure -match 'PID 501' -and ($script:pendingCdpSleeps | Measure-Object -Sum).Sum -le 8000) 'A live residual must block another launch after one bounded grace period.'
+  $script:pendingReadyPort = 9335
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 800) -eq 9335) 'Reuse a recovered port instead of starting another desktop.'
+  $script:pendingCdpSleeps.Clear()
+  $script:pendingCdpProbes.Clear()
+  $script:shutdownPolls = 0
 
   $freshProcess = [pscustomobject]@{
     ProcessId = 503; CreationDate = [DateTime]::UtcNow.AddSeconds(-2)
@@ -293,6 +310,8 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   Assert-Startup (-not (Wait-CodexUsageCdpPort 9338 20 5000 $budgetCandidate)) 'A candidate that exits must end its wait.'
   Assert-Startup ($script:pendingCdpSleeps.Count -eq 1 -and $script:pendingCdpSleeps[0] -gt 0 -and $script:pendingCdpSleeps[0] -le 2000) 'Only the remaining creation-time budget may be slept, not a new full timeout.'
   Assert-Startup ($script:pendingCdpProbes.Count -eq 1) 'A process exit should stop before the next port probe.'
+  $script:pendingCdpProcesses = @($freshProcess)
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) -eq 0) 'A young desktop can also exit mid-wait without a stale error.'
 
   $script:pendingCdpProbes.Clear()
   $script:pendingCdpSleeps.Clear()

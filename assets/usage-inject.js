@@ -110,6 +110,7 @@
       incomplete: item.incomplete === true,
       running: item.running === true,
       waiting: item.waiting === true,
+      upperBound: item.upperBound === true || String(item.value).startsWith("≤"),
       outputTokens: Number.isSafeInteger(item.outputTokens) && item.outputTokens > 0 ? item.outputTokens : null,
       sampledAt: typeof item.sampledAt === "string" && Number.isFinite(Date.parse(item.sampledAt)) ? item.sampledAt : null,
       resetsAt: finiteNumber(item.resetsAt) && Number(item.resetsAt) > 0 ? Number(item.resetsAt) : null,
@@ -119,7 +120,7 @@
   const normalizeLatestActivity = (value) => {
     const source = value && typeof value === "object" && !Array.isArray(value) ? value : null;
     if (!source) return null;
-    const text = typeof source.text === "string" ? source.text.replace(/\s+/g, " ").trim().slice(0, 500) : "";
+    const text = typeof source.text === "string" ? source.text.trim() : "";
     const createdAt = finiteNumber(source.createdAt) ? Number(source.createdAt) : null;
     const sourceUrl = typeof source.sourceUrl === "string" && /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(source.sourceUrl)
       ? source.sourceUrl
@@ -245,12 +246,10 @@
     return String(Math.round(number));
   };
   const formatLocalizedTokenUnit = (value, language) => {
-    const text = String(value ?? "--");
-    const approximate = text.startsWith("≈");
-    const raw = approximate ? text.slice(1).trim() : text;
+    const raw = String(value ?? "--").replace(/^[≈=]\s*/, "");
     const number = parseTokenUnit(raw);
-    if (number === null) return text;
-    return `${approximate ? "≈" : ""}${language === "en" ? formatEnglishTokenUnit(raw) : formatChineseTokenUnit(number)}`;
+    if (number === null) return raw;
+    return language === "en" ? formatEnglishTokenUnit(raw) : formatChineseTokenUnit(number);
   };
   const formatReset = (timestamp) => {
     if (!timestamp) return "重置时间未知";
@@ -476,6 +475,9 @@
         defaultVisible: true,
       });
     }
+    for (const id of ["freeResetCount", "freeResetExpiresAt"]) {
+      if (metricById.has(id)) rows.push(metricById.get(id));
+    }
     for (const [id, label, compactLabel] of [
       ["todayTokens", "今日 Token", "今日"],
       ["last7DaysTokens", "近7天 Token", "近7天"],
@@ -489,6 +491,9 @@
         ? String(Math.max(0, Math.round(numericValue)))
         : value;
       rows.push({ id, label, display: `${compactLabel} ${displayValue}`, value: displayValue, defaultVisible: false });
+    }
+    for (const id of ["currentStreakDays", "longestStreakDays"]) {
+      if (metricById.has(id)) rows.push(metricById.get(id));
     }
     return rows;
   };
@@ -803,16 +808,13 @@
     .usage-tibo-activity-label { min-width: 0; overflow: hidden; font-size: 10px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
     .usage-tibo-activity-link { flex: 0 0 auto; color: inherit; font-size: 9px; font-weight: 600; opacity: .62; text-underline-offset: 2px; }
     .usage-tibo-activity-text {
-      display: -webkit-box;
       margin-top: 4px;
-      overflow: hidden;
+      white-space: pre-wrap;
       font-size: 10px;
       font-weight: 500;
       line-height: 1.38;
       opacity: .78;
       overflow-wrap: anywhere;
-      -webkit-box-orient: vertical;
-      -webkit-line-clamp: 3;
     }
     .usage-tibo-activity-time { display: block; margin-top: 3px; overflow: hidden; font-size: 9px; opacity: .5; text-overflow: ellipsis; white-space: nowrap; }
     .usage-column-brand {
@@ -990,14 +992,14 @@
 
   const compactSummaryDisplay = (metric) => {
     let display = String(metric?.display ?? "").replace(/\s+/g, "");
-    if (/(?:Reset|nextRefreshAt)$/.test(String(metric?.id ?? ""))) {
+    if (/(?:Reset|nextRefreshAt|freeResetExpiresAt)$/.test(String(metric?.id ?? ""))) {
       display = display.replace(/(\d{2}-\d{2})(\d{2}:\d{2})/, "$1 $2").replace(/后$/, "");
     }
     return display;
   };
   const minimalSummaryDisplay = (metric) => {
     let value = String(metric?.value ?? "--").replace(/\s+/g, "");
-    if (/(?:Reset|nextRefreshAt)$/.test(String(metric?.id ?? ""))) {
+    if (/(?:Reset|nextRefreshAt|freeResetExpiresAt)$/.test(String(metric?.id ?? ""))) {
       value = value.replace(/(\d{2}-\d{2})(\d{2}:\d{2})/, "$1 $2").replace(/后$/, "");
     }
     return value;
@@ -1015,7 +1017,9 @@
     // Never extrapolate the token count or the most recent model call's speed.
     const waiting = metric.id === "firstTokenLatency" && metric.waiting;
     const averaging = metric.id === "turnOutputSpeed" && metric.outputTokens !== null;
-    if (metric.id !== "executionTime" && !(metric.running && (waiting || averaging))) return metric.value || "--";
+    if (metric.id !== "executionTime" && !(metric.running && (waiting || averaging))) {
+      return String(metric.value || "--").replace(/^[≈=≤]\s*/, "");
+    }
     if (!finiteNumber(metric.durationMs)) return "--";
     const sampledAt = Date.parse(metric.sampledAt);
     const elapsed = metric.running && Number.isFinite(sampledAt) ? Math.max(0, now - sampledAt) : 0;
@@ -1023,7 +1027,7 @@
     // reconciles this estimate; never turn a disconnected monitor into a clock.
     const elapsedMs = Number(metric.durationMs) + Math.min(elapsed, 60000);
     if (waiting) return `…${(elapsedMs / 1000).toFixed(1)}s`;
-    if (averaging) return elapsedMs > 0 ? `≈${(metric.outputTokens * 1000 / elapsedMs).toFixed(1)} tok/s` : "--";
+    if (averaging) return elapsedMs > 0 ? `${(metric.outputTokens * 1000 / elapsedMs).toFixed(1)} tok/s` : "--";
     const seconds = Math.floor(elapsedMs / 1000);
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor(seconds / 60) % 60;
@@ -1032,7 +1036,7 @@
     const units = t.language === "en" ? ["h", "m", "s"] : ["时", "分", "秒"];
     const duration = hours ? `${hours}${units[0]}${pad(minutes)}${units[1]}${pad(rest)}${units[2]}`
       : minutes ? `${minutes}${units[1]}${pad(rest)}${units[2]}` : `${rest}${units[2]}`;
-    return `${metric.estimated || metric.running ? "≈" : ""}${duration}${metric.incomplete || elapsed > 60000 ? "+" : ""}`;
+    return `${duration}${metric.incomplete || elapsed > 60000 ? "+" : ""}`;
   };
 
   const summaryTooltip = (source, label, value, hint) =>
@@ -1061,7 +1065,7 @@
       const metric = usage.sources.session?.metrics.find((item) => item.id === id) || { id };
       if (!editing && !metric.running && id !== "executionTime") continue;
       const text = timedSessionValue(metric, t, now);
-      const hint = t.metricHint(id, "session", metric.running);
+      const hint = t.metricHint(id, "session", metric);
       const selector = `[data-source="session"][data-metric="${id}"]`;
       const input = host.shadowRoot.querySelector(`input${selector}`);
       const row = input?.closest(".usage-detail-row");
@@ -1313,13 +1317,14 @@
           const value = metric.id === "autoResume" ? t(autoResumeValueKey)
             : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t)
             : metric.id === "requestStatus" ? localizedStatus
+            : ["freeResetCount", "currentStreakDays", "longestStreakDays"].includes(metric.id) ? t.subscriptionCount(metric.id, metric.value)
             : metric.id.endsWith("Tokens") ? formatLocalizedTokenUnit(metric.value, t.language)
               : metric.value;
           return {
             ...metric,
             value,
             label: t.metric(metric.id, metric.label),
-            hint: t.metricHint(metric.id, source.accountType, metric.running),
+            hint: t.metricHint(metric.id, source.accountType, metric),
             display: `${t.compact(metric.id, metric.label)} ${value || "--"}`,
           };
         }),

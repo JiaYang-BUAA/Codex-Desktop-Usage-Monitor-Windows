@@ -74,12 +74,45 @@ function compactQuotaSamples(samples, now) {
   return kept;
 }
 
+// An hour is replaced as a unit. Replaying a completed migration or a failed
+// rollover must never add its counts twice. Never archive the identity ledger.
+export function mergeTokenArchive(filePath, incoming, now = Date.now(), {fillOnly = false} = {}) {
+  const hours = new Map();
+  function put(b, existing) {
+    if (!b || !validCount(b.start) || b.start > 8640000000000000 || !validCount(b.totalTokens)
+        || ["inputTokens","cachedInputTokens","outputTokens"].some(k => b[k] != null && !validCount(b[k]))
+        || (b.inputTokens != null && b.cachedInputTokens > b.inputTokens)
+        || (existing && hours.has(b.start))) throw new Error("Invalid archive hour");
+    if (fillOnly && !existing && hours.has(b.start)) return;
+    hours.set(b.start, {start:b.start, totalTokens:b.totalTokens, inputTokens:b.inputTokens ?? null,
+      cachedInputTokens:b.cachedInputTokens ?? null, outputTokens:b.outputTokens ?? null});
+  }
+  try {
+    if (statSync(filePath).size > 24*1024*1024) throw new Error("Archive too large");
+    const data = JSON.parse(readFileSync(filePath,"utf8"));
+    if (data.schemaVersion !== 1 || data.tokenScope !== "local" || !Array.isArray(data.tokenBuckets)
+        || !validCount(data.updatedAt)) throw new Error("Invalid archive");
+    for (const b of data.tokenBuckets) put(b,true);
+  } catch (e) { if (e.code !== "ENOENT") throw e; }
+  for (const b of incoming) put(b,false);
+  const tokenBuckets = [...hours.values()].sort((a,b) => a.start-b.start);
+  const json = JSON.stringify({schemaVersion:1,tokenScope:"local",updatedAt:now,tokenBuckets});
+  if (hours.size > 200000 || Buffer.byteLength(json) > 24*1024*1024) throw new Error("Archive too large");
+  const temp = filePath + "." + process.pid + ".tmp";
+  try {
+    writeFileSync(temp,json,{flush:true});
+    renameSync(temp,filePath);
+  } finally { try { unlinkSync(temp); } catch {} }
+  return tokenBuckets;
+}
+
 // Stores aggregates and hashed event identities only, never conversation text.
 export class UsageHistory {
   constructor({ filePath = null, now = () => Date.now() } = {}) {
     this.filePath = filePath;
     this.now = now;
     this.buckets = new Map();
+    this.expired = new Map();
     this.seen = new Map();
     this.quotaSamples = [];
     this.pendingQuota = null;
@@ -141,7 +174,14 @@ export class UsageHistory {
     if (!force && now - this.lastPrune < HOUR) return;
     this.lastPrune = now;
     const cutoff = now - RETENTION;
-    for (const [key,b] of this.buckets) if (b.start < cutoff || b.start > now + HOUR) { this.buckets.delete(key); this.changed(); }
+    for (const [key,b] of this.buckets) {
+      // Only retire complete hours outside the accepted event window.
+      if (b.start + HOUR <= cutoff || b.start > now + HOUR) {
+        if (this.filePath && b.start < cutoff) this.expired.set(key,b);
+        this.buckets.delete(key);
+        this.changed();
+      }
+    }
     for (const [key,at] of this.seen) if (at < cutoff || at > now + HOUR) { this.seen.delete(key); this.changed(); }
     if (this.seen.size < MAX_EVENTS && this.error === CAPACITY_ERROR) { this.error = null; this.cached = null; }
     if (this.pendingQuota && (this.pendingQuota.at < cutoff || this.pendingQuota.at > now)) this.pendingQuota = null;
@@ -234,6 +274,11 @@ export class UsageHistory {
     try {
       mkdirSync(path.dirname(this.filePath),{recursive:true});
       writeFileSync(temp,JSON.stringify({...this.snapshot(),seen:[...this.seen]}));
+      if (this.expired.size) {
+        const {dir,name} = path.parse(this.filePath);
+        mergeTokenArchive(path.join(dir,name + "-archive.json"),this.expired.values(),now);
+        this.expired.clear();
+      }
       renameSync(temp,this.filePath);
       this.dirty = false;
       if (this.error === SAVE_ERROR) { this.error = null; this.cached = null; }

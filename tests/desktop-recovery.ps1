@@ -22,7 +22,14 @@ function Get-CodexUsageState {
   return [pscustomobject]@{injectorPid=41; port=9335; desktop=@{processId=42; version='1.0.0.0'}
     injectorPath=(Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\injector.mjs')}
 }
-function Get-AppxPackage($Name,$ErrorAction) { return $pkg }
+$packageFailures = 0
+$connectionFailures = 0
+$recoveryEvents = [Collections.Generic.List[string]]::new()
+function Write-RecoveryLog($Result) { $script:recoveryEvents.Add($Result) }
+function Get-AppxPackage($Name,$ErrorAction) {
+  if ($script:packageFailures -gt 0) { $script:packageFailures--; throw 'Package registration pending' }
+  return $pkg
+}
 function Get-CodexUsageDesktopProcesses {
   if ($script:launched) {
     $script:ready = 9337
@@ -41,7 +48,10 @@ function Confirm-DesktopReopen {
 function Resolve-CodexUsageCdpPort { return $script:ready }
 function Resolve-CodexUsageAvailablePort { return 9337 }
 function Start-CodexUsagePackagedCodex { $script:launched++; return @{ProcessId=44} }
-function Connect-RecoveredMonitor($SelectedPort) { $script:connected=$SelectedPort }
+function Connect-RecoveredMonitor($SelectedPort) {
+  if ($script:connectionFailures -gt 0) { $script:connectionFailures--; throw 'Port not ready' }
+  $script:connected=$SelectedPort
+}
 function Check-Recovery($Expected, $Closes=0, $Launches=0, $Connection=0) {
   $script:closed=0; $script:launched=0; $script:connected=0; $script:waits=0; $mock.HasExited=$false
   $result=Invoke-DesktopRecovery
@@ -61,6 +71,15 @@ $apps=@($window)
 $window.CommandLine=$exe+' --remote-debugging-port=9338'
 $ready=9338
 Check-Recovery 'reconnected' 0 0 9338
+$packageFailures=1
+$connectionFailures=1
+Check-Recovery 'reconnected' 0 0 9338
+if (($recoveryEvents -join ',') -ne 'package-retry attempt=1,connect-retry attempt=1 port=9338') { throw 'Transient failures must log and retry without reopening.' }
+$connectionFailures=4
+try { Check-Recovery 'reconnected' 0 0 9338; throw 'Missing retry limit' } catch {
+  if ($_.Exception.Message -ne 'Port not ready' -or $connectionFailures -ne 1 -or $closed -or $launched) { throw }
+}
+$connectionFailures=0
 $ready=0
 $window.CommandLine=$exe+' codex://threads/example'
 Check-Recovery 'unconfirmed'

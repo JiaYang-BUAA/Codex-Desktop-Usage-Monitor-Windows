@@ -1681,6 +1681,27 @@ export class LocalCodexTokenTracker {
   }
 }
 
+function subscriptionStats(limits, usage, now = Date.now()) {
+  const resets = limits?.rateLimitResetCredits;
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  // Detail rows may be capped or absent. Only the service knows the total.
+  const freeResetCount = count(resets?.availableCount);
+  let freeResetExpiresAt = null;
+  if (freeResetCount > 0 && Array.isArray(resets.credits)) {
+    for (const credit of resets.credits) {
+      const expiry = credit?.expiresAt;
+      if (credit?.status !== "available" || !Number.isSafeInteger(expiry) || expiry * 1000 <= Number(now)
+          || !Number.isFinite(new Date(expiry * 1000).getTime())) continue;
+      if (freeResetExpiresAt === null || expiry < freeResetExpiresAt) freeResetExpiresAt = expiry;
+    }
+  }
+  return {
+    freeResetCount, freeResetExpiresAt,
+    currentStreakDays: count(usage?.summary?.currentStreakDays),
+    longestStreakDays: count(usage?.summary?.longestStreakDays),
+  };
+}
+
 export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = new Date(), accountResponse = null) {
   const planTypeValue = rateLimitResponse?.rateLimitsByLimitId?.codex?.planType
     ?? rateLimitResponse?.rateLimits?.planType ?? accountResponse?.account?.planType;
@@ -1731,6 +1752,7 @@ export function normalizeUsageView(rateLimitResponse, tokenUsageResponse, now = 
   return {
     status: windows.length || todayTokens !== null ? "ready" : "unavailable",
     planType,
+    ...subscriptionStats(rateLimitResponse, tokenUsageResponse, now),
     windows: windows.map(({ position, ...item }) => item),
     todayTokens,
     last7DaysTokens,
@@ -1899,6 +1921,18 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
     value: resetValue,
     defaultVisible: false,
   });
+  const addCount = (id, label, unit) => {
+    const count = view?.[id];
+    const value = Number.isSafeInteger(count) && count >= 0 ? String(count) : "--";
+    metrics.push({ id, label, value, display: `${label} ${value}${value === "--" ? "" : unit}`, defaultVisible: false });
+  };
+  addCount("freeResetCount", "免费重置次数", "次");
+  const expiry = view?.freeResetExpiresAt;
+  const expiryValue = view?.freeResetCount > 0 && expiry * 1000 > now ? formatMetricReset(expiry) : "--";
+  metrics.push({
+    id: "freeResetExpiresAt", label: "免费重置到期", value: expiryValue,
+    display: `免费重置到期 ${expiryValue}`, defaultVisible: false,
+  });
   if (view?.tokenUsageAvailable || (view?.todayTokens !== null && view?.todayTokens !== undefined)) {
     const todayValue = view?.todayTokens === null || view?.todayTokens === undefined
       ? "--"
@@ -1933,6 +1967,8 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
       defaultVisible: false,
     });
   }
+  addCount("currentStreakDays", "当前连续使用天数", "天");
+  addCount("longestStreakDays", "历史最长连续使用天数", "天");
   return {
     id: "official",
     label: "官方订阅",
@@ -1948,7 +1984,7 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
 export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT_REFRESH_MS) {
   const durationMs = Number.isSafeInteger(view?.executionTimeMs) && view.executionTimeMs >= 0 ? view.executionTimeMs : null;
   const seconds = durationMs === null ? 0 : Math.floor(durationMs / 1000);
-  const durationValue = durationMs === null ? "--" : `${view?.executionTimeEstimated ? "≈" : ""}${seconds >= 3600 ? `${Math.floor(seconds / 3600)}时` : ""}${seconds >= 60 ? `${Math.floor(seconds / 60) % 60}分` : ""}${seconds % 60}秒${view?.executionTimeIncomplete ? "+" : ""}`;
+  const durationValue = durationMs === null ? "--" : `${seconds >= 3600 ? `${Math.floor(seconds / 3600)}时` : ""}${seconds >= 60 ? `${Math.floor(seconds / 60) % 60}分` : ""}${seconds % 60}秒${view?.executionTimeIncomplete ? "+" : ""}`;
   const currentSessionValue = view?.currentTaskTokens === null || view?.currentTaskTokens === undefined
     ? "--"
     : formatMetricTokens(view.currentTaskTokens);
@@ -1968,13 +2004,13 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
     running: true, durationMs: live.durationMs, sampledAt: view.executionTimeUpdatedAt || new Date(now).toISOString(),
   } : {};
   const outputSpeed = ready && Number.isFinite(view.lastOutputSpeed) && view.lastOutputSpeed > 0
-    ? `≈${view.lastOutputSpeed.toFixed(1)} tok/s` : "--";
+    ? `${view.lastOutputSpeed.toFixed(1)} tok/s` : "--";
   const latency = live?.waiting ? `…${(live.durationMs / 1000).toFixed(1)}s`
-    : live?.upperBound ? `≤${(Math.ceil(view.firstTokenLatencyMs / 100) / 10).toFixed(1)}s`
+    : live?.upperBound ? `${(Math.ceil(view.firstTokenLatencyMs / 100) / 10).toFixed(1)}s`
     : ready && Number.isSafeInteger(view.firstTokenLatencyMs) && view.firstTokenLatencyMs >= 0
-      ? `${live ? "≈" : ""}${(view.firstTokenLatencyMs / 1000).toFixed(1)}s` : "--";
+      ? `${(view.firstTokenLatencyMs / 1000).toFixed(1)}s` : "--";
   const turnSpeed = ready && Number.isFinite(view.turnOutputSpeed) && view.turnOutputSpeed > 0
-    ? `${live ? "≈" : ""}${view.turnOutputSpeed.toFixed(1)} tok/s` : "--";
+    ? `${view.turnOutputSpeed.toFixed(1)} tok/s` : "--";
   return {
     id: "session",
     label: "本会话",
@@ -2028,6 +2064,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         id: "firstTokenLatency",
         ...timing,
         waiting: live?.waiting === true,
+        upperBound: live?.upperBound === true,
         label: "首字延迟",
         value: latency,
         display: `首字 ${latency}`,
@@ -2054,7 +2091,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
         id: "executionTime",
         label: "执行总耗时",
         display: `耗时 ${durationValue}`,
-        detail: `执行总耗时：${durationValue}；已完成轮次优先使用记录的实际耗时，≈ 表示估算，+ 表示历史记录不完整。`,
+        detail: `执行总耗时：${durationValue}；${view?.executionTimeEstimated ? "含估算时间，" : ""}+ 表示历史记录不完整。`,
         value: durationValue,
         durationMs,
         estimated: view?.executionTimeEstimated === true,
@@ -2737,7 +2774,7 @@ const resetForecastMetric = (id, label, hours, probability = null) => {
 const normalizeTiboActivity = (value, { now, refreshMs, previous = null }) => {
   if (previous && Number(previous.nextRefreshAt) > now) return previous;
   const source = value && typeof value === "object" && !Array.isArray(value) ? value : null;
-  const text = String(source?.text || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  const text = typeof source?.text === "string" ? source.text.trim() : "";
   const createdAt = Date.parse(String(source?.createdAt || ""));
   const sourceUrl = String(source?.sourceUrl || "").trim();
   const validUrl = /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(sourceUrl);
@@ -3089,7 +3126,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.6" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.3.7" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
@@ -3233,6 +3270,7 @@ export class UsageClient {
     this.configSnapshot = null;
     this.emit({
       ...this.view, status: "loading", windows: [], planType: null,
+      ...subscriptionStats(null, null),
       todayTokens: null, last7DaysTokens: null, lifetimeTokens: null,
       resumeAccountKey: null, resumeAccountSince: null, resumeQuota: null,
       tokenUsageAvailable: false, latestUsageDate: null, tokenUsageFetchedAt: null,
@@ -3361,6 +3399,10 @@ export class UsageClient {
             for (const [id, patch] of updates) byId[id] = mergeRateLimitSnapshot(byId[id], patch);
             this.rateLimits = { ...this.rateLimits, rateLimitsByLimitId: byId };
           }
+        }
+        // A concurrent quota notification supersedes the window, not the reset inventory.
+        if (!freshQuotaRead && limitsResult.status === "fulfilled" && this.rateLimits) {
+          this.rateLimits = { ...this.rateLimits, rateLimitResetCredits: limitsResult.value?.rateLimitResetCredits ?? null };
         }
         if (usageResult.status === "fulfilled") this.tokenUsage = usageResult.value;
         if (accountResult.status === "fulfilled") this.accountSnapshot = accountResult.value;

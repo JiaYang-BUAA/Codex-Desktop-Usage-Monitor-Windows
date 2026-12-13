@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { createDesktopRecovery, desktopIdle, handoffTime, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
 import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
@@ -21,9 +23,14 @@ const now = Date.now();
       assert.equal(handoffTime(invalid, now, desktop.version), null);
     }
     assert.equal(handoffTime(event, now + 70000, desktop.version), null);
+    const idleEvent = event.replace("trigger=user", "trigger=idle");
+    assert.equal(handoffTime(idleEvent, now, desktop.version), now);
+    assert.equal(handoffTime(idleEvent, now, "26.1.2.4"), null);
+    assert.equal(handoffTime(idleEvent.replace(time, new Date(now+6000).toISOString()), now, desktop.version), null);
     const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...time.slice(0,10).split("-"));
     await fs.mkdir(logs, {recursive:true});
-    await fs.writeFile(path.join(logs, "codex-desktop-fixture-456-t0-i1-000000-0.log"), "x".repeat(70000) + "\n" + event);
+    const desktopLog = path.join(logs, "codex-desktop-fixture-456-t0-i1-000000-0.log");
+    await fs.writeFile(desktopLog, "x".repeat(70000) + "\n" + event);
     assert.equal(await recentHandoff(local, {...desktop, processId: 123}, now), null);
     assert.equal(await recentHandoff(local, desktop, now), now);
     const state = path.join(local, "CodexUsageMonitor");
@@ -45,6 +52,47 @@ const now = Date.now();
     await recovery.observe(now+3000,0);
     assert.equal(launches.length,1,"a single handoff must never trigger a restart loop");
     assert.equal(launches[0].at(-3), String(now));
+    const recoveryLog = path.join(state, "desktop-recovery.log");
+    let tries = 0;
+    const retry = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:()=>{
+      const child = new EventEmitter();
+      child.unref = () => {};
+      if (++tries === 1) queueMicrotask(()=>child.emit("error", Object.assign(new Error(),{code:"ENOENT"})));
+      else child.pid = 123;
+      return child;
+    }});
+    await retry.observe(null,1);
+    await retry.observe(now,0);
+    await retry.observe(now,0);
+    clock = now + 31000;
+    await retry.observe(now,0);
+    assert.equal(tries,2,"retry a failed worker spawn, never duplicate a successful one");
+    assert.match(await fs.readFile(recoveryLog,"utf8"), /worker-error .*code=ENOENT/);
+    await fs.writeFile(desktopLog, "normal quit");
+    const quit = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:()=>{ tries++; }});
+    await quit.observe(null,1);
+    for(let i=0;i<5;i++) await quit.observe(now,0);
+    assert.equal(tries,2,"a normal exit must not start recovery");
+    assert.match(await fs.readFile(recoveryLog,"utf8"), /no-matching-handoff/);
+    if (process.platform === "win32") {
+      // Use the real hidden PowerShell worker against isolated state. An explicit
+      // custom path disqualifies recovery before any desktop or package lookup.
+      await fs.writeFile(desktopLog, idleEvent);
+      let workerChild;
+      const worker = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:(exe,args,options)=>{
+        workerChild = spawn(exe,args,{...options, timeout:15000,
+          env:{...process.env,LOCALAPPDATA:local,CODEX_USAGE_DESKTOP_PATH:"test-disabled"}});
+        return workerChild;
+      }});
+      await worker.observe(null,1);
+      await worker.observe(now,0);
+      assert.ok(workerChild);
+      workerChild.ref();
+      if (workerChild.exitCode === null) await once(workerChild,"exit");
+      assert.equal(workerChild.exitCode,0);
+      const result = await fs.readFile(recoveryLog,"utf8");
+      assert.match(result,/worker-started[\s\S]*superseded/,"exit code alone cannot prove the worker ran");
+    }
     assert.equal(await desktopIdle(local,now),false,"unknown activity is not idle");
     const sqlite = await import("node:sqlite").catch(()=>null);
     if (sqlite) {
