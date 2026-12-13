@@ -38,6 +38,20 @@ try {
     assert.equal(saved.seen,undefined);
   }
   const restored=new UsageHistory({filePath,now:()=>now});
+  {
+    const ledgerPath = path.join(temp, "multi-batch.json");
+    const history = new UsageHistory({filePath:ledgerPath, now:()=>now});
+    const previous = history.snapshot();
+    for (let i=0; i<4097; i++) history.recordToken(event, "event-" + i);
+    assert.equal(history.snapshot().quotaSamples, previous.quotaSamples);
+    history.recordQuota({quotaObservedAt:now, windows:[{windowDurationMins:10080,remainingPercent:50}]});
+    assert.equal(previous.quotaSamples.length, 0);
+    assert.equal(history.snapshot().quotaSamples.length, 1);
+    history.flush(true);
+    const reloaded = new UsageHistory({filePath:ledgerPath, now:()=>now});
+    assert.deepEqual(reloaded.seen, history.seen);
+    assert.equal(reloaded.recordToken(event, "event-4096"), false);
+  }
   assert.equal(restored.recordToken(event,'turn:1'),false,'restart must not double count');
   restored.recordToken({...event,tokens:80,outputTokens:null},'turn:2');
   assert.equal(restored.snapshot().tokenBuckets[0].totalTokens,200);

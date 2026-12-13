@@ -227,7 +227,7 @@
     const resetForecastVisible = host.dataset.resetForecast !== "false";
     const baseColumnCount = (apiColumnsVisible ? 4 : 2) + (resetForecastVisible ? 1 : 0);
     const columnCount = Math.max(baseColumnCount, Number.parseInt(host.dataset.columnCount, 10) || baseColumnCount);
-    const columnWidths = [230, 230];
+    const columnWidths = [240, 240];
     if (resetForecastVisible) columnWidths.push(160);
     if (apiColumnsVisible) columnWidths.push(230, 170);
     while (columnWidths.length < columnCount) columnWidths.push(230);

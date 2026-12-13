@@ -312,13 +312,24 @@ let historySequence = 0;
 async function transmitUsage(session, value, request) {
   const history = value.usageHistory;
   const cache = session.historyCache;
-  if (history && cache?.snapshot === history) {
+  // Token changes are much more frequent than quota samples. Reuse the
+  // immutable quota series separately, only in the renderer that acknowledged it.
+  if (history && cache && Array.isArray(history.quotaSamples)
+      && cache.snapshot.quotaSamples === history.quotaSamples) {
     const { usageHistory, ...delta } = value;
+    const same = cache.snapshot === history;
+    const { quotaSamples, ...rest } = history;
+    const nextKey = same ? cache.key : `${process.pid}:${++historySequence}`;
     const result = await session.evaluate(`(() => {
       const state = window[${JSON.stringify(STATE_KEY)}];
       if (state?.historyKey !== ${JSON.stringify(cache.key)} || !state.usage?.usageHistory) return null;
-      return state.updateUsage({ ...${JSON.stringify(delta)}, usageHistory: state.usage.usageHistory });
+      const previous = state.usage.usageHistory;
+      const updated = state.updateUsage({ ...${JSON.stringify(delta)}, usageHistory: ${same
+        ? "previous" : `{ ...${JSON.stringify(rest)}, quotaSamples: previous.quotaSamples }`} });
+      if (updated) state.historyKey = ${JSON.stringify(nextKey)};
+      return updated;
     })()`);
+    if (result) session.historyCache = { key: nextKey, snapshot: history };
     if (result !== null) return result;
     // A reload lost the renderer cache. Never replay an old update over a newer one.
     if (session.latestUsageRequest !== request) return true;

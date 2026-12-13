@@ -181,6 +181,11 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "second");
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, initial);
   assert.ok(!requests.at(-1).includes("quotaSamples"), "unchanged chart data stays in the renderer");
+  await sendUsage(session, { ...usage, usageHistory: { ...history, tokenBuckets: [{ totalTokens: 42 }] } });
+  const partial = page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory;
+  assert.equal(partial.tokenBuckets[0].totalTokens, 42);
+  assert.equal(partial.quotaSamples, initial.quotaSamples);
+  assert.ok(!requests.at(-1).includes(JSON.stringify(history.quotaSamples)), "token updates omit the unchanged quota series");
   const changed = { ...usage, usageHistory: { ...history, error: "save failed" } };
   await sendUsage(session, changed);
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.error, "save failed", "same timestamp can carry a new snapshot");
@@ -192,11 +197,12 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
   await Promise.all(["A", "B", "C"].map(currentThreadId => sendUsage(session, { ...changed, currentThreadId })));
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "C", "cache recovery must not lose a later thread");
-  const nextHistory = { ...history, updatedAt: 2 };
+  const nextHistory = { ...history, updatedAt: 2, quotaSamples: [...history.quotaSamples, 97] };
   requests.length = 0;
   await Promise.all(Array.from({ length: 10 }, (_, i) =>
     sendUsage(session, { usageHistory: nextHistory, currentTaskTokens: i })));
   assert.equal(requests.filter(source => source.includes("quotaSamples")).length, 1, "one full transfer per new snapshot");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.quotaSamples.at(-1), 97);
   assert.equal(requests.length, 2, "only send the initial and newest updates during a burst");
   assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentTaskTokens, 9);
   const other = { evaluate: session.evaluate };

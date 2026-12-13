@@ -614,18 +614,26 @@ function Resolve-CodexUsageRunnableCliPath {
   }
 
   New-Item -ItemType Directory -Force -Path $MirrorRoot | Out-Null
-  $temporary = Join-Path $MirrorRoot ".$fingerprint-$PID.tmp"
+  $temporary = Join-Path $MirrorRoot ".$fingerprint-$([guid]::NewGuid().ToString('N')).tmp"
   try {
     $sourceStream = $null
     $destinationStream = $null
     try {
       $sourceStream = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-      $destinationStream = [IO.File]::Open($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      $destinationStream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
       $sourceStream.CopyTo($destinationStream, 1MB)
       $destinationStream.Flush()
     } finally {
       if ($destinationStream) { $destinationStream.Dispose() }
       if ($sourceStream) { $sourceStream.Dispose() }
+    }
+    # Windows transparently decompresses read-only executable images. Only
+    # compress our new copy, never the Store package or the independent CLI.
+    if ($source.Length -ge 1MB) {
+      try {
+        $compact = Join-Path ([Environment]::SystemDirectory) 'compact.exe'
+        [void](Invoke-CodexUsageProcessWithTimeout -FilePath $compact -ArgumentLine ('/C /Q /EXE:XPRESS8K "' + $temporary + '"') -TimeoutMs 5000)
+      } catch { Write-Verbose 'CLI mirror compression unavailable. Using the regular copy.' }
     }
     if ((Get-Item -LiteralPath $temporary -ErrorAction Stop).Length -ne $source.Length) { throw '复制后的 Codex CLI 大小不一致。' }
     Move-Item -LiteralPath $temporary -Destination $destination -Force
@@ -636,7 +644,8 @@ function Resolve-CodexUsageRunnableCliPath {
   }
 
   Get-ChildItem -LiteralPath $MirrorRoot -Filter 'codex-*.exe' -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -ne $destination } |
+    Where-Object { $_.FullName -ne $destination -and $_.Name -match '^codex-[a-f0-9]{20}\.exe$' -and
+      -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
     Remove-Item -Force -ErrorAction SilentlyContinue
   return $destination
 }
@@ -1081,6 +1090,110 @@ function Write-CodexUsageState($State) {
   } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }
 
+function Test-CodexUsagePlainDirectory([string]$Path) {
+  $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  if (-not $dir.PSIsContainer) { return $false }
+  while ($dir) {
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    $dir = $dir.Parent
+  }
+  return $true
+}
+
+function Remove-CodexUsageExpiredLogs($PreviousState) {
+  try {
+    if (-not (Test-CodexUsagePlainDirectory $CodexUsageStateRoot)) { return }
+    $protected = foreach ($record in @($PreviousState, (Get-CodexUsageState))) {
+      if ($record) { $record.stdoutPath; $record.stderrPath }
+    }
+    $cutoff = [DateTime]::UtcNow.AddDays(-7)
+    foreach ($log in Get-ChildItem -LiteralPath $CodexUsageStateRoot -File -Filter 'injector-*.log') {
+      if ($log.Name -notmatch '^injector-\d+-\d{17}(-error)?\.log$' -or
+          $log.LastWriteTimeUtc -ge $cutoff -or $log.FullName -in $protected -or
+          $log.LinkType -or ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+      try {
+        # Only retire a closed log, including when a second launcher is active.
+        [IO.File]::Open($log.FullName, 'Open', 'Read', 'None').Dispose()
+        Remove-Item -LiteralPath $log.FullName -ErrorAction Stop
+      } catch { continue }
+    }
+  } catch { Write-Verbose "Skipping log maintenance: $($_.Exception.Message)" }
+}
+
+# Only fresh installs in the standard version directory get a receipt.
+# An existing or manually modified installation is not an automatic cleanup target.
+function Write-CodexUsageInstallReceipt([string]$Directory, [string[]]$Files) {
+  $standard = Join-Path $env:LOCALAPPDATA "Programs\CodexUsageMonitor\$CodexUsageVersion"
+  if ($Directory -ne $standard -or -not (Test-CodexUsagePlainDirectory $Directory)) { return }
+  $receipts = Join-Path $CodexUsageStateRoot 'updates'
+  New-Item -ItemType Directory -Path $receipts -Force | Out-Null
+  if (-not (Test-CodexUsagePlainDirectory $receipts)) { return }
+  $hashes = @{}
+  foreach ($file in $Files) {
+    $hashes[$file.Replace('/','\')] = (Get-FileHash -LiteralPath (Join-Path $CodexUsageRoot $file) -Algorithm SHA256).Hash
+  }
+  $receipt = Join-Path $receipts "installed-$CodexUsageVersion.json"
+  $stream = [IO.File]::Open($receipt, 'CreateNew', 'Write', 'None')
+  try {
+    $bytes = $CodexUsageUtf8.GetBytes(($hashes | ConvertTo-Json -Compress))
+    $stream.Write($bytes, 0, $bytes.Length)
+  } finally { $stream.Dispose() }
+}
+
+function Remove-CodexUsagePristineVersion($Directory, $Receipt) {
+  if ($Receipt.LinkType -or $Receipt.Length -gt 256KB -or -not (Test-CodexUsagePlainDirectory $Directory.FullName)) { return }
+  $hashes = Get-Content -LiteralPath $Receipt.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not $hashes.VERSION -or -not $hashes.'scripts\injector.mjs' -or -not $hashes.'config\package-files.json') { return }
+  $dirs = @($Directory.FullName)
+  $files = @()
+  for ($i = 0; $i -lt $dirs.Count; $i++) {
+    foreach ($item in Get-ChildItem -LiteralPath $dirs[$i] -Force -ErrorAction Stop) {
+      if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+      $relative = $item.FullName.Substring($Directory.FullName.Length + 1)
+      if ($item.PSIsContainer) {
+        if (-not @($hashes.PSObject.Properties.Name | Where-Object { $_.StartsWith("$relative\") }).Count) { return }
+        $dirs += $item.FullName
+      } else {
+        if (-not $hashes.PSObject.Properties[$relative] -or $item.Length -gt 64MB -or
+            (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $hashes.$relative) { return }
+        $files += $item.FullName
+      }
+    }
+  }
+  if ($files.Count -ne @($hashes.PSObject.Properties).Count -or
+      [IO.File]::ReadAllText((Join-Path $Directory.FullName 'VERSION')).Trim() -ne $Directory.Name) { return }
+  # Delete only the checked files. A newly arrived file prevents removing its directory.
+  foreach ($file in $files) { [IO.File]::Delete($file) }
+  for ($i = $dirs.Count - 1; $i -ge 0; $i--) { [IO.Directory]::Delete($dirs[$i], $false) }
+  [IO.File]::Delete($Receipt.FullName)
+}
+
+function Remove-CodexUsageSupersededVersions([string]$PreviousVersion) {
+  $base = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsageMonitor'
+  $receipts = Join-Path $CodexUsageStateRoot 'updates'
+  if ($CodexUsageRoot -ne (Join-Path $base $CodexUsageVersion) -or
+      $PreviousVersion -notmatch '^\d+\.\d+\.\d+$' -or [version]$PreviousVersion -ge [version]$CodexUsageVersion -or
+      -not (Test-CodexUsagePlainDirectory $receipts) -or -not (Test-CodexUsagePlainDirectory $CodexUsageRoot)) { return }
+  $runtime = Get-CodexUsageState
+  if (-not $runtime -or $runtime.startupPhase -ne 'ready' -or -not $runtime.startupVerifiedAt -or
+      $runtime.injectorPath -ne (Join-Path $CodexUsageRoot 'scripts\injector.mjs') -or
+      -not (Test-Path -LiteralPath (Join-Path $base "$PreviousVersion\scripts\injector.mjs") -PathType Leaf)) { return }
+  $active = $null
+  foreach ($directory in Get-ChildItem -LiteralPath $base -Directory -ErrorAction Stop) {
+    if ($directory.Name -notmatch '^\d+\.\d+\.\d+$' -or [version]$directory.Name -ge [version]$PreviousVersion) { continue }
+    $receipt = Join-Path $receipts "installed-$($directory.Name).json"
+    if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { continue }
+    if (-not $active) {
+      $active = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='pwsh.exe' OR Name='powershell.exe'" -Property CommandLine -ErrorAction Stop
+      if (-not $active) { return }
+    }
+    $prefix = $directory.FullName + '\'
+    if ($active | Where-Object { ([string]$_.CommandLine).Replace('/','\').IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) { continue }
+    try { Remove-CodexUsagePristineVersion $directory (Get-Item -LiteralPath $receipt) }
+    catch { Write-Verbose "Skipping old monitor version: $($_.Exception.Message)" }
+  }
+}
+
 function Complete-CodexUsagePendingUpdate([string]$InjectorPath) {
   $updatePath = Join-Path $CodexUsageStateRoot 'update-state.json'
   if (-not (Test-Path -LiteralPath $updatePath -PathType Leaf)) { return }
@@ -1088,11 +1201,14 @@ function Complete-CodexUsagePendingUpdate([string]$InjectorPath) {
   try {
     $update = Get-Content -LiteralPath $updatePath -Raw | ConvertFrom-Json
     if ($update.status -ne 'waiting-ui' -or $update.installedVersion -ne $CodexUsageVersion -or $update.installedInjectorPath -ne $InjectorPath) { return }
+    $previousVersion = $update.currentVersion
     $update.status = 'installed'
     $update.currentVersion = $CodexUsageVersion
     $update.checkedAt = (Get-Date).ToUniversalTime().ToString('o')
     [IO.File]::WriteAllText($temporary, ($update | ConvertTo-Json), $CodexUsageUtf8)
     Move-Item -LiteralPath $temporary -Destination $updatePath -Force
+    try { Remove-CodexUsageSupersededVersions $previousVersion }
+    catch { Write-Verbose "Skipping version maintenance: $($_.Exception.Message)" }
   } catch { Write-Warning "更新状态记录失败：$($_.Exception.Message)" }
   finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }

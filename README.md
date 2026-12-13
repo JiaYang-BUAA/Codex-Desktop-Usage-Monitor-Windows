@@ -71,7 +71,7 @@
 
 - [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
 - [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.7 新增免费重置和连续使用天数，改进快捷方式启动及 Codex 更新后的监视栏恢复。可在设置中开启监视器自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+- v3.3.8 降低后台内存开销，优化用量历史写入，将「本会话」和「官方订阅」各加宽至 240 px。可在设置中开启监视器自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 
 <details>
 <summary>手动安装、API 配置与技术细节</summary>

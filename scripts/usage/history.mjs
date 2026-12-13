@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, openSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 
@@ -106,6 +106,28 @@ export function mergeTokenArchive(filePath, incoming, now = Date.now(), {fillOnl
   return tokenBuckets;
 }
 
+// Keep the same on-disk schema and atomic rename without materializing up to
+// 200,000 Map entries, their JSON string and its UTF-8 buffer simultaneously.
+function writeSnapshot(temp, snapshot, seen) {
+  const fd = openSync(temp, "w");
+  try {
+    writeFileSync(fd, JSON.stringify(snapshot).slice(0, -1) + ',"seen":[');
+    const batch = [];
+    let separator = "";
+    const flush = () => {
+      writeFileSync(fd, separator + JSON.stringify(batch).slice(1, -1));
+      separator = ",";
+      batch.length = 0;
+    };
+    for (const pair of seen) {
+      batch.push(pair);
+      if (batch.length === 2048) flush();
+    }
+    if (batch.length) flush();
+    writeFileSync(fd, "]}");
+  } finally { closeSync(fd); }
+}
+
 // Stores aggregates and hashed event identities only, never conversation text.
 export class UsageHistory {
   constructor({ filePath = null, now = () => Date.now() } = {}) {
@@ -115,6 +137,7 @@ export class UsageHistory {
     this.expired = new Map();
     this.seen = new Map();
     this.quotaSamples = [];
+    this.quotaSnapshot = null;
     this.pendingQuota = null;
     this.updatedAt = null;
     this.error = null;
@@ -192,6 +215,7 @@ export class UsageHistory {
     }
     if (samples.length !== this.quotaSamples.length || samples.some((s,i) => s !== this.quotaSamples[i])) {
       this.quotaSamples = samples;
+      this.quotaSnapshot = null;
       this.dirty = true;
       this.cached = null;
     }
@@ -247,13 +271,14 @@ export class UsageHistory {
     }
     this.pendingQuota = null;
     appendQuota(this.quotaSamples, sample, continuous);
+    this.quotaSnapshot = null;
     this.changed(at);
   }
   snapshot() {
     this.prune();
     return this.cached ||= { schemaVersion: 1, updatedAt: this.updatedAt, tokenScope: "local",
       tokenBuckets: [...this.buckets.values()].sort((a,b) => a.start-b.start).map(b => ({...b})),
-      quotaSamples: this.quotaSamples.slice(), error: this.error };
+      quotaSamples: this.quotaSnapshot ??= this.quotaSamples.slice(), error: this.error };
   }
   flush(force = false) {
     const now = this.now();
@@ -262,6 +287,7 @@ export class UsageHistory {
       this.pendingQuota = null;
       if (tail.at >= now - RETENTION && tail.at <= now) {
         appendQuota(this.quotaSamples, tail, true);
+        this.quotaSnapshot = null;
         this.changed(Math.max(tail.at, this.updatedAt ?? tail.at));
       }
     }
@@ -273,7 +299,7 @@ export class UsageHistory {
     const temp = `${this.filePath}.${process.pid}.tmp`;
     try {
       mkdirSync(path.dirname(this.filePath),{recursive:true});
-      writeFileSync(temp,JSON.stringify({...this.snapshot(),seen:[...this.seen]}));
+      writeSnapshot(temp, this.snapshot(), this.seen);
       if (this.expired.size) {
         const {dir,name} = path.parse(this.filePath);
         mergeTokenArchive(path.join(dir,name + "-archive.json"),this.expired.values(),now);

@@ -85,6 +85,7 @@ if (-not $Replace) {
       Write-CodexUsageState $state
       Complete-CodexUsagePendingUpdate $currentInjectorPath
       Stop-CodexUsagePreviousInjectors $owned $candidate.ProcessId $true
+      Remove-CodexUsageExpiredLogs $state
       Write-Host "Codex 用量监视器已在端口 $Port 运行（PID $($candidate.ProcessId)）。"
       return
     }
@@ -95,7 +96,7 @@ if (-not $Replace) {
 
 if ($Foreground) {
   if ($owned.Count -gt 0) { throw '已有监视器后台正在运行；前台诊断不会结束它。如需更新，请使用不带 -Foreground 的 -Replace。' }
-  & $node $injector --watch --port $Port --monitor-only
+  & $node --optimize-for-size $injector --watch --port $Port --monitor-only
   exit $LASTEXITCODE
 }
 
@@ -103,7 +104,7 @@ New-Item -ItemType Directory -Force -Path $CodexUsageStateRoot | Out-Null
 $launchId = "$PID-$(Get-Date -Format 'yyyyMMddHHmmssfff')"
 $stdoutPath = Join-Path $CodexUsageStateRoot "injector-$launchId.log"
 $stderrPath = Join-Path $CodexUsageStateRoot "injector-$launchId-error.log"
-$arguments = @("`"$injector`"", '--watch', '--port', "$Port", '--monitor-only')
+$arguments = @('--optimize-for-size', "`"$injector`"", '--watch', '--port', "$Port", '--monitor-only')
 $daemon = Start-Process -FilePath $node -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 
 $verified = $false
@@ -148,6 +149,7 @@ if (-not $verified) {
   return
 }
 Complete-CodexUsagePendingUpdate $currentInjectorPath
+Remove-CodexUsageExpiredLogs $state
 Write-Host "Codex 用量监视器已启动：端口 $Port，PID $($daemon.Id)。"
 } finally {
   if ($mutexAcquired) { try { $mutex.ReleaseMutex() } catch {} }

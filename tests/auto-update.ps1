@@ -116,7 +116,60 @@ if ($runtime.startupPhase -eq 'ready') { $runtime.startupVerifiedAt = (Get-Date)
       }
     }
   } finally { $env:CODEX_USAGE_TEST_STARTUP = $originalFixturePhase }
-  Write-Host 'PASS: automatic update ZIP validation, digest verification, cleanup, and failure state.'
+  & {
+    . (Join-Path $root 'scripts\monitor-utils.ps1')
+    $base = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsageMonitor'
+    $files = @('VERSION','config/package-files.json','scripts/injector.mjs')
+    foreach ($n in 1..10) {
+      $CodexUsageVersion = "1.0.$n"
+      $dir = Join-Path $base $CodexUsageVersion
+      foreach ($sub in 'config','scripts') { New-Item -Path (Join-Path $dir $sub) -ItemType Directory | Out-Null }
+      foreach ($file in $files) { Set-Content -LiteralPath (Join-Path $dir $file) -Value $CodexUsageVersion }
+      $CodexUsageRoot = $dir
+      if ($n -ne 2) { Write-CodexUsageInstallReceipt $dir $files }
+    }
+    Set-Content -LiteralPath (Join-Path $base '1.0.3\scripts\injector.mjs') -Value 'local edit'
+    Set-Content -LiteralPath (Join-Path $base '1.0.4\custom.local.json') -Value '{}'
+    New-Item -Path (Join-Path $base '1.0.5\empty-user-folder') -ItemType Directory | Out-Null
+    $link = Join-Path $base '1.0.6\scripts'
+    Remove-Item -LiteralPath (Join-Path $link 'injector.mjs')
+    [IO.Directory]::Delete($link)
+    New-Item -Path $link -ItemType Junction -Target (Join-Path $base '1.0.10\scripts') | Out-Null
+    function Get-CimInstance { [pscustomobject]@{CommandLine = "node $base\1.0.7\scripts\injector.mjs --watch"} }
+    $updatePath = Join-Path $CodexUsageStateRoot 'update-state.json'
+    $injector = Join-Path $CodexUsageRoot 'scripts\injector.mjs'
+    Write-CodexUsageState @{startupPhase='ready';startupVerifiedAt='verified';injectorPath=$injector}
+    try {
+      foreach ($status in 'error','waiting-ui') {
+        @{status=$status; checkedAt=''; currentVersion='1.0.9'; installedVersion='1.0.10'; installedInjectorPath=$injector} |
+          ConvertTo-Json | Set-Content -LiteralPath $updatePath
+        Complete-CodexUsagePendingUpdate $injector
+        foreach ($n in 1..10) {
+          $exists = Test-Path -LiteralPath (Join-Path $base "1.0.$n")
+          if ($exists -ne ($status -eq 'error' -or $n -notin 1,8)) { throw "Unsafe cleanup for $status, 1.0.$n." }
+        }
+      }
+    } finally { [IO.Directory]::Delete($link) }
+
+    $logs = foreach ($id in 1..5) {
+      $log = Join-Path $CodexUsageStateRoot "injector-$id-20260101000000000-error.log"
+      [IO.File]::WriteAllText($log, 'fixture')
+      if ($id -ne 5) { [IO.File]::SetLastWriteTimeUtc($log,[DateTime]::UtcNow.AddDays(-8)) }
+      $log
+    }
+    $unrelated = Join-Path $CodexUsageStateRoot 'injector-other.log'
+    [IO.File]::WriteAllText($unrelated, 'fixture')
+    [IO.File]::SetLastWriteTimeUtc($unrelated,[DateTime]::UtcNow.AddDays(-8))
+    Write-CodexUsageState @{stdoutPath=$logs[1];stderrPath=$logs[1]}
+    $locked = [IO.File]::Open($logs[3], 'Open', 'Read', 'None')
+    try { Remove-CodexUsageExpiredLogs @{stdoutPath=$logs[2];stderrPath=$logs[2]} }
+    finally { $locked.Dispose() }
+    if (Test-Path -LiteralPath $logs[0]) { throw 'Expired injector log was retained.' }
+    foreach ($log in ($logs[1..4] + $unrelated)) {
+      if (-not (Test-Path -LiteralPath $log)) { throw 'Recent, open or unrelated log was removed.' }
+    }
+  }
+  Write-Host 'PASS: automatic update ZIP validation, digest verification, safe version and log retention, and failure state.'
 } finally {
   $env:LOCALAPPDATA = $originalLocalAppData
   Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -85,7 +85,7 @@ pwsh -NoProfile -File .\scripts\start-monitor.ps1 -Port <实际端口> -Replace
 - Microsoft Store 更新后运行时副本需要刷新。
 - 网络或本机代理临时异常。
 
-监视器会优先使用用户安装的兼容 CLI；用户设置的 `CODEX_USAGE_CODEX_PATH` 具有最高优先级。Microsoft Store CLI 无法由 Node 直接从 WindowsApps 启动时，会复制到 `%LOCALAPPDATA%\CodexUsageMonitor\runtime\codex-cli` 后运行。
+监视器优先使用用户设置的 `CODEX_USAGE_CODEX_PATH`，其次查找本机已有的独立 CLI。需要调用 WindowsApps 中的 CLI 时，监视器会先将它复制到 `%LOCALAPPDATA%\CodexUsageMonitor\runtime\codex-cli`。创建新副本时会尝试使用 Windows 的 XPRESS8K 压缩，不支持压缩时仍可使用普通副本。首次复制需要容纳完整文件的临时空间。可在文件属性里查看实际占用空间。不会压缩原始程序或改动现有镜像。
 
 ## 5. API Key 重启后失败
 
@@ -143,7 +143,13 @@ Windows 版 Codex Desktop `26.1106.6628.0` 支持按任务 ID 写入官方队列
 
 检查安全软件隔离记录后，重新运行 `install.ps1` 并验证桌面快捷方式。
 
-## 10. 完整测试
+## 10. 旧版本和日志保留
+
+监视器自动更新并验证新版本启动成功后，保留新版及升级前的版本。更早的版本只有在默认安装目录中、具备首次安装时记录的文件校验值、内容完整且未被改动时才会清理。未记录校验值的旧安装、含额外文件或链接的目录以及检测到仍在使用的版本会保留。
+
+成功启动新的监视器后台时，自动清理超过 7 天且已关闭的 `injector-*.log`，保留当前和上次启动关联的日志。此操作不会删除设置、用量历史或长期归档。
+
+## 11. 完整测试
 
 在源码目录运行：
 

@@ -334,6 +334,12 @@ if (-not $SkipPackageTest) {
     if ($secondMirror -eq $firstMirror) { throw 'Updated Store CLI should create a refreshed mirror path.' }
     if ((Get-Content -LiteralPath $secondMirror -Raw).Trim() -ne 'store-cli-v2-updated') { throw 'Updated Store CLI mirror content differs from the source.' }
     if (@(Get-ChildItem -LiteralPath $mirrorRoot -Filter 'codex-*.exe' -File).Count -ne 1) { throw 'Stale Store CLI mirrors were not cleaned up.' }
+    $customCli = Join-Path $mirrorRoot 'codex-custom.exe'
+    Set-Content -LiteralPath $customCli -Value 'user file'
+    [IO.File]::WriteAllBytes($fakeStoreCli, [byte[]]::new(1MB))
+    $largeMirror = Resolve-CodexUsageRunnableCliPath -CliPath $fakeStoreCli -MirrorRoot $mirrorRoot
+    if ((Get-FileHash -LiteralPath $largeMirror).Hash -ne (Get-FileHash -LiteralPath $fakeStoreCli).Hash) { throw 'CLI compression changed the executable.' }
+    if (-not (Test-Path -LiteralPath $customCli)) { throw 'An unrelated executable was removed.' }
 
     $installerSource = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw
     foreach ($pattern in @('Read-Host', "SetEnvironmentVariable\('CODEX_USAGE_DESKTOP_PATH'", "SetEnvironmentVariable\('CODEX_USAGE_CODEX_PATH'", 'NonInteractive')) {
