@@ -5,13 +5,17 @@
 
 **在 Codex 输入框旁看剩余额度和 Token 用量。长任务因额度耗尽中断，还能在额度恢复后自动续跑。**
 
-![Codex 输入框旁的监视条，显示会话 Token、5 小时剩余额度和续跑开关](docs/images/monitor-collapsed.png)
+![Codex 输入框旁的监视条，显示会话 Token、5 小时和 7 天剩余额度以及输出速度](docs/images/monitor-collapsed.png)
 
 查看官方订阅和本机用量 **无需 API Key**。本项目是非官方项目。
 
 [让 Codex 帮我安装](#1-三步开始使用) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest) · [更新日志](CHANGELOG.md)
 
 ## 点开监视条，查看用量和速度
+
+![v3.3.8 展开面板，包含本会话、官方订阅、社区重置预测和近 7 天小时活跃度热图](docs/images/monitor-expanded.png)
+
+*以上为 v3.3.8 界面，使用演示数据。勾选的指标会显示在输入框旁，面板底部可切换四张用量图表。*
 
 | 常见问题 | 面板里能看到什么 |
 | --- | --- |
@@ -22,13 +26,9 @@
 | **额度用完了怎么办？** | 为长任务开启[额度恢复续跑](#3-额度恢复续跑什么时候触发)，恢复后自动向原对话发送「继续」或自定义消息。 |
 
 <details>
-<summary>查看极简监视条和展开面板</summary>
+<summary>查看极简模式</summary>
 
-![极简模式隐藏指标名称，只保留数值和开关](docs/images/monitor-minimal.png)
-
-下图为 v3.0.4 的面板示意。新版还可查看输出速度、用量图表、当前及历史最长连续使用天数。
-
-![展开面板中的本会话、官方订阅和社区重置预测](docs/images/monitor-expanded.png)
+![极简模式隐藏指标名称，只显示 Token 用量、剩余百分比和输出速度](docs/images/monitor-minimal.png)
 
 </details>
 
