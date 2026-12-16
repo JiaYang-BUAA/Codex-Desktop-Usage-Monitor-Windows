@@ -13,10 +13,28 @@ $pkg = [pscustomobject]@{
 }
 $exe = Join-Path $pkg.InstallLocation 'app\ChatGPT.exe'
 $window = [pscustomobject]@{ProcessId=43; HasWindow=$true; State='running'; CommandLine='"'+$exe+'"'; CreationDate=$start}
-$mock = [pscustomobject]@{Id=43; StartTime=$start; HasExited=$false; Path=$exe}
+$mock = [pscustomobject]@{Id=43; StartTime=$start; HasExited=$false; Path=$exe; MainWindowHandle=[IntPtr]123}
 $mock | Add-Member ScriptMethod Refresh {}
-$mock | Add-Member ScriptMethod CloseMainWindow { $script:closed++; return $true }
-$mock | Add-Member ScriptMethod WaitForExit { param($timeout) $this.HasExited=$script:exits; return $this.HasExited }
+$mock | Add-Member ScriptMethod WaitForExit {
+  param($timeout)
+  $script:waitMs=$timeout
+  $this.HasExited=$script:exits
+  return $this.HasExited
+}
+# Compile the real native helper. An invalid handle must fail closed without
+# sending input. All later tests use a fake quit request.
+Initialize-RecoveryQuit
+if ([CodexUsageMonitorRecovery.Quit]::Blocker([IntPtr]::Zero,43) -ne 'window') { throw 'Missing window accepted' }
+if ((Request-RecoveryQuit $mock ([IntPtr]456)) -ne 'window-changed') { throw 'Window change not detected' }
+$quitBlocker=$null
+$focusPending=$false
+$notices=0
+function Request-RecoveryQuit($Process,$Window) {
+  if ($Process.Id -ne 43 -or $Window -ne [IntPtr]123) { throw 'Wrong quit target' }
+  if ($script:focusPending) { $script:focusPending=$false; return 'not-foreground' }
+  if ($script:quitBlocker) { return $script:quitBlocker }
+  $script:closed++
+}
 function Get-Process($Id,$ErrorAction) { if ($Id -in @($MonitorId,43,44)) { return $mock } }
 function Get-CodexUsageState {
   return [pscustomobject]@{injectorPid=41; port=9335; desktop=@{processId=42; version='1.0.0.0'}
@@ -42,6 +60,7 @@ function Start-Sleep { if (++$script:waits -gt 5) { throw 'Unexpected wait' } }
 function Resolve-CodexUsageNodePath { return 'mock' }
 function Test-RecoveryIdle { return $script:idle }
 function Confirm-DesktopReopen {
+  $script:notices++
   if ($script:becomesBusy) { $script:idle = $false }
   return $script:consent
 }
@@ -82,10 +101,46 @@ try { Check-Recovery 'reconnected' 0 0 9338; throw 'Missing retry limit' } catch
 $connectionFailures=0
 $ready=0
 $window.CommandLine=$exe+' codex://threads/example'
-Check-Recovery 'unconfirmed'
+Check-Recovery 'unconfirmed reason=missing-attempt'
+$AttemptId='01234567-1234-4abc-8234-0123456789ab'
+$switch="--codex-update-attempt=$AttemptId"
+foreach ($extra in @('codex://threads/example', '--example', "$switch codex://threads/example",
+    "$switch --other", "$switch $switch", '--codex-update-attempt=01234567-1234-4abc-8234-0123456789ac')) {
+  $window.CommandLine='"'+$exe+'" '+$extra
+  Check-Recovery 'unconfirmed reason=unexpected-arguments'
+}
+$window.CommandLine='"'+$exe+'" '+$switch
+Check-Recovery 'launched' 1 1 9337
+$ready=0
+$window.CommandLine='"'+$exe+'" "'+$switch+'"'
+$consent=$false
+Check-Recovery 'cancelled'
+$UserUpdate=$true
+$notices=0
+$window.CreationDate=$mock.StartTime=[DateTimeOffset]::FromUnixTimeMilliseconds([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()-500).UtcDateTime
+Check-Recovery 'launched' 1 1 9337
+if ($notices -or $waits -ne 1 -or $recoveryEvents[-2] -notlike '*immediate=True') { throw 'Manual update delayed before quit or relaunch.' }
+$ready=0
+$focusPending=$true
+Check-Recovery 'launched' 1 1 9337
+if ($notices -or $waits -ne 2) { throw 'Initial foreground transition should retry once.' }
+$ready=0
+$idle=$false
+Check-Recovery 'busy-or-unknown'
+$idle=$true
+$window.CommandLine=$exe+' '+$switch+' --other'
+Check-Recovery 'unconfirmed reason=unexpected-arguments'
+$window.CreationDate=$mock.StartTime=$start
+$window.CommandLine=$exe
+Check-Recovery 'cancelled'
+if ($notices -ne 1) { throw 'An unmarked desktop must retain the notice.' }
+$UserUpdate=$false
+$consent=$true
+$window.CommandLine=$exe+'x '+$switch
+Check-Recovery 'unconfirmed reason=command-path'
 $window.CommandLine=$exe
 $mock.StartTime=$start.AddSeconds(1)
-Check-Recovery 'unconfirmed'
+Check-Recovery 'unconfirmed reason=start-time'
 $mock.StartTime=$start
 $consent=$false
 Check-Recovery 'cancelled'
@@ -93,10 +148,37 @@ $consent=$true; $becomesBusy=$true
 Check-Recovery 'busy-or-unknown'
 $becomesBusy=$false
 Check-Recovery 'busy-or-unknown'
-$idle=$true; $exits=$false
+$idle=$true
+foreach ($quitBlocker in @('not-foreground','keyboard-busy','dialog-or-hidden','input-failed')) {
+  Check-Recovery "quit-skipped reason=$quitBlocker"
+}
+$quitBlocker=$null
+$exits=$false
 Check-Recovery 'quit-timeout' 1
+if ($waitMs -le 20000 -or $waitMs -gt 90000) { throw 'Confirmation wait outside safe bounds.' }
+if ($recoveryEvents[-1] -notlike 'quit-requested pid=43 *') { throw 'Missing quit request log.' }
 $exits=$true
 Check-Recovery 'launched' 1 1 9337
+if ($recoveryEvents[-1] -ne 'quit-completed pid=43') { throw 'Missing quit completion log.' }
 $HandoffMs -= 120000
 Check-Recovery 'expired'
+
+# Exercise the same-port refresh with isolated state. A stale monitor must
+# never overwrite the desktop recorded by its replacement.
+$RefreshIdentity=$true
+$refreshState=Get-CodexUsageState
+$refreshState | Add-Member NoteProperty startupPhase 'ready'
+$writes=0
+function Get-CodexUsageState { return $refreshState }
+function Test-CodexUsageCdpPort($Port) { return $script:portReady }
+function Get-CodexUsageUpdateIdentity($Port) { return @{processId=43;version='2.0.0.0'} }
+function Write-CodexUsageState($State) { $script:writes++ }
+$portReady=$false
+if ((Update-ReconnectedDesktop) -ne 'identity-unavailable' -or $writes) { throw 'Unavailable port overwrote state.' }
+$portReady=$true
+if ((Update-ReconnectedDesktop) -ne 'identity-refreshed pid=43 version=2.0.0.0' -or
+    $writes -ne 1 -or $refreshState.desktop.processId -ne 43 -or $refreshState.desktop.version -ne '2.0.0.0') { throw 'Missing desktop refresh.' }
+if ((Update-ReconnectedDesktop) -ne 'identity-current' -or $writes -ne 1) { throw 'Duplicate desktop write.' }
+$refreshState.injectorPid=999
+if ((Update-ReconnectedDesktop) -ne 'superseded' -or $writes -ne 1) { throw 'Stale owner wrote identity.' }
 Write-Host 'PASS: desktop update handoff, port reuse, idle checks, cancellation and graceful restart.'

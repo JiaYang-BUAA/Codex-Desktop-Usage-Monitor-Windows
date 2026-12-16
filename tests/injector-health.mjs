@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { createDesktopRecovery, desktopIdle, handoffTime, recentHandoff } from "../scripts/desktop-recovery.mjs";
+import { createDesktopRecovery, desktopIdle, parseHandoff, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
 import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
 import { syncWindowThread } from "../scripts/current-thread.mjs";
@@ -20,19 +20,22 @@ const now = Date.now();
       " from=" + desktop.version + " handoffAtMs=" + now + " outcome=handoff source=store trigger=user";
     for (const invalid of ["quit", event.replace("handoff ", "accepted "), event.replace("trigger=user", "trigger=background"),
         event.replace(time, new Date(now+60000).toISOString()), event.replace(family,"Other")]) {
-      assert.equal(handoffTime(invalid, now, desktop.version), null);
+      assert.equal(parseHandoff(invalid, now, desktop.version), null);
     }
-    assert.equal(handoffTime(event, now + 70000, desktop.version), null);
-    const idleEvent = event.replace("trigger=user", "trigger=idle");
-    assert.equal(handoffTime(idleEvent, now, desktop.version), now);
-    assert.equal(handoffTime(idleEvent, now, "26.1.2.4"), null);
-    assert.equal(handoffTime(idleEvent.replace(time, new Date(now+6000).toISOString()), now, desktop.version), null);
+    assert.equal(parseHandoff(event, now + 70000, desktop.version), null);
+    assert.deepEqual(parseHandoff(event, now, desktop.version), { at: now, attemptId: null, trigger: "user" });
+    const attemptId = "01234567-1234-4abc-8234-0123456789ab";
+    const idleEvent = event.replace("trigger=user", "trigger=idle") + " attemptId=" + attemptId;
+    assert.deepEqual(parseHandoff(idleEvent, now, desktop.version), { at: now, attemptId, trigger: "idle" });
+    assert.equal(parseHandoff(idleEvent.replace(attemptId,"-RefreshIdentity"),now,desktop.version).attemptId,null);
+    assert.equal(parseHandoff(idleEvent, now, "26.1.2.4"), null);
+    assert.equal(parseHandoff(idleEvent.replace(time, new Date(now+6000).toISOString()), now, desktop.version), null);
     const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...time.slice(0,10).split("-"));
     await fs.mkdir(logs, {recursive:true});
     const desktopLog = path.join(logs, "codex-desktop-fixture-456-t0-i1-000000-0.log");
-    await fs.writeFile(desktopLog, "x".repeat(70000) + "\n" + event);
+    await fs.writeFile(desktopLog, "x".repeat(70000) + "\n" + idleEvent);
     assert.equal(await recentHandoff(local, {...desktop, processId: 123}, now), null);
-    assert.equal(await recentHandoff(local, desktop, now), now);
+    assert.deepEqual(await recentHandoff(local, desktop, now), { at: now, attemptId, trigger: "idle" });
     const state = path.join(local, "CodexUsageMonitor");
     await fs.mkdir(state);
     await fs.writeFile(path.join(state,"state.json"), JSON.stringify({injectorPid:process.pid, desktop, port:9335}));
@@ -49,9 +52,21 @@ const now = Date.now();
     clock += 10000;
     await recovery.observe(now,0);
     await recovery.observe(null,1);
+    await recovery.observe(null,2);
     await recovery.observe(now+3000,0);
-    assert.equal(launches.length,1,"a single handoff must never trigger a restart loop");
+    assert.equal(launches.length,2,"one recovery plus one identity refresh, no restart loop");
+    assert.equal(launches[0][launches[0].indexOf("-AttemptId")+1],attemptId);
+    assert.ok(launches[1].includes("-RefreshIdentity") && !launches[1].includes("-HandoffMs"));
     assert.equal(launches[0].at(-3), String(now));
+    assert.ok(!launches[0].includes("-UserUpdate"), "idle updates retain the notice");
+    for (const [line, immediate] of [[event, false], [event + " attemptId=" + attemptId, true]]) {
+      const manual = createDesktopRecovery(9335, {local, now:()=>clock,
+        probe: async () => parseHandoff(line, now, desktop.version),
+        spawnImpl: (_,args) => { launches.push(args); return {on(){},unref(){}}; }});
+      await manual.observe(null, 1);
+      await manual.observe(now, 0);
+      assert.equal(launches.at(-1).includes("-UserUpdate"), immediate);
+    }
     const recoveryLog = path.join(state, "desktop-recovery.log");
     let tries = 0;
     const retry = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:()=>{

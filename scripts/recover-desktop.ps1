@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([int]$MonitorId, [int]$DesktopId, [long]$HandoffMs, [int]$Port)
+param([int]$MonitorId, [int]$DesktopId, [long]$HandoffMs, [int]$Port, [string]$AttemptId, [switch]$RefreshIdentity, [switch]$UserUpdate)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'monitor-utils.ps1')
@@ -11,11 +11,34 @@ function Write-RecoveryLog([string]$Result) {
   } catch {}
 }
 
-function Test-RecoveryOwner {
-  $state = Get-CodexUsageState
+function Test-RecoveryOwner($state = (Get-CodexUsageState)) {
   return ($state -and $state.injectorPid -eq $MonitorId -and $state.port -eq $Port -and
-    $state.desktop.processId -eq $DesktopId -and $state.injectorPath -eq (Join-Path $PSScriptRoot 'injector.mjs') -and
+    ($RefreshIdentity -or $state.desktop.processId -eq $DesktopId) -and $state.injectorPath -eq (Join-Path $PSScriptRoot 'injector.mjs') -and
     (Get-Process -Id $MonitorId -ErrorAction SilentlyContinue))
+}
+
+# A surviving monitor can reconnect without the launcher. Serialize with
+# start-monitor.ps1 and update only the desktop for the still-current owner.
+function Update-ReconnectedDesktop {
+  $mutex = [Threading.Mutex]::new($false, 'Local\CodexUsageMonitor')
+  $locked = $false
+  try {
+    try { $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(45)) }
+    catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (!$locked) { return 'identity-timeout' }
+    $state = Get-CodexUsageState
+    if (!(Test-RecoveryOwner $state) -or $state.startupPhase -ne 'ready') { return 'superseded' }
+    $desktop = Get-CodexUsageUpdateIdentity $Port
+    if (!$desktop -or !(Test-CodexUsageCdpPort $Port)) { return 'identity-unavailable' }
+    if ($state.desktop -and $state.desktop.processId -eq $desktop.processId -and
+        $state.desktop.version -eq $desktop.version) { return 'identity-current' }
+    $state.desktop = $desktop
+    Write-CodexUsageState $state
+    return "identity-refreshed pid=$($desktop.processId) version=$($desktop.version)"
+  } finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+  }
 }
 
 function Get-UpdatedDesktopPackage([version]$Previous) {
@@ -32,19 +55,91 @@ function Test-RecoveryIdle {
 function Confirm-DesktopReopen {
   # A timed notice only for a second, graceful restart. Cancel never closes the window.
   $choice = (New-Object -ComObject WScript.Shell).Popup(
-    'Codex 更新后没有开启监视端口。8 秒后将正常关闭并重新打开空闲的 Codex，以恢复监视栏。如正在工作，请点「取消」。',
+    'Codex 更新后没有开启监视端口。请保持 Codex 在前台。点「确定」立即请求正常退出并重开，点「取消」跳过。8 秒后自动继续。如 Codex 弹出退出确认，请自行处理。',
     8, 'Codex 用量监视器', 1 + 64 + 256 + 4096)
   return ($choice -in @(-1, 1))
 }
 
-function Test-RecoveryWindow($App, $Process, [string]$ExpectedPath) {
+# Closing the last window can leave the Windows tray app running. Use the
+# application's Quit accelerator once. Never focus a window or accept a dialog.
+function Initialize-RecoveryQuit {
+  if ('CodexUsageMonitorRecovery.Quit' -as [type]) { return }
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace CodexUsageMonitorRecovery {
+  public static class Quit {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint id);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct INPUT {
+      public uint type;
+      public KEYBDINPUT key;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct KEYBDINPUT {
+      public ushort vk, scan;
+      public uint flags, time;
+      public UIntPtr extra;
+      public uint pad1, pad2; // INPUT union extends to the size of MOUSEINPUT.
+    }
+    static INPUT Key(ushort vk, bool up) {
+      return new INPUT { type=1, key=new KEYBDINPUT { vk=vk, flags=up ? 2u : 0u } };
+    }
+    public static string Blocker(IntPtr window, uint pid) {
+      uint owner;
+      if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out owner) == 0 || owner != pid) return "window";
+      var name = new StringBuilder(64);
+      GetClassName(window, name, name.Capacity);
+      if (name.ToString() != "Chrome_WidgetWin_1" || !IsWindowEnabled(window) || IsIconic(window)) return "dialog-or-hidden";
+      foreach (int vk in new int[] { 0x10, 0x11, 0x12, 0x51, 0x5b, 0x5c })
+        if (GetAsyncKeyState(vk) < 0) return "keyboard-busy";
+      return GetForegroundWindow() == window ? null : "not-foreground";
+    }
+    public static string Request(IntPtr window, uint pid) {
+      var keys = new INPUT[] { Key(0x11,false), Key(0x51,false), Key(0x51,true), Key(0x11,true) };
+      int size = Marshal.SizeOf(typeof(INPUT));
+      string reason = Blocker(window, pid);
+      if (reason != null) return reason;
+      return SendInput(4, keys, size) == 4 ? null : "input-failed";
+    }
+  }
+}
+'@
+}
+
+function Request-RecoveryQuit($Process, [IntPtr]$Window) {
+  $Process.Refresh()
+  if ($Process.HasExited -or $Process.MainWindowHandle -ne $Window) { return 'window-changed' }
+  return [CodexUsageMonitorRecovery.Quit]::Request($Window, $Process.Id)
+}
+
+function Get-RecoveryWindowBlocker($App, $Process, [string]$ExpectedPath) {
+  if (!$App.CreationDate) { return 'missing-time' }
   $age = ([datetime]::UtcNow - $App.CreationDate.ToUniversalTime()).TotalSeconds
-  if ($age -lt 0 -or $age -gt 60 -or $App.CreationDate.ToUniversalTime() -lt $handoff -or
-      $App.ProcessId -ne $Process.Id -or $App.State -ne 'running' -or !$App.HasWindow -or
-      $Process.HasExited -or $Process.Path -ne $ExpectedPath -or
-      $App.CommandLine.Trim().Trim('"') -ne $ExpectedPath) { return $false }
+  if ($age -lt 0 -or $age -gt 60 -or $App.CreationDate.ToUniversalTime() -lt $handoff) { return 'age' }
+  if ($App.ProcessId -ne $Process.Id -or $Process.HasExited) { return 'process' }
+  if ($App.State -ne 'running' -or !$App.HasWindow) { return 'window' }
+  if ($Process.Path -ne $ExpectedPath) { return 'path' }
   $ticks = $Process.StartTime.ToUniversalTime().Ticks
-  return (($ticks - ($ticks % 10)) -eq $App.CreationDate.ToUniversalTime().Ticks)
+  if (($ticks - ($ticks % 10)) -ne $App.CreationDate.ToUniversalTime().Ticks) { return 'start-time' }
+
+  # Windows restarts Codex with its update ID. Accept only the exact handoff
+  # from the old desktop, never a deep link, extra switch or another attempt.
+  $line = ([string]$App.CommandLine).Trim()
+  $exe = [regex]::Escape($ExpectedPath)
+  if ($line -notmatch ('^(?:"{0}"|{0})(?:\s+(?<args>.+))?$' -f $exe)) { return 'command-path' }
+  $arguments = [string]$Matches['args']
+  if (!$arguments) { return }
+  if ($AttemptId -notmatch '^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$') { return 'missing-attempt' }
+  $expected = "--codex-update-attempt=$AttemptId"
+  if ($arguments -ne $expected -and $arguments -ne ('"' + $expected + '"')) { return 'unexpected-arguments' }
 }
 
 function Connect-RecoveredMonitor([int]$SelectedPort) {
@@ -100,7 +195,11 @@ function Invoke-DesktopRecovery {
         $process = Get-Process -Id $candidateId -ErrorAction SilentlyContinue
         if (!$process -or $process.Path -ne $expected) { return 'changed' }
         $hasPort = $app.CommandLine -match '(?:^|\s)--remote-debugging-port(?:=|\s+)'
-        if ($hasPort -or ($app.HasWindow -and ([datetime]::UtcNow - $app.CreationDate.ToUniversalTime()).TotalSeconds -ge 6)) {
+        # Only a user-initiated handoff with a matching launch argument can
+        # skip the notice. Get-RecoveryWindowBlocker validates the full line.
+        $immediate = $UserUpdate -and $AttemptId -and $app.CommandLine -match '--codex-update-attempt='
+        $settled = !$hasPort -and $app.CreationDate -and ([datetime]::UtcNow - $app.CreationDate.ToUniversalTime()).TotalSeconds -ge 6
+        if ($hasPort -or ($app.HasWindow -and ($immediate -or $settled))) {
           $active = Resolve-CodexUsageCdpPort $Port
           if (!(Test-RecoveryOwner)) { return 'superseded' }
           if ($active) {
@@ -117,19 +216,38 @@ function Invoke-DesktopRecovery {
             Start-Sleep -Milliseconds 500
             continue
           }
-          if ($reopened -or !(Test-RecoveryWindow $app $process $expected)) { return 'unconfirmed' }
+          if ($reopened) { return 'unconfirmed reason=second-reopen' }
+          $blocker = Get-RecoveryWindowBlocker $app $process $expected
+          if ($blocker) { return "unconfirmed reason=$blocker" }
           $node = Resolve-CodexUsageNodePath
           if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
-          if (!(Confirm-DesktopReopen)) { return 'cancelled' }
+          Initialize-RecoveryQuit
+          $windowHandle = $process.MainWindowHandle
+          if (!$immediate -and !(Confirm-DesktopReopen)) { return 'cancelled' }
           $latest = @(Get-CodexUsageDesktopProcesses)
-          if ($latest.Count -ne 1 -or !(Test-RecoveryWindow $latest[0] $process $expected) -or
-              (Resolve-CodexUsageCdpPort $Port) -or !(Test-RecoveryOwner)) { return 'changed' }
+          if ($latest.Count -ne 1) { return 'changed reason=window-count' }
+          $blocker = Get-RecoveryWindowBlocker $latest[0] $process $expected
+          if ($blocker) { return "changed reason=$blocker" }
+          if ((Resolve-CodexUsageCdpPort $Port) -or !(Test-RecoveryOwner)) { return 'changed' }
           if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
-          $process.Refresh()
-          if (!$process.CloseMainWindow() -or !$process.WaitForExit(20000)) { return 'quit-timeout' }
+          # Reserve time to launch the new instance before this handoff expires.
+          $waitMs = [int][Math]::Min(90000.0, ($deadline - [datetime]::UtcNow).TotalMilliseconds - 10000)
+          if ($waitMs -lt 20000) { return 'expired' }
+          $blocked = Request-RecoveryQuit $process $windowHandle
+          # Before the first focus transition no keystroke was sent. Retry
+          # only this readiness check, never an attempted input or a dialog.
+          if ($immediate -and !$settled -and $blocked -eq 'not-foreground') {
+            Start-Sleep -Milliseconds 250
+            continue
+          }
+          if ($blocked) { return "quit-skipped reason=$blocked" }
+          Write-RecoveryLog "quit-requested pid=$candidateId waitMs=$waitMs immediate=$immediate"
+          if (!$process.WaitForExit($waitMs)) { return 'quit-timeout' }
+          Write-RecoveryLog "quit-completed pid=$candidateId"
           $reopened = $true
           $activated = $false
           $candidateId = 0
+          continue
         }
       }
     }
@@ -139,6 +257,11 @@ function Invoke-DesktopRecovery {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+  if ($RefreshIdentity) {
+    try { $result = Update-ReconnectedDesktop } catch { $result = "identity-error ($($_.Exception.GetType().Name))" }
+    Write-RecoveryLog $result
+    return
+  }
   Write-RecoveryLog 'worker-started'
   try { $result = Invoke-DesktopRecovery } catch { $result = "unavailable ($($_.Exception.GetType().Name))" }
   Write-RecoveryLog $result

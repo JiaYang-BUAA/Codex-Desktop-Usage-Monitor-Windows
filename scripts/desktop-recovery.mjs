@@ -8,7 +8,7 @@ const script = fileURLToPath(new URL("./recover-desktop.ps1", import.meta.url));
 
 // A new desktop may replay old update records. Only accept the original,
 // timestamp-matched handoff from the process that just lost its connection.
-export function handoffTime(text, lostAt, version) {
+export function parseHandoff(text, lostAt, version) {
   for (const line of text.split(/\r?\n/)) {
     const stamp = /^(\S+) info \[windows-updater\] Windows update attempt /.exec(line);
     if (!stamp) continue;
@@ -16,7 +16,10 @@ export function handoffTime(text, lostAt, version) {
     const at = Number(fields.handoffAtMs);
     if (fields.family === family && fields.from === version && ["user", "idle"].includes(fields.trigger) &&
         fields.outcome === "handoff" && fields.source === "store" && Number.isSafeInteger(at) &&
-        Math.abs(Date.parse(stamp[1]) - at) < 2000 && at <= lostAt + 2000 && lostAt - at <= 60000) return at;
+        Math.abs(Date.parse(stamp[1]) - at) < 2000 && at <= lostAt + 2000 && lostAt - at <= 60000) {
+      const attemptId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(fields.attemptId) ? fields.attemptId : null;
+      return { at, attemptId, trigger: fields.trigger };
+    }
   }
   return null;
 }
@@ -42,8 +45,8 @@ export async function recentHandoff(local, desktop, lostAt) {
         if (info.mtimeMs < lostAt - 60000) continue;
         const tail = Buffer.alloc(Math.min(info.size, 65536));
         const { bytesRead } = await file.read(tail, 0, tail.length, info.size - tail.length);
-        const at = handoffTime(tail.toString("utf8", 0, bytesRead), lostAt, desktop.version);
-        if (at) return at;
+        const handoff = parseHandoff(tail.toString("utf8", 0, bytesRead), lostAt, desktop.version);
+        if (handoff) return handoff;
       } catch { /* The desktop can still be releasing its log handle. */ }
       finally { await file?.close(); }
     }
@@ -54,15 +57,30 @@ export async function recentHandoff(local, desktop, lostAt) {
 export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, now = Date.now,
   spawnImpl = spawn, probe = recentHandoff } = {}) {
   const delays = [3000, 8000, 16000, 30000];
-  let connected = false, loss = null, attempts = 0, pending = false, lastHandoff = 0;
+  let connected = false, reconnecting = false, loss = null, attempts = 0, pending = false, lastHandoff = 0;
   const log = (status) => fs.appendFile(path.join(local, "CodexUsageMonitor", "desktop-recovery.log"),
     `${new Date().toISOString()} monitor=${process.pid} port=${port} ${status}\n`).catch(() => {});
+  // Keep the hidden worker attached. Detached pwsh can exit without running the script.
+  const startWorker = (args) => spawnImpl(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+      "-MonitorId", String(process.pid), ...args, "-Port", String(port)],
+    { windowsHide: true, stdio: "ignore" });
   return {
     async observe(missingSince, sessions) {
+      if (connected && !sessions) reconnecting = true;
       if (missingSince === null) {
-        if (sessions) connected = true;
         loss = null;
         attempts = 0;
+        if (!sessions) return;
+        connected = true;
+        if (reconnecting && local) {
+          reconnecting = false;
+          try {
+            const child = startWorker(["-RefreshIdentity"]);
+            child.on("error", () => { void log("identity-worker-error"); });
+            child.unref();
+          } catch { await log("identity-worker-error"); }
+        }
         return;
       }
       if (!local || !connected || pending || attempts >= delays.length) return;
@@ -74,20 +92,17 @@ export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, 
         const state = JSON.parse((await fs.readFile(path.join(local, "CodexUsageMonitor", "state.json"), "utf8")).replace(/^\uFEFF/, ""));
         if (state.injectorPid !== process.pid || state.port !== port) return await log("superseded");
         if (!state.desktop) return await log(`probe=${attempt} missing-desktop`);
-        const at = await probe(local, state.desktop, missingSince);
+        const handoff = await probe(local, state.desktop, missingSince);
         if (loss !== missingSince) return;
-        if (!at) {
+        if (!handoff) {
           if (attempt === delays.length) await log(`desktop=${state.desktop.processId} no-matching-handoff`);
           return;
         }
+        const { at, attemptId, trigger } = handoff;
         if (at <= lastHandoff) { attempts = delays.length; return; }
-        // A detached Windows pwsh can exit 0 before it runs the script.
-        // Keep the hidden worker attached to the monitor that owns this handoff.
-        const child = spawnImpl(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
-            "-MonitorId", String(process.pid), "-DesktopId", String(state.desktop.processId),
-            "-HandoffMs", String(at), "-Port", String(port)],
-          { windowsHide: true, stdio: "ignore" });
+        const child = startWorker(["-DesktopId", String(state.desktop.processId),
+          ...(attemptId ? ["-AttemptId", attemptId] : []),
+          ...(trigger === "user" && attemptId ? ["-UserUpdate"] : []), "-HandoffMs", String(at)]);
         lastHandoff = at;
         child.on("error", (error) => {
           // Only a failed spawn is safe to retry. Never replay a cancelled restart.
