@@ -86,6 +86,12 @@
 
 [指标与计算方法](docs/data-sources.md) · [启动与更新排障](docs/troubleshooting.md) · [反馈问题](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/issues)
 
+## 贡献者
+
+- [@Cheap-Cheer](https://github.com/Cheap-Cheer) 修复切换到 Dot 时的输入框遮挡并补充回归测试（[#17](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17)）。
+- [@Peytonlukm](https://github.com/Peytonlukm) 改进英文输入框识别（[#13](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13)）。
+- [@arccat-114](https://github.com/arccat-114) 改进 PowerShell 7 下的商店版检测（[#7](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7)）。
+
 ---
 
 由 [+羊](https://github.com/JiaYang-BUAA) 发起和维护，[Codex](https://github.com/codex) 协作开发。运行时注入思路源自 [Fei-Away/Codex-Dream-Skin](https://github.com/Fei-Away/Codex-Dream-Skin)。[MIT License](LICENSE) · [第三方说明](NOTICE.md)
