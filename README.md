@@ -88,9 +88,34 @@
 
 ## 贡献者
 
-- [@Cheap-Cheer](https://github.com/Cheap-Cheer) 修复切换到 Dot 时的输入框遮挡并补充回归测试（[#17](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17)）。
-- [@Peytonlukm](https://github.com/Peytonlukm) 改进英文输入框识别（[#13](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13)）。
-- [@arccat-114](https://github.com/arccat-114) 改进 PowerShell 7 下的商店版检测（[#7](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7)）。
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <a href="https://github.com/Cheap-Cheer">
+        <img src="https://avatars.githubusercontent.com/u/111098017?s=128" width="64" height="64" alt="Cheap-Cheer"><br>
+        <strong>@Cheap-Cheer</strong>
+      </a><br>
+      修复 Dot 输入框遮挡<br>并补充回归测试<br>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="https://github.com/Peytonlukm">
+        <img src="https://avatars.githubusercontent.com/u/274372511?s=128" width="64" height="64" alt="Peytonlukm"><br>
+        <strong>@Peytonlukm</strong>
+      </a><br>
+      支持识别英文输入框<br>Work with ChatGPT<br>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13">PR #13</a>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="https://github.com/arccat-114">
+        <img src="https://avatars.githubusercontent.com/u/214633032?s=128" width="64" height="64" alt="arccat-114"><br>
+        <strong>@arccat-114</strong>
+      </a><br>
+      改进 PowerShell 7 下的<br>商店版 Codex 检测<br>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7">PR #7</a>
+    </td>
+  </tr>
+</table>
 
 ---
 

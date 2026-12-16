@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { createDesktopRecovery, desktopIdle, parseHandoff, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
-import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
+import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, pollWindowHealth, runOnce, sendUsage } from "../scripts/injector.mjs";
 import { syncWindowThread } from "../scripts/current-thread.mjs";
 
 const now = Date.now();
@@ -147,6 +147,37 @@ const loss = nextEndpointLoss(null, false, now);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 179999).shouldExit, false);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 180000).shouldExit, true, "closed desktop eventually releases daemon");
 assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { missingSince: null, shouldExit: false });
+
+{
+  const wake = now + 7 * 3600000;
+  const check = (since, time, last, reachable = false) => nextEndpointLoss(since, reachable, time, 180000, last);
+  assert.deepEqual(check(now, wake, now + 1000), { missingSince: wake, shouldExit: false },
+    "failed probes on both sides of sleep must not kill the watcher");
+  assert.equal(check(wake, wake + 179999, wake + 179000).shouldExit, false);
+  assert.equal(check(wake, wake + 180000, wake + 179000).shouldExit, true, "real shutdown still releases the watcher");
+  assert.equal(check(now, wake, now, true).missingSince, null);
+  assert.equal(check(now, now - 3600000, now).missingSince, now - 3600000, "clock rollback");
+
+  const wakeEvents = [];
+  const page = {
+    __CODEX_USAGE_MONITOR_STATE__: { updateUsage() {} },
+    dispatchEvent: event => wakeEvents.push(event.type),
+  };
+  const renderer = vm.createContext({ window: page, document, Event });
+  const entry = { session: { evaluate: source => vm.runInContext(source, renderer) } };
+  const first = await pollWindowHealth(entry, now);
+  assert.equal(first.heartbeat.phase, "waiting-composer");
+  assert.equal(first.heartbeat.rendererReady, true, "an intentionally hidden host needs no reinjection");
+  await pollWindowHealth(entry, now + 1000);
+  assert.deepEqual(wakeEvents, []);
+  await pollWindowHealth(entry, wake);
+  await pollWindowHealth(entry, wake + 1000);
+  assert.deepEqual(wakeEvents, ["codex-usage-monitor-wake"], "one wake signal after a gap longer than heartbeat retention");
+  delete page.__CODEX_USAGE_MONITOR_STATE__;
+  const reload = await pollWindowHealth(entry, wake + 2000);
+  assert.equal(reload.changed, false);
+  assert.equal(reload.heartbeat.rendererReady, false, "detect missing script even without a load event or a thread switch");
+}
 
 {
   const threadId = "01a0f260-c8d0-7890-8c72-81e0efc8ace9";
@@ -299,6 +330,36 @@ try {
   assert.ok(sockets.every((socket) => socket.readyState === FakeSocket.CLOSED), "failed opens also release their sockets");
   globalThis.WebSocket = FakeSocket;
 
+  // The target ID remains listed, but the socket no longer delivers responses.
+  console.log = originalLog;
+  const stuck = { session: new CdpSession(main, 50) };
+  const peer = { session: new CdpSession(gone, 1000) };
+  await Promise.all([stuck.session.open(), peer.session.open()]);
+  const send = stuck.session.ws.send.bind(stuck.session.ws);
+  const expectTimeout = () => assert.rejects(pollWindowHealth(stuck), { code: "CDP_COMMAND_TIMEOUT" });
+  try {
+    stuck.session.ws.send = () => {};
+    await expectTimeout();
+    assert.equal(stuck.session.closed, false, "one slow request is tolerated");
+    stuck.session.ws.send = send;
+    await pollWindowHealth(stuck);
+    stuck.session.ws.send = () => {};
+    await expectTimeout();
+    assert.equal(stuck.session.closed, false, "a successful heartbeat resets the counter");
+    stuck.session.ws.send = () => { throw new Error("Execution context was destroyed"); };
+    await assert.rejects(pollWindowHealth(stuck), /context was destroyed/);
+    stuck.session.ws.send = () => {};
+    await expectTimeout();
+    assert.equal(stuck.session.closed, false, "navigation errors break the timeout streak");
+    await expectTimeout();
+    assert.equal(stuck.session.closed, true, "two consecutive missed replies retire the socket for the next poll");
+    assert.equal(stuck.session.pending.size, 0);
+    await pollWindowHealth(peer);
+    assert.equal(peer.session.closed, false, "the other window is unaffected");
+  } finally {
+    await Promise.all([stuck.session.close(), peer.session.close()]);
+  }
+
   const session = new CdpSession({ webSocketDebuggerUrl: "ws://127.0.0.1:9335/devtools/page/main" }, 1000);
   await session.open();
   session.ws.send = () => {}; // The renderer disappears with commands in flight.
@@ -317,4 +378,4 @@ try {
   console.log = originalLog;
   process.exitCode = originalExitCode;
 }
-console.log("PASS: read-only PID heartbeat verification, slow Composer readiness, endpoint recovery, and stale panel rejection.");
+console.log("PASS: read-only PID checks, wake grace, lost renderers, isolated socket recovery and stale panel rejection.");

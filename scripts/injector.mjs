@@ -27,6 +27,11 @@ const CONFIGURATION_KEY = "__CODEX_USAGE_MONITOR_CONFIGURATION__";
 const CONFIGURATION_BINDING = "__codexUsageMonitorConfigureSource";
 const MAX_CONFIGURATION_BYTES = 131072;
 const TARGET_ABSENCE_EXIT_MS = 180000;
+const POLL_GAP_MS = 15000;
+
+function logRecovery(message) {
+  console.log(`[usage-monitor] ${new Date().toISOString()} ${message}`);
+}
 
 function parseArgs(argv) {
   const options = {
@@ -114,7 +119,9 @@ export class CdpSession {
       const id = this.nextId++;
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
-        reject(new Error(`${method} timed out after ${timeoutMs} ms`));
+        const error = new Error(`${method} timed out after ${timeoutMs} ms`);
+        error.code = "CDP_COMMAND_TIMEOUT";
+        reject(error);
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -202,18 +209,26 @@ async function getTargetStatus(port) {
 
 // A responsive desktop can legitimately have no Composer while restoring tasks
 // or showing ordinary ChatGPT chat. Only sustained endpoint loss ends the watch.
-export function nextEndpointLoss(previous, reachable, now, graceMs = TARGET_ABSENCE_EXIT_MS) {
-  const missingSince = reachable ? null : previous ?? now;
+export function nextEndpointLoss(previous, reachable, now, graceMs = TARGET_ABSENCE_EXIT_MS, lastPollAt = now) {
+  // Count observed downtime only. Sleep, hibernation and clock corrections
+  // can otherwise consume the entire grace period between two polls.
+  const interrupted = now < lastPollAt || now - lastPollAt >= POLL_GAP_MS;
+  const missingSince = reachable ? null : interrupted ? now : previous ?? now;
   return { missingSince, shouldExit: missingSince !== null && now - missingSince >= graceMs };
 }
 
 export function backendHeartbeatExpression(pid, now = Date.now()) {
   return `(() => {
     const entries = window.__CODEX_USAGE_MONITOR_BACKENDS__ ||= {};
+    const previous = entries[${JSON.stringify(String(pid))}];
     for (const [key, value] of Object.entries(entries)) if (!value || ${now} - value.at > 60000) delete entries[key];
-    const value = { pid: ${pid}, at: ${now}, phase: document.getElementById(${JSON.stringify(HOST_ID)}) ? "connected" : "waiting-composer" };
+    const rendererReady = typeof window[${JSON.stringify(STATE_KEY)}]?.updateUsage === "function";
+    const value = { pid: ${pid}, at: ${now}, rendererReady, phase: document.getElementById(${JSON.stringify(HOST_ID)}) ? "connected" : "waiting-composer" };
     entries[${JSON.stringify(String(pid))}] = value;
     window.__CODEX_USAGE_MONITOR_BACKEND__ = value;
+    if (rendererReady && previous && (${now} < previous.at || ${now} - previous.at >= ${POLL_GAP_MS})) {
+      window.dispatchEvent(new Event("codex-usage-monitor-wake"));
+    }
     return value;
   })()`;
 }
@@ -472,12 +487,11 @@ async function registerConfigurationBinding(session, port) {
   await session.send("Runtime.addBinding", { name: CONFIGURATION_BINDING });
 }
 
-async function applyMonitor(session, usage, settingsStore) {
+async function installRenderer(session, settingsStore) {
   // Read the current asset for every renderer load so an updated package is never replaced by stale source.
   if (settingsStore) await session.evaluate(settingsSeedExpression(settingsStore.current));
   await session.evaluate(configurationSeedExpression(await readConfigurationSummary()));
   const result = await session.evaluate(await readUsagePayload());
-  if (usage) await sendUsage(session, usage);
   if (settingsStore && !settingsStore.current) {
     const rendererSettings = await session.evaluate(readSettingsExpression());
     if (rendererSettings && !settingsStore.current) await settingsStore.save(rendererSettings);
@@ -485,7 +499,16 @@ async function applyMonitor(session, usage, settingsStore) {
   return result || { installed: false, mode: "monitor-only", anchoredToApproval: false };
 }
 
+// A page load, usage update and heartbeat may all discover the same lost renderer.
+async function applyMonitor(session, usage, settingsStore) {
+  session.installing ??= installRenderer(session, settingsStore).finally(() => { session.installing = null; });
+  const result = await session.installing;
+  if (usage) await sendUsage(session, usage);
+  return result;
+}
+
 async function updateMonitor(session, usage, settingsStore) {
+  if (session.installing) return applyMonitor(session, usage, settingsStore);
   const updated = await sendUsage(session, usage);
   return updated ? updated : applyMonitor(session, usage, settingsStore);
 }
@@ -576,6 +599,29 @@ export function pollMonitorWindows(targets, inFlight, poll) {
   }
 }
 
+// Only consecutive heartbeat timeouts indicate a half-open socket. A failed
+// content update or a navigation destroying the old context must not count.
+export async function pollWindowHealth(entry, now = Date.now()) {
+  const { session } = entry;
+  try {
+    const result = await syncWindowThread(session, entry, backendHeartbeatExpression(process.pid, now));
+    entry.heartbeatTimeouts = 0;
+    entry.lastHeartbeatAt = now;
+    return result;
+  } catch (error) {
+    if (error.code === "CDP_COMMAND_TIMEOUT" && !session.closed) {
+      entry.heartbeatTimeouts = (entry.heartbeatTimeouts ?? 0) + 1;
+      if (entry.heartbeatTimeouts >= 2) {
+        logRecovery("heartbeat-timeout reconnecting");
+        await session.close();
+      }
+    } else {
+      entry.heartbeatTimeouts = 0;
+    }
+    throw error;
+  }
+}
+
 async function runWatch(options) {
   const sessions = new Map();
   const inFlight = new Set();
@@ -588,6 +634,7 @@ async function runWatch(options) {
   let latestBaseUsage = null;
   let stopping = false;
   let targetsMissingSince = null;
+  let lastPollAt = Date.now();
   let usageStartPromise = Promise.resolve();
   let nextPendingCheckAt = 0;
   let lastPendingPromotionAt = 0;
@@ -631,20 +678,32 @@ async function runWatch(options) {
     if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].map((entry) => entry.threadId));
   };
   const syncEntryThread = async (entry) => {
-    const selection = await syncWindowThread(entry.session, entry, backendHeartbeatExpression(process.pid));
-    if (sessions.get(entry.target.id) !== entry) return;
+    const selection = await pollWindowHealth(entry);
+    if (stopping || sessions.get(entry.target.id) !== entry) return;
     await promotePendingStartup();
-    if (selection.changed) {
-      updateVisibleThreads();
-      if (latestBaseUsage) await updateMonitor(entry.session, usageForEntry(entry), settingsStore);
+    if (selection.changed) updateVisibleThreads();
+    // A missing host is normal on Dot and documents. Only restore a missing
+    // renderer script, including when a reload kept the same thread ID.
+    if (selection.heartbeat?.rendererReady === false) {
+      const result = await applyMonitor(entry.session, usageForEntry(entry), settingsStore);
+      logRecovery(`renderer-restored mounted=${Boolean(result.installed)}`);
+    } else if (selection.changed && latestBaseUsage) {
+      await updateMonitor(entry.session, usageForEntry(entry), settingsStore);
     }
   };
 
   const pollTarget = async (target) => {
     const previous = sessions.get(target.id);
     if (previous && !previous.session.closed) {
-      // A navigation can briefly invalidate the execution context.
-      await syncEntryThread(previous).catch(() => {});
+      try {
+        await syncEntryThread(previous);
+      } catch {
+        // close() may finish before the transport emits its close event.
+        if (previous.session.closed && sessions.get(target.id) === previous) {
+          sessions.delete(target.id);
+          updateVisibleThreads();
+        }
+      }
       return;
     }
     if (previous) sessions.delete(target.id);
@@ -657,13 +716,14 @@ async function runWatch(options) {
       session.ws.addEventListener("close", () => {
         if (sessions.get(target.id)?.session === session) {
           sessions.delete(target.id);
+          logRecovery("window-disconnected");
           updateVisibleThreads();
         }
       }, { once: true });
       session.on("Page.loadEventFired", () => {
-        syncEntryThread(entry)
-          .then(() => applyMonitor(session, usageForEntry(entry), settingsStore))
-          .catch((error) => console.error(`[usage-monitor] renderer reload failed: ${error.message}`));
+        if (!stopping && sessions.get(target.id) === entry) {
+          pollMonitorWindows([target], inFlight, pollTarget);
+        }
       });
       await registerSettingsBinding(session, settingsStore, async (value) => {
         const resumeChange = autoResumeController.settingsChanged(value);
@@ -680,6 +740,7 @@ async function runWatch(options) {
       usageClient.setAutoResumeThreadIds(Object.entries(settingsStore.current?.autoResumeThreads || {}).filter(([, config]) => config?.enabled === true).map(([id]) => id));
       await autoResumeController.settingsChanged(settingsStore.current);
       await syncEntryThread(entry);
+      if (sessions.get(target.id) === entry) logRecovery("window-connected");
     } catch (error) {
       if (sessions.get(target.id)?.session === session) {
         sessions.delete(target.id);
@@ -713,7 +774,17 @@ async function runWatch(options) {
     while (!stopping) {
       const { targets, reachable } = await getTargetStatus(options.port);
       const monitorTargets = targets.filter(isMonitorTarget);
-      const endpointLoss = nextEndpointLoss(targetsMissingSince, reachable, Date.now());
+      const now = Date.now();
+      const gap = now - lastPollAt;
+      if (gap >= POLL_GAP_MS || gap < 0) logRecovery(`poll-gap ms=${gap}`);
+      // A working renderer round-trip also proves the desktop is still alive
+      // if its HTTP target list happens to be unavailable.
+      const alive = reachable || [...sessions.values()].some(({ session, lastHeartbeatAt }) =>
+        !session.closed && lastHeartbeatAt <= now && now - lastHeartbeatAt < POLL_GAP_MS);
+      const endpointLoss = nextEndpointLoss(targetsMissingSince, alive, now, TARGET_ABSENCE_EXIT_MS, lastPollAt);
+      lastPollAt = now;
+      if (targetsMissingSince === null && !alive) logRecovery("endpoint-lost");
+      if (targetsMissingSince !== null && alive) logRecovery("endpoint-recovered");
       targetsMissingSince = endpointLoss.missingSince;
       recovery.observe(targetsMissingSince, sessions.size);
       if (endpointLoss.shouldExit) {

@@ -1421,6 +1421,106 @@ try {
   dom.window.close();
 }
 
+// A wake overlay may fade out via CSS without a resize or another DOM mutation.
+// Drive just the one-shot timers so the 20-second layout fallback cannot mask a missed retry.
+{
+  const instance = new JSDOM(`<!doctype html><body><div id="composer-wrapper">${composerMarkup()}</div></body>`, {
+    pretendToBeVisual: true, runScripts: "outside-only", url: "https://codex.local/",
+  });
+  const target = instance.window;
+  const { document } = target;
+  target.Element.prototype.getBoundingClientRect = window.Element.prototype.getBoundingClientRect;
+  const editable = document.querySelector("[contenteditable]");
+  let covered = false;
+  document.elementsFromPoint = () => covered ? [document.body, editable] : [editable];
+  const pending = new Map();
+  target.setTimeout = (callback, delay) => {
+    pending.set(callback, delay);
+    return callback;
+  };
+  target.clearTimeout = (callback) => pending.delete(callback);
+  const advance = (delay) => {
+    assert.deepEqual([...pending.values()], [delay], "only one placement retry can be pending");
+    const callback = pending.keys().next().value;
+    pending.delete(callback);
+    callback();
+  };
+  const wake = () => target.dispatchEvent(new target.Event("codex-usage-monitor-wake"));
+  const visible = (value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: !value });
+    document.dispatchEvent(new target.Event("visibilitychange"));
+  };
+  try {
+    target.__CODEX_USAGE_MONITOR__ = usage;
+    assert.equal(target.eval(payload).installed, true);
+    const monitor = target.__CODEX_USAGE_MONITOR_STATE__;
+    wake();
+    assert.equal(pending.size, 0, "a healthy composer needs no extra polling");
+    covered = true;
+    target.dispatchEvent(new target.Event("focus"));
+    assert.ok(monitor.host, "ordinary focus does not remeasure a healthy host");
+    visible(false);
+    visible(true);
+    assert.equal(monitor.host, null);
+    advance(250);
+    wake();
+    monitor.updateUsage(usage);
+    advance(750);
+    covered = false;
+    advance(2000);
+    assert.ok(monitor.host?.shadowRoot, "CSS-only reveal recovers at 3 seconds");
+    assert.equal(pending.size, 0);
+
+    covered = true;
+    monitor.ensure();
+    covered = false;
+    advance(250);
+    assert.ok(monitor.host?.shadowRoot, "a lost anchor also recovers without a wake event");
+    assert.equal(pending.size, 0, "successful placement stops retries early");
+
+    monitor.observer.takeRecords();
+    const model = document.querySelectorAll("button")[2];
+    model.getBoundingClientRect = () => ({ x: 270, y: 164, width: 456, height: 28, right: 726, bottom: 192 });
+    monitor.ensure();
+    assert.equal(monitor.host.hidden, true);
+    await Promise.resolve();
+    advance(250);
+    await Promise.resolve();
+    assert.deepEqual([...pending.values()], [750], "host.hidden must not start a second debounce loop");
+    delete model.getBoundingClientRect;
+    target.dispatchEvent(new target.Event("focus"));
+    assert.equal(monitor.host.hidden, false);
+    assert.equal(pending.size, 0, "a successful focus check cancels the pending retry");
+
+    covered = true;
+    wake();
+    for (const delay of [250, 750, 2000]) advance(delay);
+    monitor.updateUsage(usage);
+    assert.equal(monitor.host, null, "a covered document must not get a monitor");
+    assert.equal(pending.size, 0, "ordinary updates cannot restart an exhausted retry sequence");
+    wake();
+    visible(false);
+    assert.equal(pending.size, 0, "hidden windows cancel retries");
+    visible(true);
+    covered = false;
+    document.getElementById("composer-wrapper").setAttribute("data-tab-id", "orbit-activity:test");
+    advance(250);
+    assert.equal(monitor.diagnose().reason, "dot-composer");
+    assert.equal(pending.size, 0, "Dot is intentionally excluded");
+    document.getElementById("composer-wrapper").removeAttribute("data-tab-id");
+    covered = true;
+    wake();
+    assert.equal(pending.size, 1);
+    monitor.cleanup();
+    covered = false;
+    wake();
+    assert.equal(pending.size, 0);
+    assert.equal(document.getElementById("codex-usage-monitor"), null, "cleanup removes the wake listener");
+  } finally {
+    instance.window.close();
+  }
+}
+
 // Backend settings broadcasts must update all windows without sending the same
 // payload back to the backend, or replacing each window's task/host.
 {

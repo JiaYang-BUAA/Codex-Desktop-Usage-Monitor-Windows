@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.4.0 - 2026-12-16
+
+- 改进睡眠、休眠唤醒后的监视条恢复。检测到长时间暂停或系统时钟回拨时重新计算失联时间，避免刚唤醒就退出后台。
+- 输入框暂时被遮挡时，在约 250 毫秒、1 秒和 3 秒后重新定位，恢复后停止重试。修复窄窗口下重复触发布局检查的问题，保留 Dot 和文档页面的隐藏规则。
+- 单个窗口连续两次心跳超时后自动重连。即使错过页面加载事件，也能通过心跳发现前端脚本丢失并重新挂载。新增恢复日志和[排障说明](docs/troubleshooting.md#2-codex-启动但没有监视栏)。
+- README 的贡献者区域新增 [@Cheap-Cheer](https://github.com/Cheap-Cheer)、[@Peytonlukm](https://github.com/Peytonlukm) 和 [@arccat-114](https://github.com/arccat-114) 的头像、账号和对应 PR 链接。
+
 ## 3.3.9 - 2026-12-16
 
 - 修复从普通任务切换到 Dot 聊天时，监视条短暂遮挡输入框的问题。切回普通任务时恢复显示。感谢 [@Cheap-Cheer](https://github.com/Cheap-Cheer) 提交 [#17](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17) 和回归测试。

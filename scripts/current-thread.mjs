@@ -79,21 +79,15 @@ export function isMainCodexRendererTarget(target) {
 }
 
 export async function syncCurrentThread(session, usageClient, beforeSelection) {
-  const selection = await session.evaluate(beforeSelection ? `(${beforeSelection}, ${selectionExpression})` : selectionExpression);
+  const selection = await session.evaluate(beforeSelection
+    ? `({ heartbeat: ${beforeSelection}, ...${selectionExpression} })` : selectionExpression);
   const threadId = typeof selection?.threadId === "string" ? selection.threadId : null;
   const auxiliaryConversationPresent = selection?.auxiliaryConversationPresent === true;
-
-  if (threadId) {
-    usageClient.setCurrentThreadId(threadId);
-    return { threadId, auxiliaryConversationPresent, preserved: false };
-  }
-
-  if (auxiliaryConversationPresent) {
-    return { threadId: null, auxiliaryConversationPresent, preserved: true };
-  }
-
-  usageClient.setCurrentThreadId(null);
-  return { threadId: null, auxiliaryConversationPresent, preserved: false };
+  const preserved = !threadId && auxiliaryConversationPresent;
+  if (!preserved) usageClient.setCurrentThreadId(threadId);
+  const result = { threadId, auxiliaryConversationPresent, preserved };
+  if (beforeSelection) result.heartbeat = selection?.heartbeat;
+  return result;
 }
 
 // Keep the selection on its renderer, never on the shared usage collector.
