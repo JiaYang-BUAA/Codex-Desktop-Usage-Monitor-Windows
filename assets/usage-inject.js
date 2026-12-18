@@ -178,6 +178,7 @@
     }
     return {
       schemaVersion: finiteNumber(source.schemaVersion) ? Number(source.schemaVersion) : 1,
+      dashboardStats: source.dashboardStats && typeof source.dashboardStats === "object" ? source.dashboardStats : null,
       usageHistory: source.usageHistory && typeof source.usageHistory === "object" ? source.usageHistory : null,
       currentThreadId: THREAD_ID_PATTERN.test(String(source.currentThreadId || ""))
         ? String(source.currentThreadId).toLowerCase()
@@ -2136,6 +2137,7 @@
       return true;
     },
     cleanup() {
+      window.__CODEX_USAGE_DASHBOARD__?.dispose?.();
       for (const draft of Object.values(this.configuration?.drafts || {})) {
         if (draft && typeof draft === "object") { draft.token = ""; draft.apiKey = ""; }
       }
@@ -2160,6 +2162,7 @@
     },
   };
   window[USAGE_KEY] = window[STATE_KEY].usage;
+  modules.dashboard?.mount();
   const host = ensure();
   return {
     installed: Boolean(host),

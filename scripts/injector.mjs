@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
+import { dashboardSnapshot } from "./dashboard-stats.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
@@ -17,6 +18,7 @@ const usageAssets = [
   "usage-i18n.js",
   "usage-placement.js",
   "usage-history.js",
+  "usage-dashboard.js",
   "usage-inject.js",
 ].map((name) => path.join(root, "assets", name));
 const HOST_ID = "codex-usage-monitor";
@@ -632,6 +634,7 @@ async function runWatch(options) {
   const recovery = createDesktopRecovery(options.port);
   let usageClient = null;
   let latestBaseUsage = null;
+  let latestDashboardStats = null;
   let stopping = false;
   let targetsMissingSince = null;
   let lastPollAt = Date.now();
@@ -669,11 +672,20 @@ async function runWatch(options) {
     onUpdate: (usage) => {
       latestBaseUsage = usage;
       publishUsage();
+      dashboardSnapshot().then(snapshot => {
+        if (!stopping && latestDashboardStats !== snapshot) {
+          latestDashboardStats = snapshot;
+          publishUsage();
+        }
+      }).catch(() => {});
       autoResumeController.observeUsage(usage).catch((error) => console.error(`[usage-monitor] auto-resume failed: ${error.message}`));
     },
   });
 
-  const usageForEntry = (entry) => usageForWindow(usageClient, latestBaseUsage, entry.threadId, autoResumeController);
+  const usageForEntry = (entry) => {
+    const value = usageForWindow(usageClient, latestBaseUsage, entry.threadId, autoResumeController);
+    return value ? { ...value, dashboardStats: latestDashboardStats } : null;
+  };
   const updateVisibleThreads = () => {
     if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].map((entry) => entry.threadId));
   };

@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import vm from "node:vm";
+const window={};
+vm.runInNewContext(await fs.readFile("assets/usage-dashboard.js","utf8"),{window});
+const now=new Date(2026,11,18,12).getTime();
+const rows=[{date:"2026-12-18",tokens:120,input:100,cached:80,output:20,partsKnown:true,hours:[120,...Array(23).fill(0)],turns:1,tools:{exec:2},models:{test:120}},{date:"2026-12-10",tokens:30,input:20,cached:5,output:10,partsKnown:true,hours:[30,...Array(23).fill(0)],turns:1,tools:{exec:1},models:{test:30}}];
+const summarize=window.__CODEX_USAGE_MONITOR_MODULES__.dashboard.summarize;
+const input={dashboardStats:{sessions:[{id:"1",project:"AFDX",days:rows}]}};
+const today=summarize(input,1,now),monthly=summarize(input,30,now);
+assert.equal(today.total,120);assert.equal(today.cached,80);assert.equal(today.calls,2);assert.equal(today.sessions.length,1);
+assert.equal(monthly.total,150);assert.equal(monthly.daily.reduce((n,r)=>n+r.total,0),monthly.sessions.reduce((n,r)=>n+r.tokens,0));assert.equal(monthly.models[0][1],150);
+assert.equal(summarize({usageHistory:{tokenBuckets:[{start:now-1000,totalTokens:21,inputTokens:20,cachedInputTokens:10,outputTokens:1}]}},1,now).total,21);
+console.log("PASS: date filter, project/session totals, token composition and history fallback");
