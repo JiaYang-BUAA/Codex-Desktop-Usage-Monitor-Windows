@@ -85,7 +85,7 @@
       const heat='<div class="heat"><span></span>'+Array.from({length:24},(_,h)=>'<span>'+(h%3===0?h:"")+'</span>').join("")+s.daily.slice(-14).map(d=>'<span>'+d.date.slice(5)+'</span>'+d.hours.map((v,h)=>'<i class="cell" tabindex="0" title="'+d.date+' '+h+':00 · '+(v?full(v)+" Token":"无记录")+'" style="'+(v?'background:color-mix(in srgb,var(--accent) '+(15+85*Math.sqrt(v/heatMax)).toFixed(0)+'%,var(--track))':"")+'"></i>').join("")).join("")+'</div>';
       const quotaBar=(label,id,reset)=>{const v=official(id),n=Number.parseFloat(v);const at=u.sources?.official?.metrics?.find(m=>m.id===id)?.resetsAt;const resetText=Number.isFinite(at)&&at>0?new Date(at<1e12?at*1000:at).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}):reset?official(reset):"—";return '<div><div class="legendrow"><span>'+label+'</span><strong>'+esc(v)+'</strong></div><div class="track"><i style="width:'+(Number.isFinite(n)?Math.max(0,Math.min(100,n)):0)+'%"></i></div><p class="muted">重置 '+esc(resetText)+'</p></div>';};
       const prior=host.shadowRoot.querySelector("input.search"),focus=prior===host.shadowRoot.activeElement&&prior!==null,selection=focus?[prior.selectionStart,prior.selectionEnd]:null,scroll=host.scrollTop;
-      host.shadowRoot.innerHTML='<style>'+css+'</style><main class="wrap"><header class="header"><div><h1>用量统计</h1><div class="muted">'+esc(s.first)+' 至 '+esc(s.last)+' · 本机 Codex 用量</div></div><div class="controls"><div class="seg" role="group" aria-label="时间范围">'+[[1,"今天"],[7,"近 7 天"],[30,"近 30 天"]].map(([n,t])=>'<button data-range="'+n+'" aria-pressed="'+(range===n)+'">'+t+'</button>').join("")+'</div><button class="close">返回聊天</button></div></header>'+
+      host.shadowRoot.innerHTML='<style>'+css+'</style><main class="wrap"><header class="header"><div><h1>用量统计</h1><div class="muted">'+esc(s.first)+' 至 '+esc(s.last)+' · 本机 Codex 用量</div></div><div class="controls"><div class="seg" role="group" aria-label="时间范围">'+[[1,"今天"],[7,"近 7 天"],[30,"近 30 天"]].map(([n,t])=>'<button data-range="'+n+'" aria-pressed="'+(range===n)+'">'+t+'</button>').join("")+'</div><button class="close usage-settings">监视器设置</button><button class="close back">返回聊天</button></div></header>'+
         '<div class="cards">'+card("本地 Token",s.known?fmt(s.total):"—","所选时间范围")+card("会话",s.stats?full(s.sessions.length):"—","日志中的活跃会话")+card("缓存命中率",s.known&&s.partsKnown&&s.input?(s.cached/s.input*100).toFixed(1)+"%":"—","缓存输入 / 全部输入")+card("工具调用",s.stats?full(s.calls):"—","本机日志记录")+card("会话轮次",s.stats?full(s.turns):"—","日志中的开始事件")+card("官方累计 Token",(Number.isFinite(Number(official("lifetimeTokens")))?fmt(Number(official("lifetimeTokens"))):official("lifetimeTokens")),"账户统计")+'</div>'+
         '<div class="grid">'+panel("每日 Token 趋势",range+" 天",'<div class="plot">'+bars+'</div><div class="muted">悬停柱形查看精确值 · 灰色表示无采集记录</div>')+panel("Token 构成","所选周期",composition)+'</div>'+
         '<div class="grid">'+panel("按小时活动热力图","最近 "+Math.min(14,range)+" 天",heat)+panel("订阅额度",u.sources?.official?.status==="ready"?"实时状态":"等待读取或上次数据",'<div class="quota">'+quotaBar("5 小时剩余","primaryRemaining","primaryReset")+quotaBar("7 天剩余","secondaryRemaining",null)+'</div>')+'</div>'+
@@ -95,7 +95,8 @@
         '<footer class="foot">Token、排行与会话来自同一批本机可读日志，日志缺失时使用监视器聚合缓存。订阅额度以官方账户数据为准。未估算 API 费用。'+(s.stats?.skipped?" · "+s.stats.skipped+" 个日志暂不可读":"")+(u.usageHistory?.error?" · "+esc(u.usageHistory.error):"")+'</footer></main>';
       host.scrollTop=scroll;
       host.shadowRoot.querySelectorAll("[data-range]").forEach(b=>b.onclick=()=>{range=Number(b.dataset.range);render();});
-      host.shadowRoot.querySelector(".close").onclick=close;
+      host.shadowRoot.querySelector(".back").onclick=close;
+      host.shadowRoot.querySelector(".usage-settings").onclick=()=>window.__CODEX_USAGE_MONITOR_STATE__?.openDashboardSettings?.();
       host.shadowRoot.querySelector("input.search").oninput=e=>{filter=e.target.value;host.shadowRoot.querySelector("tbody").innerHTML=rows(s);};
       host.shadowRoot.querySelector("select").onchange=e=>{order=e.target.value;host.shadowRoot.querySelector("tbody").innerHTML=rows(s);};
       if(focus){const field=host.shadowRoot.querySelector("input.search");field.focus();field.setSelectionRange(...selection);}
@@ -112,10 +113,10 @@
     }
     function show(){
       if(open){close();return;}
-      open=true;navButton?.setAttribute("aria-pressed","true");if(navButton)navButton.style.background="var(--color-background-secondary,rgba(128,128,128,.16))";host=document.createElement("div");host.id="codex-usage-dashboard-page";host.attachShadow({mode:"open"});document.body.append(host);position();
-      if(!host)return;render();host.shadowRoot.querySelector(".close")?.focus();
+      window.__CODEX_USAGE_CONTEXT_PANEL__?.close?.();open=true;navButton?.setAttribute("aria-pressed","true");if(navButton)navButton.style.background="var(--color-background-secondary,rgba(128,128,128,.16))";host=document.createElement("div");host.id="codex-usage-dashboard-page";host.attachShadow({mode:"open"});document.body.append(host);position();
+      if(!host)return;render();host.shadowRoot.querySelector(".back")?.focus();
     }
-    function close(){open=false;host?.remove();host=null;navButton?.setAttribute("aria-pressed","false");if(navButton)navButton.style.background="";}
+    function close(){window.__CODEX_USAGE_MONITOR_STATE__?.closeDashboardSettings?.();open=false;host?.remove();host=null;navButton?.setAttribute("aria-pressed","false");if(navButton)navButton.style.background="";}
     function sync(){
       const a=anchor();
       if(a&&(!navButton?.isConnected||navButton.parentElement!==a.parentElement)){

@@ -3,7 +3,7 @@
 [![最新正式版](https://img.shields.io/github/v/release/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 [![Windows CI](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml)
 
-**在 Codex 输入框旁看剩余额度和 Token 用量。长任务因额度耗尽中断，还能在额度恢复后自动续跑。**
+**在 Codex 的用量统计页查看剩余额度和 Token 用量，并通过会话顶部查看上下文详情。长任务因额度耗尽中断，还能在额度恢复后自动续跑。**
 
 ![Codex 输入框旁的监视条，显示会话 Token、5 小时和 7 天剩余额度以及输出速度](docs/images/monitor-collapsed.png)
 
@@ -11,11 +11,25 @@
 
 [让 Codex 帮我安装](#1-三步开始使用) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest) · [更新日志](CHANGELOG.md)
 
-## 点开监视条，查看用量和速度
+## 用量统计与会话上下文
+
+**用量统计**入口位于 Codex 左侧「插件」下方，支持日期筛选、Token 趋势、热力图、缓存构成、项目和模型排行、订阅额度及会话明细。
+
+![用量统计仪表盘（演示数据）](docs/images/usage-dashboard.png)
+
+**对话 / 上下文**标签位于会话标题旁。点击「上下文」查看该会话的 Token、请求与轮次时间线、缓存、耗时、工具调用及上下文窗口；点击「对话」继续聊天。输入框用量条不再显示，原监视器配置可从「用量统计」页中的「监视器设置」打开。
+
+![对话标签及简洁输入框（演示环境）](docs/images/conversation-tabs.png)
+
+![会话上下文统计（演示数据）](docs/images/session-context.png)
+
+统计仅使用可读取的本机会话日志和官方订阅信息。上述截图均使用虚构数据。
+
+## 原监视器面板功能（旧版界面示意）
 
 ![v3.3.8 展开面板，包含本会话、官方订阅、社区重置预测和近 7 天小时活跃度热图](docs/images/monitor-expanded.png)
 
-*以上为 v3.3.8 界面，使用演示数据。勾选的指标会显示在输入框旁，面板底部可切换四张用量图表。*
+*以上为 v3.3.8 界面，使用演示数据。旧版监视条截图；当前版本可通过用量统计页的监视器设置继续使用这些面板功能。*
 
 | 常见问题 | 面板里能看到什么 |
 | --- | --- |

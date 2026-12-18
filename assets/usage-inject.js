@@ -178,6 +178,7 @@
     }
     return {
       schemaVersion: finiteNumber(source.schemaVersion) ? Number(source.schemaVersion) : 1,
+      sessionContext: source.sessionContext && typeof source.sessionContext === "object" ? source.sessionContext : null,
       dashboardStats: source.dashboardStats && typeof source.dashboardStats === "object" ? source.dashboardStats : null,
       usageHistory: source.usageHistory && typeof source.usageHistory === "object" ? source.usageHistory : null,
       currentThreadId: THREAD_ID_PATTERN.test(String(source.currentThreadId || ""))
@@ -543,6 +544,13 @@
       pointer-events: auto;
     }
     :host([hidden]) { display: none; }
+    /* The desktop dashboard owns the visible usage UI. Keep the original settings
+       panel available from that page without reserving space in the composer. */
+    :host([data-dashboard-only="true"]) { position: fixed !important; left: auto !important; right: 24px !important; top: 96px !important; width: 0 !important; height: 0 !important; z-index: 2000 !important; max-width: none !important; pointer-events: none; }
+    :host([data-dashboard-only="true"]:not([data-open="true"])) { display: none !important; }
+    :host([data-dashboard-only="true"]) .usage-summary { display: none !important; }
+    :host([data-dashboard-only="true"]) .usage-popover { top: 0 !important; right: 0 !important; left: auto !important; bottom: auto !important; width: min(740px, calc(100vw - 48px)) !important; max-height: calc(100vh - 120px); overflow: auto; transform: none !important; pointer-events: auto; }
+    :host([data-dashboard-only="true"]) .usage-columns { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
     .usage-summary {
       display: inline-flex;
       align-items: center;
@@ -1760,8 +1768,9 @@
   const ensure = () => {
     const state = window[STATE_KEY];
     const wasReady = state?.health.ok;
-    const placement = findPlacement(HOST_ID, preferredComposer);
-    if (!placement.composer) {
+    const dashboardOnly = Boolean(modules.contextPanel && (window.location?.protocol === "app:" || document?.querySelector("[data-app-shell-titlebar], [data-app-shell-main-titlebar]")));
+    const placement = dashboardOnly ? { composer: null, strategy: "dashboard-settings" } : findPlacement(HOST_ID, preferredComposer);
+    if (!dashboardOnly && !placement.composer) {
       preferredComposer = null;
       clearPlacement();
       document.getElementById(HOST_ID)?.remove();
@@ -1978,14 +1987,21 @@
         render(host, usage);
       });
     }
-    const portal = document.body || placement.composer.parentElement;
+    const portal = document.body || placement.composer?.parentElement;
     const moved = host.parentElement !== portal;
     if (moved) portal.appendChild(host);
     const currentSettings = loadSettings();
     host.dataset.apiColumns = String(currentSettings.showApiColumns);
     host.dataset.resetForecast = String(currentSettings.showResetForecast);
     host.dataset.columnCount = String(2 + (currentSettings.showApiColumns ? 2 : 0) + (currentSettings.showResetForecast ? 1 : 0));
-    const position = configurePosition(host, placement.composer, HOST_ID);
+    if (String(dashboardOnly) !== host.dataset.dashboardOnly) host.dataset.dashboardOnly = String(dashboardOnly);
+    let position;
+    if (dashboardOnly) {
+      clearPlacement();
+      if (host.hidden) host.hidden = false;
+      host.dataset.anchor = "dashboard-settings";
+      position = { ok: true, anchor: "dashboard-settings", availableWidth: 0, reason: null };
+    } else position = configurePosition(host, placement.composer, HOST_ID);
     host.dataset.placementStrategy = placement.strategy;
     host.dataset.status = position.ok ? "ready" : "degraded";
     if (state) {
@@ -2088,6 +2104,25 @@
     },
     ensure,
     diagnose() { return { ...this.health }; },
+    openDashboardSettings() {
+      const host = ensure();
+      if (!host || host.dataset.dashboardOnly !== "true") return false;
+      host.dataset.open = "true";
+      host.dataset.settingsOpen = "true";
+      host.shadowRoot.querySelector(".usage-summary")?.setAttribute("aria-expanded", "true");
+      const popover = host.shadowRoot.querySelector(".usage-popover");
+      if (popover) popover.hidden = false;
+      render(host, this.usage, true);
+      return true;
+    },
+    closeDashboardSettings() {
+      const host = this.host;
+      if (!host || host.dataset.dashboardOnly !== "true") return;
+      host.dataset.open = "false";
+      host.shadowRoot.querySelector(".usage-summary")?.setAttribute("aria-expanded", "false");
+      const popover = host.shadowRoot.querySelector(".usage-popover");
+      if (popover) popover.hidden = true;
+    },
     getSettings() { return loadSettings(); },
     applySettings(value, ack) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -2137,6 +2172,7 @@
       return true;
     },
     cleanup() {
+      window.__CODEX_USAGE_CONTEXT_PANEL__?.dispose?.();
       window.__CODEX_USAGE_DASHBOARD__?.dispose?.();
       for (const draft of Object.values(this.configuration?.drafts || {})) {
         if (draft && typeof draft === "object") { draft.token = ""; draft.apiKey = ""; }
@@ -2163,6 +2199,7 @@
   };
   window[USAGE_KEY] = window[STATE_KEY].usage;
   modules.dashboard?.mount();
+  modules.contextPanel?.mount();
   const host = ensure();
   return {
     installed: Boolean(host),

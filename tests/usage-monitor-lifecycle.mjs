@@ -15,6 +15,7 @@ const payload = (await Promise.all([
   "usage-placement.js",
   "usage-history.js",
   "usage-dashboard.js",
+  "usage-context.js",
   "usage-inject.js",
 ].map((name) => fs.readFile(path.join(root, "assets", name), "utf8")))).join("\n");
 
@@ -256,7 +257,7 @@ try {
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-column\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?width:\s*100%;/);
   assert.doesNotMatch(host.shadowRoot.querySelector("style").textContent, /usage-column \+ \.usage-column\s*\{[^}]*border-left/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-columns\s*\{[\s\S]*?grid-template-columns:\s*var\(--usage-column-widths, repeat\(var\(--usage-column-count, 4\), minmax\(230px, 1fr\)\)\);/);
-  assert.doesNotMatch(host.shadowRoot.querySelector("style").textContent, /\.usage-popover\s*\{[^}]*overflow(?:-[xy])?:\s*auto;/);
+  assert.doesNotMatch(host.shadowRoot.querySelector("style").textContent, /^\s*\.usage-popover\s*\{[^}]*overflow(?:-[xy])?:\s*auto;/m);
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-detail-label\s*\{[\s\S]*?color:\s*inherit;[\s\S]*?font-weight:\s*650;/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /usage-detail-select input\s*\{[\s\S]*?appearance:\s*none;[\s\S]*?width:\s*13px;[\s\S]*?height:\s*13px;/);
   assert.doesNotMatch(host.shadowRoot.querySelector("style").textContent, /usage-popover-footer/);

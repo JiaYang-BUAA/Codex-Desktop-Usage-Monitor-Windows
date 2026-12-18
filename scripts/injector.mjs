@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
 import { dashboardSnapshot } from "./dashboard-stats.mjs";
+import { sessionContextSnapshot } from "./session-context.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
@@ -19,6 +20,7 @@ const usageAssets = [
   "usage-placement.js",
   "usage-history.js",
   "usage-dashboard.js",
+  "usage-context.js",
   "usage-inject.js",
 ].map((name) => path.join(root, "assets", name));
 const HOST_ID = "codex-usage-monitor";
@@ -684,16 +686,28 @@ async function runWatch(options) {
 
   const usageForEntry = (entry) => {
     const value = usageForWindow(usageClient, latestBaseUsage, entry.threadId, autoResumeController);
-    return value ? { ...value, dashboardStats: latestDashboardStats } : null;
+    return value ? { ...value, dashboardStats: latestDashboardStats, sessionContext: entry.contextData?.threadId === entry.threadId ? entry.contextData : null } : null;
   };
   const updateVisibleThreads = () => {
     if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].map((entry) => entry.threadId));
+  };
+  const refreshEntryContext = (entry) => {
+    const threadId = entry.threadId;
+    if (!threadId || entry.contextRequestThread === threadId) return;
+    entry.contextRequestThread = threadId;
+    sessionContextSnapshot(threadId).then(value => {
+      if (!stopping && sessions.get(entry.target.id) === entry && entry.threadId === threadId && entry.contextData !== value) {
+        entry.contextData = value;
+        if (latestBaseUsage) updateMonitor(entry.session, usageForEntry(entry), settingsStore).catch(() => {});
+      }
+    }).finally(() => { if (entry.contextRequestThread === threadId) entry.contextRequestThread = null; });
   };
   const syncEntryThread = async (entry) => {
     const selection = await pollWindowHealth(entry);
     if (stopping || sessions.get(entry.target.id) !== entry) return;
     await promotePendingStartup();
     if (selection.changed) updateVisibleThreads();
+    refreshEntryContext(entry);
     // A missing host is normal on Dot and documents. Only restore a missing
     // renderer script, including when a reload kept the same thread ID.
     if (selection.heartbeat?.rendererReady === false) {

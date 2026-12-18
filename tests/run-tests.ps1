@@ -57,7 +57,7 @@ foreach ($file in $powerShellFiles) {
 $javascriptFiles = @(
   'scripts\desktop-recovery.mjs',
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
-  'assets\usage-dashboard.js', 'scripts\dashboard-stats.mjs', 'tests\dashboard.mjs', 'assets\usage-inject.js', 'assets\usage-history.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\usage\history.mjs', 'tests\usage-history.mjs', 'scripts\validate-provider.mjs',
+  'assets\usage-dashboard.js', 'assets\usage-context.js', 'scripts\dashboard-stats.mjs', 'scripts\session-context.mjs', 'tests\dashboard.mjs', 'tests\session-context.mjs', 'tests\usage-tabs.mjs', 'assets\usage-inject.js', 'assets\usage-history.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\usage\history.mjs', 'tests\usage-history.mjs', 'scripts\validate-provider.mjs',
   'scripts\ui-settings.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'tests\current-thread.mjs', 'tests\usage-client.mjs', 'tests\usage-monitor-lifecycle.mjs', 'tests\ui-settings.mjs', 'tests\auto-updater.mjs', 'tests\auto-update-worker.mjs', 'tests\auto-resume.mjs', 'tests\desktop-request.mjs', 'tests\auto-resume-integration.mjs'
 )
 foreach ($relative in $javascriptFiles) {
@@ -79,6 +79,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Usage client tests failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Usage history tests failed.' }
 & $node (Join-Path $root 'tests\dashboard.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Dashboard tests failed.' }
+& $node (Join-Path $root 'tests\session-context.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Session context tests failed.' }
+& $node (Join-Path $root 'tests\usage-tabs.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Usage tab tests failed.' }
 & $node (Join-Path $root 'tests\usage-monitor-lifecycle.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Renderer lifecycle tests failed.' }
 & $node (Join-Path $root 'tests\ui-settings.mjs')
@@ -192,7 +196,7 @@ if ($successProbe.TimedOut -or $successProbe.ExitCode -ne 0 -or $successProbe.St
 
 $runtimeFiles = @(
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
-  'assets\usage-dashboard.js', 'scripts\dashboard-stats.mjs', 'assets\usage-inject.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'scripts\auto-update.ps1', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\monitor-utils.ps1',
+  'assets\usage-dashboard.js', 'assets\usage-context.js', 'scripts\dashboard-stats.mjs', 'scripts\session-context.mjs', 'assets\usage-inject.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'scripts\auto-update.ps1', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\monitor-utils.ps1',
   'scripts\start-monitor.ps1', 'scripts\resolve-desktop-queue-cli.ps1', 'scripts\launch-codex-monitor.ps1', 'scripts\launch-codex-monitor-hidden.vbs',
   'scripts\install-monitor-launcher.ps1', 'scripts\configure-api-provider.ps1', 'scripts\clear-api-provider.ps1',
   'scripts\configure-api-account.ps1', 'scripts\clear-api-account.ps1', 'scripts\configure-token-baseline.ps1', 'scripts\clear-token-baseline.ps1'
@@ -363,7 +367,8 @@ if (-not $SkipPackageTest) {
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     $archive = Get-ChildItem -LiteralPath $testRoot -Filter '*.zip' -File | Select-Object -First 1
     if (-not $archive) { throw 'Release archive was not created.' }
-    if ($archive.Length -gt 750KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
+    # Dashboard and context demo screenshots add documentation to the release archive.
+    if ($archive.Length -gt 1200KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
     $extract = Join-Path $testRoot 'extract'
     Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract
     $packageRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
