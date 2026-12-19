@@ -1754,12 +1754,39 @@ try {
   assert.equal(balance({ rateLimits: legacy }), "--");
   assert.equal(balance({ rateLimits: legacy, rateLimitsByLimitId: { codex: {
     credits: { balance: "0.00", hasCredits: false },
-  } } }), "0");
+  } } }), "0.00");
   for (const invalid of [null, "", " ", false, [], {}, "-10", "NaN", "1.2x"]) {
     assert.equal(balance({ rateLimits: { credits: { balance: invalid } } }), "--");
   }
   assert.equal(balance({ rateLimits: { credits: { balance: "50", unlimited: true } } }), "--");
   assert.equal(balance({ rateLimits: { credits: { balance: "1234.5600" } } }), "1,234.56");
+
+  assert.equal(balance({ rateLimits: { credits: { balance: "999.995" } } }), "1,000.00");
+  assert.equal(balance({ rateLimits: { credits: { balance: "12.0049" } } }), "12.00");
+
+  const ledger = new LocalCodexTokenTracker({ ...options, counterPath: null }).credits;
+  const providers = new Set(["openai"]);
+  const day = new Date(clock).setHours(0, 0, 0, 0);
+  ledger.reset(day, null, [], clock);
+  ledger.bind(cli(null, null, "account-a", day));
+  const daily = () => {
+    const view = ledger.summary(providers);
+    return metric(toOfficialUsageSource(view), "todayCredits");
+  };
+  ledger.observe("openai", first, start, { credits: { balance: "12.004" } }, true);
+  assert.equal(daily().value, "--");
+  ledger.bind(cli("11.996", start + 1, "account-a", day));
+  assert.equal(daily().value, "≈0.01");
+  assert.equal(daily().exactCredits, "0.008");
+  ledger.bind(cli("12.001", start + 2, "account-a", day));
+  ledger.bind(cli("11.504", start + 3, "account-a", day));
+  assert.equal(daily().value, "≈0.50", "a stale reading must not count the same drop twice");
+  ledger.bind(cli("13", start + 4, "account-a", day));
+  assert.equal(daily().value, "--", "a net increase is not spend");
+  ledger.bind(cli("11", start + 4, "account-a", day));
+  assert.equal(daily().value, "--", "conflicting readings at the same instant");
+  ledger.bind(cli("4", start + 5, "account-b", start + 5));
+  assert.equal(daily().value, "--", "never use the previous account's opening balance");
 
   const tracker = new LocalCodexTokenTracker(options);
   const summary = (t = tracker) => {

@@ -30,10 +30,18 @@ export function creditBalance(snapshot) {
   return decimal(snapshot?.credits?.balance);
 }
 
-export function creditMetric(id, label, value) {
+function twoDecimals(amount) {
+  const [whole, fraction = ""] = amount.split(".");
+  const digits = fraction.padEnd(3, "0");
+  const cents = BigInt(whole + digits.slice(0, 2)) + (digits[2] >= "5" ? 1n : 0n);
+  return String(cents / 100n) + "." + String(cents % 100n).padStart(2, "0");
+}
+
+export function creditMetric(id, label, value, estimated = false) {
   const exactCredits = decimal(value);
-  const [whole, fraction] = (exactCredits ?? "--").split(".");
-  const formatted = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (fraction ? "." + fraction : "");
+  const rounded = exactCredits !== null && ["creditsBalance", "todayCredits"].includes(id);
+  const [whole, fraction] = (rounded ? twoDecimals(exactCredits) : exactCredits ?? "--").split(".");
+  const formatted = (estimated && exactCredits !== null ? "≈" : "") + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (fraction ? "." + fraction : "");
   return { id, label, value: formatted, display: `${label} ${formatted}`, exactCredits, defaultVisible: false };
 }
 
@@ -138,7 +146,12 @@ export class CreditLedger {
     const incomplete = rows.some(row => row.last >= this.since && (row.todayFirst <= first?.at || row.last > last?.at));
     const todayCredits = first?.at < last?.at && !invalidAt && !incomplete
       ? subtract(first.balance, last.balance) : null;
+    // Keep the strict ledger intact for session attribution. A net change
+    // is only a display fallback within a single confirmed account window.
+    const dailyNet = first?.at < last?.at && !conflictAt && this.since === this.dayStart
+      ? subtract(first.balance, last.balance) : null;
     return this.cache = {
+      dailyNet,
       revision: this.revision, providers, rows, points, invalidAt, drops, todayCredits,
       creditsBalance: conflictAt === last?.at ? null : last?.balance ?? null,
     };

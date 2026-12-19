@@ -2253,7 +2253,8 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
   addCount("currentStreakDays", "当前连续使用天数", "天");
   addCount("longestStreakDays", "历史最长连续使用天数", "天");
   metrics.push(creditMetric("creditsBalance", "剩余 Credits", view?.creditsBalance));
-  metrics.push(creditMetric("todayCredits", "今日消耗 Credits", view?.todayCredits));
+  metrics.push(creditMetric("todayCredits", "今日消耗 Credits",
+    view?.todayCredits ?? view?.dailyNet, view?.todayCredits == null));
   return {
     id: "official",
     label: "官方订阅",
@@ -3285,9 +3286,10 @@ export class CombinedUsageClient {
   emit() {
     const officialView = mergeOfficialLocalUsage(this.officialView, this.localOfficialView, new Date());
     const tracker = this.localOfficial;
-    const { creditsBalance, todayCredits } = tracker.credits.summary(tracker.officialModelProviders);
+    const { creditsBalance, todayCredits, dailyNet } = tracker.credits.summary(tracker.officialModelProviders);
     officialView.creditsBalance = creditsBalance;
     officialView.todayCredits = todayCredits;
+    officialView.dailyNet = dailyNet;
     officialView.sessionCredits = tracker.credits.session(officialView.currentThreadId, tracker.officialModelProviders, tracker.threadExecutions);
     this.onUpdate({
       ...officialView,
