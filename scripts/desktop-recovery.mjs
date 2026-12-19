@@ -5,10 +5,14 @@ import { fileURLToPath } from "node:url";
 
 const family = "OpenAI.Codex_2p2nqsd0c76g0";
 const script = fileURLToPath(new URL("./recover-desktop.ps1", import.meta.url));
+const handoffWindowMs = 15 * 60_000;
+const maxLogBytes = 4 * 1024 * 1024;
 
 // A new desktop may replay old update records. Only accept the original,
 // timestamp-matched handoff from the process that just lost its connection.
 export function parseHandoff(text, lostAt, version) {
+  if (!text.includes("[windows-updater] Windows update attempt ")) return null;
+  let latest = null;
   for (const line of text.split(/\r?\n/)) {
     const stamp = /^(\S+) info \[windows-updater\] Windows update attempt /.exec(line);
     if (!stamp) continue;
@@ -16,10 +20,34 @@ export function parseHandoff(text, lostAt, version) {
     const at = Number(fields.handoffAtMs);
     if (fields.family === family && fields.from === version && ["user", "idle"].includes(fields.trigger) &&
         fields.outcome === "handoff" && fields.source === "store" && Number.isSafeInteger(at) &&
-        Math.abs(Date.parse(stamp[1]) - at) < 2000 && at <= lostAt + 2000 && lostAt - at <= 60000) {
+        Math.abs(Date.parse(stamp[1]) - at) < 2000 && at <= lostAt + 2000 && lostAt - at <= handoffWindowMs) {
       const attemptId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(fields.attemptId) ? fields.attemptId : null;
-      return { at, attemptId, trigger: fields.trigger };
+      // The worker must prove a delayed update by matching this exact launch ID.
+      if (lostAt - at > 60_000 && !attemptId) continue;
+      if (!latest || at > latest.at) latest = { at, attemptId, trigger: fields.trigger };
     }
+  }
+  return latest;
+}
+
+// Read backwards only as far as needed. Rejoin update lines split at a block
+// boundary and skip incomplete or exceptionally long unrelated log records.
+async function readHandoff(file, size, lostAt, version) {
+  const limit = Math.max(0, size - maxLogBytes);
+  const block = Buffer.alloc(Math.min(size, 64 * 1024));
+  let suffix = "";
+  for (let end = size; end > limit;) {
+    const length = Math.min(block.length, end - limit);
+    end -= length;
+    const { bytesRead } = await file.read(block, 0, length, end);
+    if (bytesRead !== length) break;
+    const text = block.toString("utf8", 0, length);
+    const first = end ? text.indexOf("\n") + 1 : 0;
+    if (end && !first) { suffix = null; continue; }
+    const rows = suffix === null ? text.slice(first, text.lastIndexOf("\n") + 1) : text.slice(first) + suffix;
+    const found = parseHandoff(rows, lostAt, version);
+    if (found) return found;
+    suffix = text.slice(0, first);
   }
   return null;
 }
@@ -29,11 +57,12 @@ export async function recentHandoff(local, desktop, lostAt) {
   const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs");
   // Desktop logs rotate at midnight. Check both sides of the handoff in UTC and local time.
   const days = new Set();
-  for (const t of [lostAt - 60000, lostAt + 2000]) {
+  for (const t of [lostAt + 2000, lostAt - handoffWindowMs]) {
     const d = new Date(t);
     days.add(d.toISOString().slice(0, 10));
     days.add(new Date(t - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10));
   }
+  let latest = null;
   for (const day of days) {
     const dir = path.join(logs, ...day.split("-"));
     for (const name of await fs.readdir(dir).catch(() => [])) {
@@ -42,16 +71,14 @@ export async function recentHandoff(local, desktop, lostAt) {
       try {
         file = await fs.open(path.join(dir, name), "r");
         const info = await file.stat();
-        if (info.mtimeMs < lostAt - 60000) continue;
-        const tail = Buffer.alloc(Math.min(info.size, 65536));
-        const { bytesRead } = await file.read(tail, 0, tail.length, info.size - tail.length);
-        const handoff = parseHandoff(tail.toString("utf8", 0, bytesRead), lostAt, desktop.version);
-        if (handoff) return handoff;
+        if (info.mtimeMs < lostAt - handoffWindowMs || (latest && info.mtimeMs < latest.at)) continue;
+        const handoff = await readHandoff(file, info.size, lostAt, desktop.version);
+        if (handoff && (!latest || handoff.at > latest.at)) latest = handoff;
       } catch { /* The desktop can still be releasing its log handle. */ }
       finally { await file?.close(); }
     }
   }
-  return null;
+  return latest;
 }
 
 export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, now = Date.now,
@@ -100,7 +127,7 @@ export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, 
         }
         const { at, attemptId, trigger } = handoff;
         if (at <= lastHandoff) { attempts = delays.length; return; }
-        const child = startWorker(["-DesktopId", String(state.desktop.processId),
+        const child = startWorker(["-DesktopId", String(state.desktop.processId), "-LostAtMs", String(missingSince),
           ...(attemptId ? ["-AttemptId", attemptId] : []),
           ...(trigger === "user" && attemptId ? ["-UserUpdate"] : []), "-HandoffMs", String(at)]);
         lastHandoff = at;

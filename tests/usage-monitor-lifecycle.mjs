@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
-import { normalizeUsageView, toOfficialUsageSource } from "../scripts/usage-client.mjs";
+import { normalizeUsageView, toOfficialUsageSource, toSessionUsageSource } from "../scripts/usage-client.mjs";
 import { mergeUiSettingsEdit } from "../scripts/ui-settings.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -15,7 +15,6 @@ const payload = (await Promise.all([
   "usage-placement.js",
   "usage-history.js",
   "usage-dashboard.js",
-  "usage-context.js",
   "usage-inject.js",
 ].map((name) => fs.readFile(path.join(root, "assets", name), "utf8")))).join("\n");
 
@@ -81,9 +80,9 @@ const now = Date.now();
 const currentThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f2";
 const otherThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f4";
 const speedMetrics = [
-  { id: "lastOutputSpeed", value: "39.9 tok/s", label: "输出速度", short: "速度", english: "Output speed", hint: /扣除推理.*不足 1 秒/ },
+  { id: "lastOutputSpeed", value: "39.9 tok/s", label: "正文输出速度", short: "正文", english: "Answer text speed", hint: /扣除推理.*不足 1 秒/ },
   { id: "firstTokenLatency", value: "55.4s", label: "首字延迟", short: "首字", english: "Time to first token", hint: /首个 Token/ },
-  { id: "turnOutputSpeed", value: "26.1 tok/s", label: "综合速度", short: "均速", english: "Turn average speed", hint: /等待工具/ },
+  { id: "turnOutputSpeed", value: "26.1 tok/s", label: "输出速度", short: "输出", english: "Output speed", hint: /等待工具/ },
 ];
 const primaryResetsAt = new Date(2026, 6, 24, 12, 0).getTime() / 1000;
 const secondaryResetsAt = new Date(2026, 6, 30, 7, 0).getTime() / 1000;
@@ -175,6 +174,7 @@ window.localStorage.setItem("codex-usage-monitor-settings-v1", JSON.stringify({
   autoResume: false,
   unifiedMetricsVersion: 1,
   showQuotaToken: true,
+  showResetForecast: false,
   metricOrder: ["quota-token:wholeEstimateTokens"],
 }));
 window.__CODEX_USAGE_MONITOR_CONFIGURATION__ = {
@@ -296,6 +296,39 @@ try {
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
   assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [10, 10, 4, 8, 4]);
+  const resumeSection = () => host.shadowRoot.querySelector(".usage-auto-resume-section");
+  const resumePinSelector = 'input[data-source="session"][data-metric="autoResume"]';
+  const resumeSummary = () => host.shadowRoot.querySelector('.usage-summary-item[data-source="session"][data-metric="autoResume"]');
+  const checkResumeSection = (state, language = "zh") => {
+    const root = host.shadowRoot;
+    assert.equal(root.querySelectorAll(".usage-auto-resume-section").length, 1);
+    const section = resumeSection();
+    const column = root.querySelector('.usage-column[data-source="session"]');
+    assert.ok(root.querySelector('.usage-column[data-source="reset-forecast"]'), "the forecast remains visible");
+    assert.equal(column.lastElementChild, section, "resume controls belong at the end of the session column");
+    assert.equal(section.dataset.resumeState, state);
+    const title = section.firstElementChild;
+    assert.ok(title.matches(".usage-detail-row"));
+    assert.equal(section.querySelectorAll(".usage-detail-row").length, 1);
+    assert.equal(section.querySelector(".usage-status"), null);
+    assert.equal(title.querySelector(".usage-detail-label").textContent, language === "en" ? "Resume after reset" : "额度恢复续跑");
+    assert.ok(title.firstElementChild.querySelector(resumePinSelector), "the checkbox on the left pins the switch");
+    assert.ok(title.lastElementChild.querySelector('input[data-setting="autoResume"]'), "the switch on the right enables resume");
+    assert.ok(section.lastElementChild.matches(".usage-shared-resume"));
+    const toggle = title.querySelector('input[data-setting="autoResume"]');
+    assert.equal(toggle.checked, state !== "off");
+    for (const selector of [resumePinSelector, 'input[data-setting="autoResume"]',
+      '[data-setting-text="autoResumeMessage"]', 'input[data-setting="autoResumeSharedMessage"]']) {
+      const controls = root.querySelectorAll(".usage-column " + selector);
+      assert.equal(controls.length, 1, selector);
+      assert.ok(section.contains(controls[0]), selector);
+    }
+    const pin = section.querySelector(resumePinSelector);
+    assert.equal(pin.getAttribute("aria-label"),
+      language === "en" ? "Pin to bar" : "固定到监视条");
+    assert.equal(pin.checked, Boolean(resumeSummary()), "pin selection and the collapsed bar agree");
+    return pin;
+  };
   const checkMetricHints = (language) => {
     const hints = new Map();
     for (const row of host.shadowRoot.querySelectorAll(".usage-detail-row")) {
@@ -307,8 +340,11 @@ try {
       assert.equal(/\p{Script=Han}/u.test(hint), language === "zh", key);
       assert.equal(row.querySelector(".usage-detail-label").closest("[title]").title, hint);
       assert.equal(input.getAttribute("aria-description"), hint);
-      const value = row.querySelector(".usage-detail-value, .usage-inline-toggle");
-      assert.ok(value.title.includes(hint), `hovering the value also explains ${key}`);
+      if (metric === "autoResume") {
+        assert.match(hint, language === "en" ? /without turning on/i : /不会开启/);
+      } else {
+        assert.ok(row.querySelector(".usage-detail-value").title.includes(hint), `hovering the value also explains ${key}`);
+      }
       if (source === "reset-forecast") assert.ok(hint.includes(metric.match(/\d+/)[0]));
       hints.set(key, hint);
     }
@@ -317,7 +353,12 @@ try {
     assert.match(hints.get("api-account:todayTokens"), /API/);
     for (const item of host.shadowRoot.querySelectorAll(".usage-summary-item[data-metric]")) {
       const key = `${item.dataset.source}:${item.dataset.metric}`;
-      assert.ok(item.title.includes(hints.get(key)), `collapsed hint for ${key}`);
+      if (item.dataset.metric === "autoResume") {
+        assert.match(item.title, language === "en" ? /quota recovery/i : /额度恢复后/);
+        assert.ok(!item.title.includes(hints.get(key)), "the switch explains resume, not the pin action");
+      } else {
+        assert.ok(item.title.includes(hints.get(key)), `collapsed hint for ${key}`);
+      }
     }
   };
   checkMetricHints("zh");
@@ -331,10 +372,73 @@ try {
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").textContent, "打开 X");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").href, "https://x.com/thsottiaux/status/2094588317245509959");
   assert.match(tiboActivity.querySelector(".usage-tibo-activity-time").textContent, /^发布于 \d{2}-\d{2} \d{2}:\d{2}$/);
-  const activityStyle = host.shadowRoot.querySelector("style").textContent.match(/\.usage-tibo-activity-text\s*\{([^}]*)\}/)[1];
+  const activityStyle = host.shadowRoot.querySelector("style").textContent.match(/^\s*\.usage-tibo-activity-text\s*\{([^}]*)\}/m)[1];
   assert.doesNotMatch(activityStyle, /line-clamp|overflow:\s*hidden/);
   assert.match(activityStyle, /white-space:\s*pre-wrap/);
   assert.match(activityStyle, /overflow-wrap:\s*anywhere/);
+  // The same text must fit exactly, fold with a shorter column, then fit again.
+  const bodyText = tiboActivity.querySelector(".usage-tibo-activity-text");
+  const postPages = tiboActivity.querySelector(".usage-tibo-pages");
+  const postToggle = tiboActivity.querySelector(".usage-tibo-toggle");
+  let postHeight = 200;
+  Object.defineProperty(tiboActivity, "clientHeight", { get: () => postHeight });
+  Object.defineProperty(tiboActivity.querySelector(".usage-tibo-footer"), "offsetHeight", { value: 20 });
+  bodyText.style.lineHeight = "16px";
+  assert.equal(postPages.hidden, true);
+  Object.defineProperties(bodyText, {
+    offsetTop: { value: 20 },
+    scrollHeight: { value: 160 },
+    clientWidth: { value: 690 },
+    scrollWidth: { value: 2070, configurable: true },
+  });
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.equal(tiboActivity.parentElement, columns[2]);
+  assert.equal(postToggle.hidden, true);
+  assert.equal(bodyText.hasAttribute("data-folded"), false);
+  postHeight = 199;
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.equal(postToggle.hidden, false);
+  assert.equal(postToggle.textContent, "展开");
+  assert.equal(bodyText.style.getPropertyValue("--usage-tibo-lines"), "9");
+  assert.equal(bodyText.hasAttribute("data-folded"), true);
+  assert.equal(tiboActivity.parentElement, columns[2]);
+  postToggle.click();
+  assert.equal(postToggle.textContent, "收起");
+  assert.equal(postToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(bodyText.hasAttribute("data-folded"), false);
+  assert.equal(tiboActivity.parentElement, host.shadowRoot.querySelector(".usage-columns"));
+  assert.equal(bodyText.hasAttribute("title"), false, "a long duplicate tooltip must not cover the panel");
+  assert.equal(columns[0].lastElementChild, resumeSection());
+  assert.equal(postPages.hidden, false);
+  assert.equal(postPages.firstElementChild.disabled, true);
+  postPages.lastElementChild.click();
+  assert.equal(bodyText.scrollLeft, 690);
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.equal(bodyText.scrollLeft, 690, "repositioning preserves the current page");
+  postPages.lastElementChild.click();
+  assert.equal(bodyText.scrollLeft, 1380);
+  assert.equal(postPages.lastElementChild.disabled, true);
+  postPages.firstElementChild.click();
+  assert.equal(bodyText.scrollLeft, 690);
+  Object.defineProperty(bodyText, "scrollWidth", { value: 690 });
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.equal(bodyText.scrollLeft, 0);
+  assert.equal(postPages.hidden, true);
+  postToggle.click();
+  assert.equal(tiboActivity.parentElement, columns[2]);
+  assert.equal(bodyText.hasAttribute("data-folded"), true);
+  postHeight = 260;
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.equal(postToggle.hidden, true);
+  assert.equal(bodyText.hasAttribute("data-folded"), false);
+  assert.equal(bodyText.textContent, tiboPost);
+  const shortPost = structuredClone(usage);
+  shortPost.sources["reset-forecast"].latestActivity.text = "Short update";
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(shortPost);
+  assert.equal(tiboActivity.isConnected, false);
+  assert.equal(host.shadowRoot.querySelectorAll(".usage-tibo-activity").length, 1);
+  assert.equal(host.shadowRoot.querySelector('.usage-column[data-source="reset-forecast"] .usage-tibo-activity-text').textContent, "Short update");
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
   assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric), ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", ...speedMetrics.map(({ id }) => id), "contextCompactions", "executionTime", "autoResume"]);
   for (const { id } of speedMetrics) {
     const input = columns[0].querySelector(`input[data-metric="${id}"]`);
@@ -416,12 +520,12 @@ try {
   assert.equal(host.shadowRoot.querySelector("[data-toggle-settings]").textContent, "设置");
   host.shadowRoot.querySelector("[data-toggle-settings]").click();
   assert.equal(host.shadowRoot.querySelector(".usage-mode-switches").hidden, false);
-  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-mode-toggle")].map((item) => item.textContent), ["极简模式", "倒计时可视化", "30 秒刷新", "English UI", "自动更新", "API 栏", "重置概率预测栏", "用量图表"]);
+  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-mode-toggle")].map((item) => item.textContent), ["极简模式", "倒计时可视化", "30 秒刷新", "English UI", "自动更新", "API 栏", "用量图表", "用量统计面板"]);
   assert.equal(host.shadowRoot.querySelectorAll(".usage-mode-switches > .usage-mode-toggle input[type=checkbox]").length, 8);
+  assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
   assert.equal(host.shadowRoot.querySelector(".usage-mode-toggle-api"), null);
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
+  checkResumeSection("off");
   assert.match(host.shadowRoot.querySelector('input[data-setting="autoResume"]').title, /关闭.*\n.*额度恢复/);
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').closest(".usage-column").querySelector(".usage-column-heading").textContent, "本会话");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "继续");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').closest(".usage-auto-resume-field").querySelector(".usage-auto-resume-label").textContent, "续跑发送内容");
   assert.equal(host.shadowRoot.querySelector('[data-setting="showHourlyActivity"]').closest(".usage-column").dataset.source, "official");
@@ -432,30 +536,32 @@ try {
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).refreshEvery30Seconds, true);
   refreshToggle().click();
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.getSettings().refreshEvery30Seconds, false);
-  const autoResumeMetric = host.shadowRoot.querySelector('input[data-source="session"][data-metric="autoResume"]');
+  const autoResumeMetric = checkResumeSection("off");
   assert.equal(autoResumeMetric.checked, false);
-  assert.equal(autoResumeMetric.closest(".usage-detail-row").nextElementSibling.className, "usage-auto-resume-field");
   autoResumeMetric.click();
-  let summaryResume = host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]');
-  assert.equal(summaryResume.textContent, "续跑");
-  assert.equal(summaryResume.querySelector('input[data-summary-setting="autoResume"]').checked, false);
-  summaryResume.querySelector('input[data-summary-setting="autoResume"]').click();
+  checkResumeSection("off");
+  checkMetricHints("zh");
+  assert.equal(resumeSummary().textContent, "续跑");
+  assert.equal(resumeSummary().querySelector('input[data-summary-setting="autoResume"]').checked, false);
+  resumeSummary().querySelector('input[data-summary-setting="autoResume"]').click();
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).autoResumeThreads[currentThreadId].enabled, true);
   assert.equal(host.shadowRoot.querySelector(".usage-popover").hidden, false);
-  assert.equal(host.shadowRoot.querySelector('.usage-detail-row input[data-setting="autoResume"]').checked, true);
-  assert.match(host.shadowRoot.querySelector('.usage-detail-row input[data-setting="autoResume"]').title, /已启用/);
-  summaryResume = host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]');
-  summaryResume.querySelector('input[data-summary-setting="autoResume"]').click();
+  checkResumeSection("idle");
+  assert.match(resumeSection().querySelector('input[data-setting="autoResume"]').title, /已启用/);
+  resumeSummary().querySelector('input[data-summary-setting="autoResume"]').click();
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).autoResumeThreads[currentThreadId].enabled, false);
   assert.equal(host.shadowRoot.querySelector(".usage-popover").hidden, false);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, autoResume: { status: "queued" } });
+  checkResumeSection("off");
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
   host.shadowRoot.querySelector('input[data-setting="minimalMode"]').click();
-  summaryResume = host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]');
-  assert.equal(summaryResume.textContent, "");
-  assert.match(summaryResume.title, /关闭.*\n.*额度恢复/);
-  assert.ok(summaryResume.querySelector('input[data-summary-setting="autoResume"]'));
+  assert.equal(resumeSummary().textContent, "");
+  assert.match(resumeSummary().title, /关闭.*\n.*额度恢复/);
+  assert.ok(resumeSummary().querySelector('input[data-summary-setting="autoResume"]'));
   host.shadowRoot.querySelector('input[data-setting="minimalMode"]').click();
-  assert.equal(host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]').textContent, "续跑");
-  host.shadowRoot.querySelector('input[data-source="session"][data-metric="autoResume"]').click();
+  assert.equal(resumeSummary().textContent, "续跑");
+  checkResumeSection("off").click();
+  assert.equal(resumeSummary(), null);
   assert.equal(host.shadowRoot.querySelector('.usage-column-footer').firstElementChild.className, "usage-mode-switches");
   assert.equal(host.shadowRoot.querySelector('.usage-column-footer').lastElementChild.className, "usage-column-meta");
   assert.equal(columns[1].querySelector(".usage-column-footer").nextElementSibling, columns[1].querySelector(".usage-column-brand"));
@@ -468,24 +574,19 @@ try {
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-176px");
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-status="ready"] + .usage-column .usage-column-footer') !== null, true);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, false);
-  host.shadowRoot.querySelector('input[data-setting="showResetForecast"]').click();
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅"]);
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "520px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-16px");
+  checkResumeSection("off").click();
+  assert.equal(resumeSummary().textContent, "续跑");
   host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').click();
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "API 账户", "API Key"]);
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px 230px 170px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "920px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-158px");
+  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent),
+    ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, true);
-  host.shadowRoot.querySelector('input[data-setting="showResetForecast"]').click();
-  await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(host.shadowRoot.querySelectorAll(".usage-column").length, 5);
   assert.equal(host.style.getPropertyValue("--usage-column-widths"), "repeat(5, minmax(0, 1fr))");
-  assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showResetForecast, true);
+  assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showResetForecast, undefined);
+  assert.equal(checkResumeSection("off").checked, true, "changing the API columns keeps the bar selection");
+  resumeSection().querySelector(resumePinSelector).click();
+  assert.equal(resumeSummary(), null);
   assert.equal(host.shadowRoot.querySelector('input[data-setting="showQuotaToken"]'), null);
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-source="quota-token"]'), null);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showQuotaToken, undefined);
@@ -556,6 +657,9 @@ try {
   assert.equal(host.dataset.density, "packed");
   const fifteenth = host.shadowRoot.querySelector('input[data-source="acme"][data-metric="expiresAt"]');
   assert.equal(fifteenth.disabled, true);
+  assert.equal(resumeSection().querySelector(resumePinSelector).disabled, true);
+  assert.equal(resumeSection().querySelector('input[data-setting="autoResume"]').disabled, false,
+    "a full bar blocks pinning, not enabling resume");
   fifteenth.checked = true;
   fifteenth.dispatchEvent(new window.Event("change", { bubbles: true }));
   assert.equal(host.shadowRoot.querySelectorAll(".usage-summary-item").length, 14);
@@ -622,12 +726,23 @@ try {
   const previousEditor = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
   previousEditor.focus();
   previousEditor.value = "Uncommitted text for A";
+  const whileTyping = structuredClone(usage);
+  whileTyping.sources.session.metrics.find(metric => metric.id === "currentTaskTokens").value = "3999万";
+  whileTyping.autoResume = { status: "sending" };
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(whileTyping);
+  assert.match(host.shadowRoot.querySelector('.usage-column[data-source="session"]').textContent, /3999万/,
+    "typing a resume message must not freeze the main session metrics");
+  assert.equal(resumeSection().dataset.resumeState, "sending");
+  assert.match(resumeSection().querySelector('input[data-setting="autoResume"]').getAttribute("aria-description"), /正在.*发送/);
+  assert.equal(host.shadowRoot.activeElement, previousEditor);
+  assert.equal(previousEditor.value, "Uncommitted text for A");
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(otherUsage), true);
   assert.equal(previousEditor.isConnected, false, "changing threads must retire the previous thread's focused editor");
   previousEditor.dispatchEvent(new window.Event("change", { bubbles: true }));
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "继续");
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
+  checkResumeSection("off");
   host.shadowRoot.querySelector('input[data-setting="autoResume"]').click();
+  checkResumeSection("idle");
   const otherMessageInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
   otherMessageInput.value = "继续 B";
   otherMessageInput.dispatchEvent(new window.Event("change", { bubbles: true }));
@@ -659,15 +774,25 @@ try {
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
 
   const sharedSelector = 'input[data-setting="autoResumeSharedMessage"]';
-  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, autoResume: {status: "queued"} });
+  const updateResume = (status, reason, expectedState = status) => {
+    window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, autoResume: { status, reason } });
+    assert.equal(resumeSection().dataset.resumeState, expectedState, reason || status);
+    assert.equal(resumeSection().querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
+  };
+  updateResume("waiting");
+  updateResume("sending");
+  updateResume("queued");
   assert.match(host.shadowRoot.querySelector('.usage-auto-resume-note').textContent, /已排队.*重新打开/);
   assert.match(host.shadowRoot.querySelector('input[data-setting="autoResume"]').title, /已排队/);
-  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, autoResume: {status: "waiting", reason: "desktop-queue-pending"} });
+  updateResume("waiting", "desktop-queue-pending");
   assert.equal(host.shadowRoot.querySelector('.usage-auto-resume-note').textContent, "原任务有排队消息，等待队列处理");
-  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, autoResume: {status: "waiting", reason: "desktop-send-timeout"} });
+  updateResume("waiting", "desktop-send-timeout", "error");
   assert.equal(host.shadowRoot.querySelector('.usage-auto-resume-error').textContent, "续跑发送超时，等待重试");
-  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
+  updateResume("sent");
   assert.equal(host.shadowRoot.querySelector('.usage-auto-resume-error'), null);
+  assert.equal(host.shadowRoot.querySelector('.usage-auto-resume-note'), null);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
+  checkResumeSection("idle");
   assert.equal(host.shadowRoot.querySelector(sharedSelector).checked, false);
   host.shadowRoot.querySelector(sharedSelector).click();
   const sharedMessageInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
@@ -745,11 +870,174 @@ try {
   ninth.dispatchEvent(new window.Event("change", { bubbles: true }));
   assert.equal(host.shadowRoot.querySelectorAll(".usage-summary-item").length, 8);
 
+  // Swapping the two totals reuses a slot, even at the bar's limit.
+  const withAgents = structuredClone(usage);
+  const agentView = { currentThreadId, currentTaskTokens: 2_614_206, lastTurnTokens: 37_105,
+    cacheHitRate: 50, cacheBreakdown: { hasSubagents: true, subagentRate: 80, combinedRate: 60, incomplete: false },
+    lastTurnCacheHitRate: 35.24, lastTurnCacheBreakdown: { hasSubagents: true, subagentRate: 74.56, combinedRate: 48.19, incomplete: false },
+    lastTurnSubagents: [{ name: "Alpha", tokens: 2_000 }],
+    subagents: [{ name: "Alpha", tokens: 522_742 }, { name: "Beta", tokens: null }] };
+  const updateAgents = () => {
+    withAgents.sources.session = toSessionUsageSource(agentView);
+    window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(withAgents);
+  };
+  const agentInput = id => host.shadowRoot.querySelector('input[data-source="session"][data-metric="' + id + '"]');
+  const agentRow = id => agentInput(id).closest(".usage-detail-row");
+  const barTotal = () => host.shadowRoot.querySelector('.usage-summary-item[data-source="session"]');
+  const comparison = () => host.shadowRoot.querySelector('.usage-column[data-source="session"] .usage-comparison');
+  const scopeLabels = () => [...comparison().querySelectorAll("thead th")].slice(1).map(th => th.textContent);
+  const compareValues = id => [...comparison().querySelectorAll(`[data-metric-id="${id}"] .usage-detail-value`)].map(el => el.textContent.trim());
+  updateAgents();
+  assert.equal(comparison().localName, "table");
+  assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
+  const tablePins = [
+    ["currentTaskTokens", "mainThreadTokens", "subagentTokens"],
+    ["lastTurnTokens", "mainLastTurnTokens", "subagentLastTurnTokens"],
+    ["combinedCacheHitRate", "cacheHitRate", "subagentCacheHitRate"],
+    ["combinedLastTurnCacheHitRate", "lastTurnCacheHitRate", "subagentLastTurnCacheHitRate"],
+    ["combinedTurnOutputSpeed", "turnOutputSpeed", "subagentTurnOutputSpeed"],
+  ];
+  assert.deepEqual([...comparison().querySelectorAll("tbody tr")].map(tr =>
+    [...tr.querySelectorAll("td input")].map(el => el.dataset.metric)), tablePins);
+  assert.deepEqual([...comparison().querySelectorAll("tbody th")].map(th => th.firstChild.textContent),
+    ["累计 Token", "上轮 Token", "总命中率", "上轮命中率", "输出速度"]);
+  assert.equal(comparison().querySelector("th small").textContent, "tok/s");
+  assert.deepEqual(compareValues("lastTurnTokens"), ["4万", "4万", "2000"]);
+  assert.deepEqual(compareValues("cacheHitRate"), ["60%", "50%", "80%"]);
+  assert.deepEqual(compareValues("lastTurnCacheHitRate"), ["48.2%", "35.2%", "74.6%"]);
+  assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "--", "--"]);
+  for (const id of tablePins.flat()) {
+    assert.equal(host.shadowRoot.querySelectorAll(`input[data-source="session"][data-metric="${id}"]`).length, 1, id);
+    assert.ok(agentInput(id).getAttribute("aria-label") && agentRow(id).querySelector("label .usage-detail-value"), id);
+    assert.ok(agentRow(id).title.length > 12 && agentInput(id).getAttribute("aria-description") === agentRow(id).title, id);
+  }
+  assert.equal(agentRow("subagentCount").querySelector(".usage-detail-value").textContent, "2");
+  assert.match(agentRow("subagentTokens").querySelector(".usage-detail-value").title, /Alpha · 522,742\n2\. Beta · --/);
+  assert.equal(barTotal().dataset.metric, "currentTaskTokens");
+  assert.equal(agentInput("taskTotalTokens"), null);
+  const sessionHint = agentRow("currentTaskTokens").querySelector(".usage-detail-value").title;
+  assert.match(sessionHint, /3,136,948\+ Token\n主会话 · 2,614,206\n子 Agent 合计 · 522,742\+\n1\. Alpha · 522,742\n2\. Beta · --/);
+  assert.ok(barTotal().title.includes(sessionHint));
+  assert.match(agentRow("lastTurnTokens").title, /39,105 Token\n主会话 · 37,105\n子 Agent 合计 · 2,000\n1\. Alpha · 2,000/);
+  assert.doesNotMatch(agentRow("lastTurnTokens").title, /Beta|522,742/);
+  assert.equal(agentInput("mainThreadTokens").disabled, false);
+  agentInput("mainThreadTokens").click();
+  assert.equal(agentInput("currentTaskTokens").checked, false);
+  assert.equal(barTotal().dataset.metric, "mainThreadTokens");
+  assert.match(barTotal().title, /2,614,206 Token/);
+  assert.doesNotMatch(barTotal().title, /Alpha/);
+  assert.equal(host.shadowRoot.querySelector(".usage-summary-item"), barTotal());
+  const plainChat = { ...usage, currentThreadId: otherThreadId };
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(plainChat);
+  assert.equal(comparison(), null, "ordinary chats retain the single-value layout");
+  assert.equal(agentInput("subagentCount"), null);
+  assert.equal(agentInput("mainThreadTokens"), null);
+  assert.equal(agentInput("currentTaskTokens").checked, true);
+  assert.match(barTotal().title, /当前会话累计 Token.*3822万/);
+  agentView.subagents[1].tokens = 52;
+  updateAgents();
+  assert.equal(agentInput("mainThreadTokens").checked, true);
+  agentInput("currentTaskTokens").click();
+  assert.match(barTotal().title, /3,137,000/);
+  assert.deepEqual(compareValues("currentTaskTokens"), ["314万", "261万", "52万"]);
+  assert.doesNotMatch(barTotal().textContent, /\+/);
+  assert.match(agentRow("subagentTokens").title, /Beta · 52/);
+  agentView.subagents[1].tokens++;
+  updateAgents();
+  assert.match(agentRow("subagentTokens").title, /Beta · 53/, "refresh details even when rounded totals do not change");
+  assert.match(agentRow("currentTaskTokens").title, /3,137,001/);
+  const pointMetric = (target, type, relatedTarget = null) =>
+    target.dispatchEvent(new window.MouseEvent(type, { bubbles: true, relatedTarget }));
+  {
+    const row = agentRow("currentTaskTokens");
+    const input = agentInput("currentTaskTokens");
+    const detail = row.querySelector(".usage-detail-value");
+    const summary = barTotal();
+    const original = row.title;
+    pointMetric(detail, "pointerover");
+    for (let i = 1; i <= 3; i++) {
+      const previous = detail.textContent;
+      agentView.subagents[1].tokens += 20000;
+      updateAgents();
+      assert.equal(agentRow("currentTaskTokens"), row);
+      assert.equal(row.querySelector(".usage-detail-value"), detail);
+      assert.notEqual(detail.textContent, previous);
+      assert.equal(row.title, original);
+      assert.equal(detail.title, original);
+      assert.notEqual(input.getAttribute("aria-description"), original);
+      assert.ok(summary.title.includes(input.getAttribute("aria-description")));
+      if (i === 1) {
+        pointMetric(detail, "pointerout", input);
+        pointMetric(input, "pointerover", detail);
+      }
+    }
+    pointMetric(input, "pointerout");
+    assert.equal(row.title, input.getAttribute("aria-description"));
+    assert.equal(detail.title, row.title);
+    assert.match(detail.title, /3,197,001/);
+    const summaryHint = summary.title;
+    pointMetric(summary, "pointerover");
+    agentView.subagents[1].tokens = 53;
+    updateAgents();
+    assert.equal(barTotal(), summary);
+    assert.equal(summary.title, summaryHint);
+    assert.match(summary.textContent, /314万/);
+    pointMetric(summary, "pointercancel");
+    assert.ok(summary.title.includes(row.title));
+    assert.match(summary.title, /3,137,001/);
+  }
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
+
   const balance = host.shadowRoot.querySelector('input[data-source="api-account"][data-metric="balance"]');
   balance.checked = false;
   balance.dispatchEvent(new window.Event("change", { bubbles: true }));
   assert.equal(host.shadowRoot.querySelectorAll(".usage-summary-item").length, 7);
   assert.equal(host.shadowRoot.querySelector('[data-source="api-account"][data-metric="lastModel"]').disabled, false);
+
+  updateAgents();
+  agentInput("lastTurnTokens").click();
+  const barLastTurn = () => host.shadowRoot.querySelector('.usage-summary-item[data-metric="lastTurnTokens"]');
+  assert.ok(barLastTurn().title.includes(agentRow("lastTurnTokens").title));
+  agentView.lastTurnIncomplete = true;
+  updateAgents();
+  assert.match(barLastTurn().title, /只计入能确认属于该轮.*\n.*\n39,105\+/);
+  assert.match(barLastTurn().textContent, /\+/);
+  agentView.lastTurnIncomplete = false;
+  agentInput("lastTurnTokens").click();
+  updateAgents();
+  for (const [id, key, label, main, details] of [
+    ["cacheHitRate", "cacheBreakdown", "总缓存", "50%", "子 Agent · 80%\n综合 · 60%"],
+    ["lastTurnCacheHitRate", "lastTurnCacheBreakdown", "上次缓存", "35.2%", "子 Agent · 74.6%\n综合 · 48.2%"],
+  ]) {
+    agentInput(id).click();
+    const checkCache = breakdown => {
+      const value = agentRow(id).querySelector(".usage-detail-value");
+      const summary = host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+      assert.equal(value.textContent, main);
+      assert.equal(summary.textContent.replace(/\s/g, ""), label + main);
+      assert.match(value.title, /主会话.*不含子 Agent/);
+      assert.ok(value.title.includes("主会话 · " + main + "\n" + breakdown), value.title);
+      assert.match(value.title, /缓存输入 Token 总数除以输入 Token 总数/);
+      assert.equal(agentRow(id).title, value.title);
+      assert.ok(summary.title.includes(value.title), summary.title);
+    };
+    checkCache(details);
+    // Only the secondary rates change. Neither main display value should change.
+    const original = agentView[key];
+    agentView[key] = { ...original, subagentRate: 0, combinedRate: 25 };
+    updateAgents();
+    checkCache("子 Agent · 0%\n综合 · 25%");
+    assert.deepEqual(compareValues(id), ["25%", main, "0%"]);
+    agentView[key] = { hasSubagents: true, subagentRate: null, combinedRate: null, incomplete: true };
+    updateAgents();
+    checkCache("子 Agent · --\n综合 · --");
+    assert.deepEqual(compareValues(id), ["--", main, "--"]);
+    assert.match(agentRow(id).title, /记录缺失/);
+    agentView[key] = original;
+    updateAgents();
+    agentInput(id).click();
+  }
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
 
   const saved = JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2"));
   assert.equal(saved.unifiedMetricsVersion, 2);
@@ -769,6 +1057,7 @@ try {
 
   host.shadowRoot.querySelector('input[data-setting="englishUi"]').click();
   checkMetricHints("en");
+  assert.equal(host.shadowRoot.querySelector('[data-setting="showUsageDashboard"]').getAttribute("aria-label"), "Usage dashboard");
   assert.deepEqual(
     [...host.shadowRoot.querySelectorAll(".usage-column")].map((column) => column.querySelector(".usage-column-heading").textContent),
     ["Session", "Official Subscription", "Reset Probability (FYI)", "API Account", "API Key"],
@@ -786,9 +1075,28 @@ try {
   assert.equal(officialText("currentStreakDays"), "28 days");
   assert.equal(officialText("longestStreakDays"), "32 days");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Current session tokens");
+  const speedBreakdown = { durationMs: 5000, subagentOutputTokens: 90, combinedOutputTokens: 240,
+    agentCount: 2, peakConcurrency: 1, incomplete: false };
+  Object.assign(agentView, { turnOutputSpeed: 30, speedBreakdown });
+  updateAgents();
+  assert.equal(agentInput("mainThreadTokens").getAttribute("aria-label"), "Main chat tokens");
+  assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
+  assert.deepEqual(compareValues("lastTurnCacheHitRate"), ["48.2%", "35.2%", "74.6%"]);
+  assert.equal(compareValues("currentTaskTokens")[0], "3.14M");
+  assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "18.0"]);
+  assert.match(agentRow("turnOutputSpeed").title, /combined.*48\.0/i);
+  assert.match(agentRow("turnOutputSpeed").title, /peak.*1/i);
+  assert.equal(agentRow("currentTaskTokens").querySelector(".usage-detail-value").textContent, "3.14M");
+  assert.match(agentRow("currentTaskTokens").title, /3,137,001 tokens\nMain chat · 2,614,206\nSubagents · 522,795/);
+  assert.match(agentRow("lastTurnTokens").title, /39,105 tokens\nMain chat · 37,105\nSubagents · 2,000/);
+  assert.match(agentRow("cacheHitRate").title, /Main chat · 50%\nSubagents · 80%\nCombined · 60%/);
+  assert.match(agentRow("lastTurnCacheHitRate").title, /Main chat · 35\.2%\nSubagents · 74\.6%\nCombined · 48\.2%/);
+  for (const id of ["cacheHitRate", "lastTurnCacheHitRate"]) assert.match(agentRow(id).title, /main chat.*Excludes subagents/);
+  assert.match(agentRow("subagentTokens").title, /subagents.*\n522,795/);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Total execution time");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "11m31s");
-  assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="autoResume"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Resume after reset");
+  checkResumeSection("idle", "en");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').closest(".usage-auto-resume-field").querySelector(".usage-auto-resume-label").textContent, "Resume message");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "38.22M");
@@ -1075,7 +1383,9 @@ try {
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）"]);
   host.shadowRoot.querySelector("[data-toggle-settings]").click();
   assert.equal(host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').checked, false);
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="showResetForecast"]').checked, true);
+  assert.equal(host.shadowRoot.querySelector('input[data-setting="showUsageDashboard"]').checked, true);
+  assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
+  checkResumeSection("off");
   host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').click();
   assert.equal(host.shadowRoot.querySelectorAll(".usage-column").length, 5);
   host.shadowRoot.querySelector('[data-configure-source="acme"]').click();
@@ -1120,6 +1430,7 @@ try {
     englishUi: false,
     updateNotifications: false,
     autoResume: false,
+    showResetForecast: false,
   };
   window.__CODEX_USAGE_MONITOR__ = usage;
   assert.equal(window.eval(payload).installed, true);
@@ -1129,8 +1440,80 @@ try {
     ["currentTaskTokens", "lifetimeTokens"],
   );
   assert.equal(host.dataset.minimal, "true");
+  checkResumeSection("off");
+  assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
   host.shadowRoot.querySelector('input[data-source="official"][data-metric="secondaryRemaining"]').click();
   assert.deepEqual(persistedPayloads.at(-1).metrics.official, ["lifetimeTokens", "secondaryRemaining"]);
+  assert.equal(persistedPayloads.at(-1).showResetForecast, undefined);
+  assert.equal(persistedPayloads.at(-1).showUsageDashboard, true, "older settings default to the dashboard being visible");
+  const preview = window.__CODEX_USAGE_MONITOR_STATE__;
+  const mockCredits = structuredClone(withAgents);
+  mockCredits.sources.official.metrics.push({ id: "creditsBalance", value: "12,345.6" }, { id: "todayCredits", value: "0" });
+  mockCredits.sources.session = toSessionUsageSource({ ...agentView, sessionCredits: "0.25" });
+  const summaryPin = id => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+  preview.updateUsage(mockCredits);
+  for (const minimalMode of [false, true]) {
+    preview.applySettings({ unifiedMetricsVersion: 2, minimalMode, metrics: { session: [], official: [] } });
+    for (const id of tablePins.flat()) {
+      const cell = agentRow(id).querySelector(".usage-detail-value");
+      const expected = cell.textContent;
+      cell.click();
+      assert.equal(agentInput(id).checked, true, id);
+      assert.ok(summaryPin(id).textContent.includes(expected), id);
+      assert.ok(summaryPin(id).title.includes(agentRow(id).title), id);
+      agentInput(id).click();
+      assert.equal(summaryPin(id), null, id);
+    }
+    for (const [id, expected] of [["creditsBalance", "12,345.6"], ["todayCredits", "0"], ["sessionCredits", "0.25"]]) {
+      const pin = host.shadowRoot.querySelector(`input[data-metric="${id}"]`);
+      assert.ok(pin.getAttribute("aria-description").length > 12);
+      pin.click();
+      assert.ok(summaryPin(id).textContent.endsWith(expected));
+      if (minimalMode) assert.equal(summaryPin(id).textContent, expected);
+      assert.ok(summaryPin(id).title.includes("Credits"));
+    }
+    agentInput("mainThreadTokens").click();
+    agentInput("currentTaskTokens").click();
+    assert.ok(summaryPin("mainThreadTokens") && summaryPin("currentTaskTokens"));
+    preview.updateUsage(plainChat);
+    assert.equal(summaryPin("mainThreadTokens"), null);
+    agentInput("currentTaskTokens").click();
+    assert.equal(summaryPin("currentTaskTokens"), null);
+    preview.updateUsage(mockCredits);
+    assert.ok(!agentInput("currentTaskTokens").checked && !agentInput("mainThreadTokens").checked);
+  }
+  preview.updateUsage(usage);
+  const previousTotals = { metrics: { session: ["taskTotalTokens", "lastTurnTokens"], official: ["primaryRemaining"] },
+    metricOrder: ["official:primaryRemaining", "session:taskTotalTokens", "session:lastTurnTokens"], unifiedMetricsVersion: 2 };
+  window.__CODEX_USAGE_MONITOR_STATE__.applySettings(previousTotals);
+  assert.deepEqual(Array.from(window.__CODEX_USAGE_MONITOR_STATE__.getSettings().metrics.session), ["currentTaskTokens", "lastTurnTokens"]);
+  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-summary-item")].map(item => item.dataset.metric),
+    ["primaryRemaining", "currentTaskTokens", "lastTurnTokens"]);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...usage, sources: { ...usage.sources, session: toSessionUsageSource({
+    currentThreadId, currentTaskTokens: 21_300, lastTurnTokens: 12_123, subagents: [], lastTurnSubagents: [],
+    cacheHitRate: 50, cacheBreakdown: { hasSubagents: false, subagentRate: null, combinedRate: 50, incomplete: false },
+    lastTurnCacheHitRate: 0, lastTurnCacheBreakdown: { hasSubagents: false, subagentRate: null, combinedRate: 0, incomplete: false },
+  }) } });
+  assert.match(agentRow("cacheHitRate").title, /主会话 · 50%\n子 Agent · 无用量\n综合 · 50%/);
+  assert.match(agentRow("lastTurnCacheHitRate").title, /主会话 · 0%\n子 Agent · 无用量\n综合 · 0%/);
+  assert.match(agentRow("currentTaskTokens").title, /21,300 Token/);
+  assert.match(agentRow("lastTurnTokens").title, /12,123 Token/);
+  assert.doesNotMatch(agentRow("lastTurnTokens").title, /子 Agent 合计/);
+  assert.equal(agentInput("mainThreadTokens"), null);
+  const partialSession = { currentThreadId, currentTaskTokens: null, subagents: [{ name: "Zero", tokens: 0 }],
+    lastTurnTokens: 55, lastTurnSubagents: [], lastTurnIncomplete: true };
+  const updatePartial = () => window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({
+    ...usage, sources: { ...usage.sources, session: toSessionUsageSource(partialSession) },
+  });
+  updatePartial();
+  assert.match(agentRow("currentTaskTokens").title, /0\+ Token\n主会话 · --\n子 Agent 合计 · 0\n1\. Zero · 0/);
+  assert.match(agentRow("lastTurnTokens").title, /55\+ Token\n主会话 · 55\n子 Agent 合计 · --/);
+  assert.doesNotMatch(agentRow("lastTurnTokens").title, /Zero/);
+  partialSession.subagents[0].tokens = null;
+  updatePartial();
+  assert.deepEqual(compareValues("currentTaskTokens"), ["--", "--", "--"]);
+  assert.match(agentRow("currentTaskTokens").title, /-- Token\n主会话 · --\n子 Agent 合计 · --\n1\. Zero · --/);
+  assert.equal(barTotal().textContent, "会话 --");
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.cleanup(), true);
   delete window.__codexUsageMonitorSaveSettings;
   delete window.__CODEX_USAGE_MONITOR_PERSISTED_SETTINGS__;
@@ -1140,6 +1523,7 @@ try {
   window.__CODEX_USAGE_MONITOR_PERSISTED_SETTINGS__ = {
     metrics: { session: ["currentStatus"], official: ["secondaryRemaining"] },
     metricOrder: ["session:currentStatus", "official:secondaryRemaining"], unifiedMetricsVersion: 2,
+    showUsageDashboard: false,
   };
   const originalNow = window.Date.now;
   const originalInterval = window.setInterval;
@@ -1158,6 +1542,7 @@ try {
   try {
     window.__CODEX_USAGE_MONITOR__ = timedUsage();
     assert.equal(window.eval(payload).installed, true);
+    assert.equal(window.__CODEX_USAGE_DASHBOARD__, undefined, "an explicit opt-out prevents mounting at startup");
     host = window.document.getElementById("codex-usage-monitor");
     const monitor = window.__CODEX_USAGE_MONITOR_STATE__;
     assert.deepEqual(Array.from(monitor.getSettings().metrics.session), ["executionTime"]);
@@ -1206,6 +1591,7 @@ try {
       assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, label);
       assert.equal(speedRow(id).querySelector(".usage-detail-value").textContent, value);
       assert.match(speedRow(id).querySelector(".usage-detail-value").title, hint);
+      if (id !== "firstTokenLatency") assert.match(speedRow(id).title, /主会话/);
       speedRow(id).querySelector("input").click();
       assert.equal(speedSummary(id).textContent, `${short} ${value}`);
       assert.match(speedSummary(id).title, hint);
@@ -1222,12 +1608,12 @@ try {
     assert.equal(speedDetail("firstTokenLatency").textContent, "…4.0s");
     assert.equal(speedSummary("firstTokenLatency").textContent, "首字 …4.0s");
     assert.match(speedSummary("firstTokenLatency").title, /…4\.0s[\s\S]*等待首条/);
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 --", "no fabricated speed before the first usage sample");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 --", "no fabricated speed before the first usage sample");
     monitor.updateUsage(liveUsage(5000, 150, "=2.2s"));
     clockNow += 1000;
     tick();
     assert.equal(speedSummary("firstTokenLatency").textContent, "首字 2.2s", "first observed latency stops the running wait");
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 25.0 tok/s");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 25.0 tok/s");
     assert.match(speedSummary("turnOutputSpeed").title, /25\.0 tok\/s[\s\S]*按秒更新/);
     assert.equal(speedDetail("turnOutputSpeed").textContent, "25.0 tok/s");
     assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest call rate holds between snapshots");
@@ -1235,11 +1621,51 @@ try {
     clockNow += 86400000;
     tick();
     assert.equal(speedDetail("turnOutputSpeed").textContent, "2.3 tok/s", "elapsed extrapolation is capped at 60 seconds");
+
+    // The three rates share a clock. Each rate can also be pinned independently.
+    const updateAgentSpeed = breakdown => monitor.updateUsage({ ...usage, sources: { ...usage.sources,
+      session: toSessionUsageSource({ ...agentView, executionTimeRunning: true,
+        liveSpeed: { durationMs: 5000, outputTokens: 150 }, turnOutputSpeed: 30, speedBreakdown: breakdown }, clockNow),
+    } });
+    updateAgentSpeed(speedBreakdown);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "18.0"]);
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 30.0 tok/s");
+    agentInput("combinedTurnOutputSpeed").click();
+    agentInput("subagentTurnOutputSpeed").click();
+    host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').focus();
+    const hoveredRate = speedSummary("combinedTurnOutputSpeed");
+    const rateHint = hoveredRate.title;
+    pointMetric(hoveredRate, "pointerover");
+    clockNow += 1000;
+    tick();
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["40.0", "25.0", "15.0"]);
+    assert.equal(hoveredRate.title, rateHint, "timer ticks leave the active tooltip intact");
+    pointMetric(hoveredRate, "pointerout");
+    for (const [id, expected] of [["combinedTurnOutputSpeed", "40.0"], ["turnOutputSpeed", "25.0"], ["subagentTurnOutputSpeed", "15.0"]]) {
+      assert.ok(speedSummary(id).textContent.replaceAll(" ", "").endsWith(expected + "tok/s"), id);
+      assert.ok(speedSummary(id).title.includes(expected + " tok/s"), id);
+    }
+    for (const target of [speedDetail("turnOutputSpeed"), speedSummary("turnOutputSpeed")]) {
+      assert.match(target.title, /主 Agent.*25\.0/);
+      assert.match(target.title, /子 Agent.*15\.0/);
+      assert.match(target.title, /综合.*40\.0/);
+      assert.match(target.title, /参与.*2/);
+      assert.match(target.title, /并发.*1/);
+    }
+    updateAgentSpeed({ ...speedBreakdown, incomplete: true, subagentOutputTokens: null, combinedOutputTokens: null });
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "--"]);
+    assert.doesNotMatch(speedSummary("turnOutputSpeed").title, /15\.0|40\.0/);
+    assert.ok(speedSummary("combinedTurnOutputSpeed").textContent.endsWith("--"));
+    assert.ok(speedSummary("subagentTurnOutputSpeed").textContent.endsWith("--"));
+    assert.equal(host.shadowRoot.activeElement, host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'));
+    agentInput("combinedTurnOutputSpeed").click();
+    agentInput("subagentTurnOutputSpeed").click();
     monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
+    assert.equal(comparison(), null);
     clockNow += 2000;
     tick();
     assert.equal(speedDetail("turnOutputSpeed").textContent, "26.1 tok/s");
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 26.1 tok/s");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 26.1 tok/s");
     assert.match(speedRow("turnOutputSpeed").title, /上一轮/);
     editor.blur();
     speedRow("firstTokenLatency").querySelector("input").click();
@@ -1250,8 +1676,9 @@ try {
     for (const { id, english } of speedMetrics) {
       assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, english);
       assert.match(speedRow(id).title, /previous turn/i);
+      if (id !== "firstTokenLatency") assert.match(speedRow(id).title, /main chat/i);
     }
-    assert.equal(speedSummary("lastOutputSpeed").textContent, "Speed 39.9 tok/s");
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "Text 39.9 tok/s");
     host.shadowRoot.querySelector('[data-setting="minimalMode"]').click();
     assert.equal(durationSummary().textContent, "59m59s", "minimal mode omits the label only");
     assert.equal(speedSummary("lastOutputSpeed").textContent, "39.9tok/s");
@@ -1359,12 +1786,24 @@ try {
     assert.equal(activity.dataset.chart, "1", "refresh keeps the chart selected");
     assert.equal(activity.querySelector("[data-chart-count]").textContent, "2 / 4");
     shadow.querySelector("[data-toggle-settings]").click();
+    const dashboard = window.__CODEX_USAGE_DASHBOARD__;
+    assert.ok(dashboard);
     for (const enabled of [false, true]) {
       const input = shadow.querySelector('[data-setting="showHourlyActivity"]');
       assert.equal(input.checked, !enabled);
       input.click();
       assert.equal(Boolean(shadow.querySelector(".usage-activity")), enabled);
       assert.equal(monitor.getSettings().showHourlyActivity, enabled);
+      assert.equal(window.__CODEX_USAGE_DASHBOARD__, dashboard);
+    }
+    for (const enabled of [false, true]) {
+      const input = shadow.querySelector('[data-setting="showUsageDashboard"]');
+      assert.equal(input.checked, !enabled);
+      input.click();
+      assert.equal(Boolean(window.__CODEX_USAGE_DASHBOARD__), enabled);
+      assert.equal(monitor.getSettings().showUsageDashboard, enabled);
+      assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showUsageDashboard, enabled);
+      assert.ok(shadow.querySelector(".usage-activity"), "dashboard visibility is independent of the charts");
     }
     shadow.querySelector("[data-toggle-settings]").click();
     monitor.updateUsage(historyUsage);
@@ -1383,7 +1822,8 @@ try {
     assert.equal(shadow.querySelector('[data-history-close]'), originalBack, 'unchanged history should retain its chart DOM');
     assert.equal(originalEntry.isConnected, true, 'unchanged quota should retain the column entry button');
     monitor.updateUsage({ ...historyUsage, todayTokens: 999000 });
-    assert.equal(originalEntry.isConnected, false, 'a changed quota column replaces its entry button');
+    assert.equal(shadow.querySelector('[data-history-open]'), originalEntry, 'value updates keep the quota controls mounted');
+    assert.equal(shadow.querySelector('input[data-source="official"][data-metric="todayTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "100万");
     originalBack.click();
     assert.equal(shadow.activeElement, shadow.querySelector('[data-history-open]'), 'Back focuses the live entry button after refresh');
     for (const viewport of [1280, 1024, 480, 320]) {
@@ -1559,11 +1999,25 @@ try {
     assert.equal(first.monitor.usage.currentThreadId, currentThreadId);
     assert.equal(second.monitor.usage.currentThreadId, otherThreadId);
 
+    first.host.shadowRoot.querySelector('input[data-setting="showUsageDashboard"]').click();
+    const hideDashboard = first.saves.at(-1);
+    assert.equal(hideDashboard.edit.key, "showUsageDashboard");
+    const hidden = mergeUiSettingsEdit(shared, hideDashboard, hideDashboard.edit);
+    second.monitor.applySettings(hidden);
+    for (const item of instances) {
+      assert.equal(item.target.__CODEX_USAGE_DASHBOARD__, undefined);
+      assert.equal(item.host.shadowRoot.querySelector('input[data-setting="showUsageDashboard"]').checked, false);
+      assert.equal(item.host.isConnected, true);
+    }
+
     const threadSettings = { ...shared, autoResumeThreads: {
       [currentThreadId]: { enabled: true, message: "first task" },
       [otherThreadId]: { enabled: false, message: "second task" },
     } };
-    for (const item of instances) item.monitor.applySettings(threadSettings);
+    for (const item of instances) {
+      item.monitor.applySettings(threadSettings);
+      assert.ok(item.target.__CODEX_USAGE_DASHBOARD__, "reenabling via broadcast remounts the dashboard");
+    }
     assert.equal(first.host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, true);
     assert.equal(second.host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false,
       "shared settings render the resume switch for each window's own task");

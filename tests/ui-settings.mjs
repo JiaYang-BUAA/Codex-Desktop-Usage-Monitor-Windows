@@ -27,6 +27,17 @@ try {
   assert.deepEqual(migratedDuration.metrics.official, ["executionTime"]);
   assert.deepEqual(migratedDuration.metricOrder, ["session:executionTime", "session:autoResume", "official:executionTime"]);
   assert.deepEqual(normalizeUiSettings(migratedDuration), migratedDuration, "duration selection migration is idempotent");
+  const previousTaskTotal = normalizeUiSettings({
+    metrics: { session: ["lastTurnTokens", "taskTotalTokens", "currentTaskTokens"], official: ["primaryRemaining"] },
+    metricOrder: ["session:lastTurnTokens", "official:primaryRemaining", "session:taskTotalTokens", "session:currentTaskTokens"],
+  });
+  assert.deepEqual(previousTaskTotal.metrics.session, ["lastTurnTokens", "currentTaskTokens"]);
+  assert.deepEqual(previousTaskTotal.metricOrder, ["session:lastTurnTokens", "official:primaryRemaining", "session:currentTaskTokens"]);
+  assert.deepEqual(normalizeUiSettings(previousTaskTotal), previousTaskTotal);
+  const removedTaskTotal = mergeUiSettingsEdit(previousTaskTotal, { metrics: { session: ["lastTurnTokens"] } },
+    { key: "metric", source: "session", metric: "taskTotalTokens", checked: false });
+  assert.deepEqual(removedTaskTotal.metrics.session, ["lastTurnTokens"]);
+  assert.deepEqual(removedTaskTotal.metricOrder, ["session:lastTurnTokens", "official:primaryRemaining"]);
   assert.deepEqual(normalizeUiSettings({
     metrics: {
       official: ["secondaryRemaining", "currentTaskTokens", "secondaryRemaining", "bad metric"],
@@ -57,8 +68,8 @@ try {
     autoResume: false,
     autoResumeSharedMessage: false,
     showApiColumns: true,
-    showResetForecast: true,
     showHourlyActivity: true,
+    showUsageDashboard: true,
     autoResumeMessage: "继续",
     autoResumeThreads: {},
   });
@@ -66,6 +77,11 @@ try {
   const first = await createUiSettingsStore(settingsPath);
   const base = normalizeUiSettings({ metrics: { official: [] }, autoResumeThreads: { [threadId]: { enabled: false, message: "old" } } });
   const globalEdit = mergeUiSettingsEdit(base, { ...base, englishUi: true }, { key: "englishUi" });
+  const hiddenDashboard = mergeUiSettingsEdit(globalEdit, { ...base, showUsageDashboard: false }, { key: "showUsageDashboard" });
+  assert.deepEqual(hiddenDashboard, { ...globalEdit, showUsageDashboard: false });
+  const hiddenCharts = mergeUiSettingsEdit(hiddenDashboard, { ...base, showHourlyActivity: false }, { key: "showHourlyActivity" });
+  assert.deepEqual(hiddenCharts, { ...hiddenDashboard, showHourlyActivity: false }, "a stale window cannot undo a dashboard edit");
+  assert.equal(mergeUiSettingsEdit(hiddenCharts, base, { key: "showUsageDashboard" }).showUsageDashboard, true);
   const messageEdit = mergeUiSettingsEdit(globalEdit, { ...base, autoResumeThreads: { [threadId]: { enabled: false, message: "new" } } }, { key: "threadMessage", threadId });
   const toggleEdit = mergeUiSettingsEdit(messageEdit, { ...base, autoResumeThreads: { [threadId]: { enabled: true, message: "old" } } }, { key: "threadEnabled", threadId });
   assert.equal(toggleEdit.englishUi, true);
@@ -102,6 +118,7 @@ try {
     showApiColumns: false,
     showResetForecast: false,
     showHourlyActivity: false,
+    showUsageDashboard: false,
     showQuotaToken: false,
     metricOrder: ["official:secondaryRemaining", "quota-token:wholeEstimateTokens", "api-account:balance"],
     autoResumeMessage: "请继续完成当前任务",
@@ -119,8 +136,10 @@ try {
   assert.equal(restarted.current.updateNotifications, true);
   assert.equal(restarted.current.autoResume, true);
   assert.equal(restarted.current.showApiColumns, false);
-  assert.equal(restarted.current.showResetForecast, false);
+  assert.equal(Object.hasOwn(restarted.current, "showResetForecast"), false, "legacy settings cannot hide the forecast and resume column");
   assert.equal(restarted.current.showHourlyActivity, false);
+  assert.equal(restarted.current.showUsageDashboard, false);
+  assert.equal(normalizeUiSettings({ showHourlyActivity: false }).showUsageDashboard, true);
   assert.equal(normalizeUiSettings({}).showHourlyActivity, true);
   assert.equal(Object.hasOwn(restarted.current, "showQuotaToken"), false, "the retired feature switch is dropped while loading old settings");
   assert.deepEqual(restarted.current.metricOrder, ["official:secondaryRemaining", "api-account:balance"]);

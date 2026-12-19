@@ -7,6 +7,7 @@ $MonitorId = 41
 $DesktopId = 42
 $Port = 9335
 $HandoffMs = [DateTimeOffset]::UtcNow.AddSeconds(-30).ToUnixTimeMilliseconds()
+$LostAtMs = $HandoffMs + 12000
 $start = [DateTimeOffset]::FromUnixTimeMilliseconds($HandoffMs).UtcDateTime.AddSeconds(12)
 $pkg = [pscustomobject]@{
   PackageFamilyName='OpenAI.Codex_2p2nqsd0c76g0'; InstallLocation='C:\Mock\Updated'; Version='2.0.0.0'; Status='Ok'
@@ -48,13 +49,15 @@ function Get-AppxPackage($Name,$ErrorAction) {
   if ($script:packageFailures -gt 0) { $script:packageFailures--; throw 'Package registration pending' }
   return $pkg
 }
+$absentProbes=0
 function Get-CodexUsageDesktopProcesses {
+  if ($script:absentProbes -gt 0) { $script:absentProbes--; return }
   if ($script:launched) {
     $script:ready = 9337
     $mock.HasExited = $false
     return [pscustomobject]@{ ProcessId=44; CommandLine=$exe+' --remote-debugging-port=9337' }
   }
-  if (!$mock.HasExited) { return $apps }
+  if (!$mock.HasExited) { return $script:apps }
 }
 function Start-Sleep { if (++$script:waits -gt 5) { throw 'Unexpected wait' } }
 function Resolve-CodexUsageNodePath { return 'mock' }
@@ -160,7 +163,40 @@ if ($recoveryEvents[-1] -notlike 'quit-requested pid=43 *') { throw 'Missing qui
 $exits=$true
 Check-Recovery 'launched' 1 1 9337
 if ($recoveryEvents[-1] -ne 'quit-completed pid=43') { throw 'Missing quit completion log.' }
-$HandoffMs -= 120000
+# The updater handed off 336.332 seconds before the old endpoint vanished.
+# No application may be launched or closed on the strength of that record alone.
+$HandoffMs = $LostAtMs - 336332
+$ready=0
+$UserUpdate=$true
+$notices=0
+$absentProbes=2
+$window.CommandLine='"'+$exe+'" '+$switch
+Check-Recovery 'launched' 1 1 9337
+if ($waits -ne 3 -or $notices -or $waitMs -lt 20000) { throw 'Delayed update failed to wait for its own process or lost its confirmation budget.' }
+$ready=0
+$window.CommandLine=$exe
+Check-Recovery 'unconfirmed reason=missing-attempt'
+$window.CommandLine=$exe+' --codex-update-attempt=01234567-1234-4abc-8234-0123456789ac'
+Check-Recovery 'unconfirmed reason=unexpected-arguments'
+$ready=9338
+Check-Recovery 'unconfirmed reason=unexpected-arguments'
+$ready=0
+$window.CommandLine=$exe+' '+$switch+' codex://threads/example'
+Check-Recovery 'unconfirmed reason=unexpected-arguments'
+$window.CommandLine=$exe+' '+$switch
+$idle=$false
+Check-Recovery 'busy-or-unknown'
+$idle=$true
+$UserUpdate=$false
+$consent=$false
+Check-Recovery 'cancelled'
+if ($notices -ne 1) { throw 'Only a matching manual update can skip the notice.' }
+$AttemptId=''
+Check-Recovery 'unconfirmed reason=missing-attempt'
+$HandoffMs = $LostAtMs - 900001
+Check-Recovery 'expired'
+$LostAtMs -= 120000
+$HandoffMs = $LostAtMs - 1000
 Check-Recovery 'expired'
 
 # Exercise the same-port refresh with isolated state. A stale monitor must

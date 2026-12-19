@@ -4,7 +4,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 
 const payload = (await Promise.all([
   "usage-constants.js", "usage-i18n.js", "usage-placement.js", "usage-history.js",
-  "usage-dashboard.js", "usage-context.js", "usage-inject.js",
+  "usage-dashboard.js", "usage-inject.js",
 ].map(name => fs.readFile(new URL("../assets/" + name, import.meta.url), "utf8")))).join("\n");
 const thread = "12345678-abcd-1234-abcd-123456789abc";
 const other = "12345678-abcd-1234-abcd-123456789def";
@@ -36,7 +36,7 @@ const { window } = new JSDOM(`<!doctype html>
 const { document } = window;
 const byId = id => document.getElementById(id);
 document.elementsFromPoint = () => [
-  byId("codex-context-page"), byId("codex-usage-dashboard-page"), document.querySelector("[contenteditable]"),
+  byId("codex-usage-dashboard-page"), document.querySelector("[contenteditable]"),
 ].filter(Boolean);
 const escape = () => document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 window.innerWidth = 1450;
@@ -68,103 +68,251 @@ try {
   assert.equal(window.eval(payload).installed, true);
   const state = window.__CODEX_USAGE_MONITOR_STATE__;
   const monitor = byId("codex-usage-monitor");
-  const nav = byId("codex-usage-dashboard-nav");
-  const chat = byId("codex-chat-tab");
-  const context = byId("codex-context-tab");
-  const originalHealth = state.health;
-  state.health = { ok: false, reason: "insufficient-composer-width" };
-  window.__CODEX_USAGE_CONTEXT_PANEL__.sync();
-  assert.ok(context.isConnected, "a narrow composer still has an active conversation");
-  state.health = originalHealth;
-  function expectView(view) {
-    assert.equal(state.analyticsView(), view);
-    assert.equal(monitor.dataset.analyticsOpen, String(view !== null));
-    assert.equal(monitor.isConnected, true);
-    assert.equal(Boolean(byId("codex-context-page")), view === "sessionContext");
-    assert.equal(Boolean(byId("codex-usage-dashboard-page")), view === "dashboardStats");
-    assert.equal(nav.getAttribute("aria-pressed"), String(view === "dashboardStats"));
-    assert.equal(context.getAttribute("aria-selected"), String(view === "sessionContext"));
-    assert.equal(chat.getAttribute("aria-selected"), String(view !== "sessionContext"));
+  const nav = () => byId("codex-usage-dashboard-nav");
+  const toggle = () => monitor.shadowRoot.querySelector('[data-setting="showUsageDashboard"]');
+  const view = () => byId("codex-usage-dashboard-page");
+  function expectOpen(open) {
+    assert.equal(state.analyticsView(),open?"dashboardStats":null);
+    assert.equal(monitor.dataset.analyticsOpen,String(open));
+    assert.equal(monitor.isConnected,true);
+    assert.equal(Boolean(view()),open);
+    assert.equal(nav().getAttribute("aria-pressed"),String(open));
+    assert.equal(byId("codex-conversation-tabs"),null);
+    assert.equal(byId("codex-context-page"),null);
+    assert.equal(window.__CODEX_USAGE_CONTEXT_PANEL__,undefined);
   }
-  assert.equal(monitor.dataset.anchor, "approval");
-  assert.equal(nav.previousElementSibling.dataset.sidebarDestination, "builtin:automations");
-  expectView(null);
+  assert.equal(monitor.dataset.anchor,"approval");
+  assert.equal(nav().previousElementSibling.dataset.sidebarDestination,"builtin:automations");
+  expectOpen(false);
   monitor.shadowRoot.querySelector(".usage-summary").click();
   monitor.shadowRoot.querySelector("[data-toggle-settings]").click();
-  assert.equal(monitor.dataset.settingsOpen, "true");
-  assert.equal(monitor.shadowRoot.querySelector(".usage-popover").hidden, false);
+  assert.equal(toggle().checked,true);
+  toggle().click();
+  assert.equal(nav(),null);
+  assert.equal(window.__CODEX_USAGE_DASHBOARD__,undefined);
+  assert.equal(state.getSettings().showUsageDashboard,false);
+  assert.equal(state.getSettings().showHourlyActivity,true);
+  toggle().click();
+  assert.equal(toggle().checked,true);
+  nav().click();
+  expectOpen(true);
+  assert.equal(monitor.dataset.open,"false");
+  const dashboard=view(), root=dashboard.shadowRoot;
+  assert.equal(dashboard.style.left,"290px");
+  assert.ok(dashboard.dataset.openedAt);
+  assert.match(root.textContent,/加载/);
+  const select=value=>root.querySelector('[data-range="'+value+'"]').click();
+  const supply=snapshot=>{
+    state.analytics.dashboardStats=snapshot;
+    window.__CODEX_USAGE_DASHBOARD__.sync();
+  };
+  assert.deepEqual([...root.querySelectorAll("[data-range]")].map(b=>b.dataset.range),["1","7","14","30","90","180","365","all"]);
+  assert.equal(root.querySelector('[aria-pressed="true"]').dataset.range,"30");
+  supply({error:true,sessions:[]});
+  assert.match(root.textContent,/未能读取/);
+  const date=offset=>{
+    const d=new Date();
+    d.setDate(d.getDate()-offset);
+    return [d.getFullYear(),d.getMonth()+1,d.getDate()].map(n=>String(n).padStart(2,"0")).join("-");
+  };
+  const row=(offset,n)=>({date:date(offset),tokens:n,input:n-100,cached:5000,output:100,partsKnown:true,
+    hours:[n,...Array(23).fill(0)],turns:1,tools:{exec:2},models:{model:n}});
+  const recent={sessions:[{id:thread,project:"demo",days:[row(0,15000),row(13,110000)]}]};
+  supply(recent);
+  const total=()=>root.querySelector(".cards strong").textContent;
+  assert.equal(total(),"13万");
+  assert.equal(root.querySelector("tbody td:nth-child(3)").textContent,"13万");
+  assert.equal(root.querySelector(".rankitem span").textContent,"13万");
+  assert.equal(root.querySelector(".hole b").textContent,"13万");
+  assert.equal(root.querySelector(".year-map button[data-spot]"),null,
+    "the short snapshot cannot stand in for a full year of logs");
+  {
+    const flows=()=>[...root.querySelectorAll(".flow svg path[data-flow]")].map(p=>p.getAttribute("aria-label"));
+    const dayCell=offset=>root.querySelector('.calendar [data-day="'+date(offset)+'"]');
+    const sessions=()=>[...root.querySelectorAll("tbody tr")].map(tr=>[...tr.cells].map(td=>td.textContent));
+    const project=name=>[...root.querySelectorAll(".flow button[data-project]")].find(b=>b.textContent.includes(name));
+    assert.equal(flows().length,1,"combine repeated project/model pairs across days");
+    for(const part of ["demo","model","13万","%"])assert.ok(flows()[0].includes(part),part);
+    assert.equal(root.querySelectorAll(".calendar [data-day]").length,30);
+    assert.equal(dayCell(1).disabled,true,"unrecorded days cannot be selected");
+    assert.equal(dayCell(29).disabled,true);
 
-  context.click();
-  expectView("sessionContext");
-  assert.equal(monitor.dataset.open, "false");
-  const page = byId("codex-context-page");
-  assert.equal(page.style.left, "290px");
-  assert.equal(page.style.top, "82px");
-  assert.equal(page.style.width, "860px");
-  assert.equal(page.dataset.dark, "false");
-  context.click();
-  assert.equal(page, byId("codex-context-page"));
-  state.analytics.sessionContext = { threadId: other, status: "ready", lastModel: "incorrect-model" };
-  window.__CODEX_USAGE_CONTEXT_PANEL__.sync();
-  assert.doesNotMatch(page.shadowRoot.textContent, /incorrect-model/);
-  state.analytics.sessionContext = { threadId: thread, status: "ready", lastModel: "example-model", totals: { input: 92, cached: 80, output: 8, total: 100 } };
-  window.__CODEX_USAGE_CONTEXT_PANEL__.sync();
-  assert.match(page.shadowRoot.textContent, /example-model/);
-  chat.click();
-  expectView(null);
-  context.click();
-  escape();
-  expectView(null);
+    const lab={id:other,project:"lab",days:[{...row(5,80000),models:{Astra:60000,Sol:20000}}]};
+    supply({sessions:[...recent.sessions,lab]});
+    assert.ok(flows().some(label=>label.includes("lab")&&label.includes("Astra")&&label.includes("6万")));
+    assert.ok(flows().some(label=>label.includes("lab")&&label.includes("Sol")&&label.includes("2万")));
+    project("lab").click();
+    assert.deepEqual(sessions().map(r=>r[0]),["lab"]);
+    dayCell(0).click();
+    assert.deepEqual(sessions(),[["demo",thread.slice(-12),"2万","1","2",date(0)]],
+      "a date replaces the project scope and counts only that day's tokens, turns and tools");
+    const updated={...recent.sessions[0],days:[{...row(0,50000),turns:3,tools:{read:4,write:3}},row(13,110000)]};
+    supply({sessions:[updated,lab]});
+    assert.deepEqual(sessions(),[["demo",thread.slice(-12),"5万","3","7",date(0)]],
+      "a new snapshot refreshes the selected day without clearing it");
+    assert.equal(total(),"24万","drilling down does not change the selected period's total");
+    project("lab").click();
+    assert.deepEqual(sessions().map(r=>r[0]),["lab"],"a project replaces the date scope");
+    root.querySelector(".sub [data-clear-scope]").click();
+    assert.deepEqual(sessions().map(r=>r[2]),["16万","8万"]);
+    dayCell(5).click();
+    select(14);
+    assert.deepEqual(sessions().map(r=>r[0]),["demo","lab"],"changing the range clears the drill-down");
+    select(30);
 
-  context.click();
-  nav.click();
-  expectView("dashboardStats");
-  assert.ok(!state.analytics.sessionContext);
-  const dashboard = byId("codex-usage-dashboard-page");
-  assert.equal(dashboard.style.left, "290px");
-  assert.equal(dashboard.dataset.dark, "false");
-  assert.match(dashboard.shadowRoot.textContent, /加载/);
-  state.analytics.dashboardStats = { error: true, sessions: [] };
-  window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.match(dashboard.shadowRoot.textContent, /未能读取/);
-  state.analytics.dashboardStats = { sessions: [] };
-  window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.match(dashboard.shadowRoot.textContent, /会话明细/);
-  assert.doesNotMatch(dashboard.shadowRoot.textContent, /返回聊天|监视器设置/);
-  context.click();
-  expectView("sessionContext");
-  assert.ok(!state.analytics.dashboardStats);
-  nav.click();
-  nav.click();
-  expectView(null);
-  nav.click();
-  escape();
-  expectView(null);
-
-  context.click();
-  document.querySelector("[data-above-composer-conversation-id]").dataset.aboveComposerConversationId = other;
-  state.updateUsage({ currentThreadId: other });
-  expectView(null);
-  nav.click();
-  state.analytics.dashboardStats = { sessions: [] };
-  assert.equal(window.eval(payload).installed, true);
-  assert.ok(!state.analytics.dashboardStats);
-  assert.equal(monitor.isConnected, false);
-  for (const id of ["codex-conversation-tabs", "codex-usage-dashboard-nav", "codex-usage-monitor"]) {
-    assert.equal(document.querySelectorAll("#" + id).length, 1);
+    const name='<b data-untrusted>测试 & "项目"</b>'+"长名称".repeat(30);
+    const model="<i data-untrusted>模型</i>";
+    const top={id:thread,project:name,days:[{...row(0,123000000),models:{[model]:123000000}}]};
+    const rest=Array.from({length:10},(_,i)=>({id:"small-"+i,project:"small-"+i,days:[row(0,10000)]}));
+    supply({sessions:[top,...rest]});
+    assert.equal(root.querySelector("[data-untrusted]"),null);
+    assert.ok(flows().some(label=>label.includes(name)&&label.includes(model)&&label.includes("1.23亿")));
+    assert.ok(flows().some(label=>label.includes("其他")),"small projects are grouped into a joint flow");
+    assert.equal(flows().reduce((sum,label)=>sum+Number(label.match(/(\d+)万/)?.[1]??0),0),10,
+      "grouping preserves all ten small projects' tokens");
+    supply(recent);
   }
-  const fresh = window.__CODEX_USAGE_MONITOR_STATE__;
-  assert.equal(fresh.analyticsView(), null);
-  byId("codex-context-tab").click();
-  assert.equal(fresh.analyticsView(), "sessionContext");
+  select(1);
+  assert.equal(total(),"2万");
+  assert.match(root.querySelector(".barcol").title,/2万 Token/);
+  assert.match(root.querySelector(".hour-map button.cell[data-spot]").getAttribute("aria-label"),/2万 Token/);
+  select(7);
+  assert.equal(total(),"2万");
+  select(14);
+  assert.equal(total(),"13万");
+  select("all");
+  assert.equal(state.analyticsAllTime(),true);
+  assert.match(root.querySelector(".report").textContent,/完整历史/);
+  assert.equal(root.querySelector(".sub").hidden,true);
+  select(30);
+  assert.equal(state.analyticsAllTime(),false);
+  assert.equal(total(),"13万");
+  select(90);
+  assert.equal(state.analyticsAllTime(),true);
+  supply({allTime:true,sessions:[...recent.sessions,{id:other,project:"archive",days:[
+    row(89,1000000),row(90,1000000),row(179,1000000),row(180,1000000),
+    row(364,1000000),row(365,1000000),row(800,123000000),
+  ]}]});
+  assert.equal(total(),"113万");
+  {
+    const year=()=>[...root.querySelectorAll(".year-map button[data-spot]")];
+    const hours=()=>[...root.querySelectorAll(".hour-map button.cell[data-spot]")];
+    const label=cell=>cell.getAttribute("aria-label");
+    const details=()=>[...root.querySelectorAll(".map-detail")].map(d=>d.textContent);
+    const move=(key,expected)=>{
+      root.activeElement.dispatchEvent(new window.KeyboardEvent("keydown",{key,bubbles:true,cancelable:true}));
+      assert.equal(root.activeElement,expected,key);
+      assert.ok(details().some(text=>text.includes(label(expected))),"show the newly focused cell's details");
+    };
+    const days=year();
+    assert.equal(days.length,365);
+    assert.deepEqual(days.map(cell=>cell.dataset.date),Array.from({length:365},(_,i)=>date(364-i)));
+    assert.ok(days.every(cell=>label(cell)?.trim()));
+    assert.match(label(days[0]),/100万/);
+    assert.match(label(days.at(-1)),/2万/);
+    const keys=root.querySelectorAll(".map-key");
+    assert.equal(keys.length,2);
+    for(const key of keys){
+      assert.equal(key.querySelectorAll("i[data-tone]").length,5);
+      assert.match(key.textContent,/无.*记录/);
+    }
+    days[0].dispatchEvent(new window.MouseEvent("pointerover",{bubbles:true}));
+    assert.ok(details().some(text=>text.includes(label(days[0]))));
+    days.at(-1).click();
+    assert.ok(details().some(text=>text.includes(label(days.at(-1)))));
+    days[15].focus();
+    move("ArrowLeft",days[8]);
+    move("ArrowUp",days[7]);
+    move("ArrowRight",days[14]);
+    move("ArrowDown",days[15]);
+    const cells=hours();
+    assert.equal(cells.length,7*24);
+    cells[25].focus();
+    move("ArrowLeft",cells[24]);
+    move("ArrowUp",cells[0]);
+    move("ArrowRight",cells[1]);
+    move("ArrowDown",cells[25]);
+    select(1);
+    assert.equal(hours().length,24);
+    assert.deepEqual(year().map(label),days.map(label),"the year remains independent of the selected period");
+  }
+  select(180);
+  assert.equal(total(),"313万");
+  select(365);
+  assert.equal(total(),"513万");
+  select("all");
+  assert.equal(total(),"1.29亿");
+  assert.ok(root.querySelector(".header .muted").textContent.startsWith(date(800)));
+  {
+    const seen=new Set();
+    const earlier=()=>root.querySelector('[data-weeks="1"]');
+    const later=()=>root.querySelector('[data-weeks="-1"]');
+    assert.ok(later().disabled);
+    for(let i=0;i<10;i++){
+      for(const cell of root.querySelectorAll(".calendar [data-day]")){
+        assert.ok(!seen.has(cell.dataset.day));
+        seen.add(cell.dataset.day);
+      }
+      if(earlier().disabled)break;
+      earlier().click();
+    }
+    assert.equal(seen.size,801,"all calendar dates are reachable exactly once");
+    root.querySelector('[data-day="'+date(800)+'"]').click();
+    assert.equal(root.querySelector("tbody td:nth-child(3)").textContent,"1.23亿");
+    later().click();
+    assert.ok(root.querySelector(".sub .scope").hidden);
+    assert.equal(root.querySelector("tbody td:nth-child(3)").textContent,"1.29亿");
+  }
+  assert.equal(root.querySelectorAll(".hour-map .cell").length,7*24);
+  assert.ok([...root.querySelectorAll(".hour-map .cell")].some(c=>c.getAttribute("aria-label").includes("亿 Token")));
+  assert.ok([...root.querySelectorAll(".barcol")].some(c=>c.title.includes("1.23亿 Token")));
+  assert.equal(root.querySelector("tbody td:nth-child(3)").textContent,"1.29亿");
+  assert.doesNotMatch(root.textContent,/返回聊天|监视器设置/);
+  state.usage={sources:{official:{metrics:[{id:"lifetimeTokens",value:"123,456,789"}]},
+    session:{metrics:[{id:"currentTaskTokens",value:"18765432"},{id:"lastTurnTokens",exactTokens:23456,incomplete:true}]}}};
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(root.querySelector(".cards > :last-child strong").textContent,"1.23亿");
+  assert.deepEqual([...root.querySelectorAll(".current strong")].slice(0,2).map(n=>n.textContent),["1877万","2万+"]);
+  const speedCard=()=>root.querySelector(".current > :last-child");
+  assert.match(speedCard().textContent,/综合输出速度/);
+  const displaySpeed=()=>speedCard().querySelector("strong").textContent;
+  assert.equal(displaySpeed(),"--");
+  const turn={id:"turnOutputSpeed",value:"30.0 tok/s"};
+  state.usage.sources.session.metrics.push({id:"lastOutputSpeed",value:"24.0 tok/s"},turn);
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"30.0 tok/s","single agent uses the full turn, not the last text sample");
+  turn.speedBreakdown={durationMs:5000,combinedOutputTokens:225,subagentOutputTokens:75};
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"45.0 tok/s","combined tokens divided by shared turn duration");
+  turn.speedBreakdown.combinedOutputTokens=null;
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"--","missing combined counts must not show the main rate");
+  nav().click();
+  expectOpen(false);
+  assert.ok(!state.analytics.dashboardStats);
+  nav().click();
+  escape();
+  expectOpen(false);
+  nav().click();
+  state.applySettings({...state.getSettings(),showUsageDashboard:false});
+  assert.equal(nav(),null);
+  assert.equal(view(),null);
+  assert.equal(monitor.dataset.analyticsOpen,"false");
+  assert.equal(state.analyticsView(),null);
+  assert.equal(window.eval(payload).installed,true);
+  assert.equal(nav(),null,"setting survives reinjection");
+  const fresh=window.__CODEX_USAGE_MONITOR_STATE__;
+  fresh.applySettings({...fresh.getSettings(),showUsageDashboard:true});
+  nav().click();
+  assert.ok(view());
+  assert.equal(document.querySelectorAll("#codex-usage-dashboard-nav").length,1);
   fresh.cleanup();
-  for (const id of ["codex-conversation-tabs", "codex-context-page", "codex-usage-dashboard-nav", "codex-usage-dashboard-page", "codex-usage-monitor"]) {
-    assert.equal(byId(id), null);
+  for(const id of ["codex-conversation-tabs","codex-context-page","codex-usage-dashboard-nav","codex-usage-dashboard-page","codex-usage-monitor"]){
+    assert.equal(byId(id),null);
   }
-  assert.equal(window.__CODEX_USAGE_DASHBOARD__, undefined);
-  assert.equal(window.__CODEX_USAGE_CONTEXT_PANEL__, undefined);
-  assert.deepEqual(errors, []);
-  console.log("PASS: monitor settings, dashboard and context navigation, thread isolation, reinjection and cleanup");
+  assert.equal(window.__CODEX_USAGE_DASHBOARD__,undefined);
+  assert.deepEqual(errors,[]);
+  console.log("PASS: sidebar ranges, all-time coverage, token units, visibility settings, reinjection and cleanup");
 } finally {
   window.close();
 }

@@ -79,7 +79,7 @@
         const y = rect.y + rect.height / 2;
         const exposed = [0.5, 0.2, 0.8].some((fraction) => {
           const top = document.elementsFromPoint(rect.x + rect.width * fraction, y)
-            .find(node => node.id !== hostId && node.id !== "codex-context-page" && node.id !== "codex-usage-dashboard-page");
+            .find(node => node.id !== hostId && node.id !== "codex-usage-dashboard-page");
           return top && editable.contains(top);
         });
         if (!exposed) return null;
@@ -225,12 +225,11 @@
     host.style.setProperty("--usage-top", `${Math.round(placementY)}px`);
     host.style.setProperty("--usage-max-width", `${available}px`);
     const apiColumnsVisible = host.dataset.apiColumns !== "false";
-    const resetForecastVisible = host.dataset.resetForecast !== "false";
-    const baseColumnCount = (apiColumnsVisible ? 4 : 2) + (resetForecastVisible ? 1 : 0);
-    const columnCount = Math.max(baseColumnCount, Number.parseInt(host.dataset.columnCount, 10) || baseColumnCount);
-    const columnWidths = [240, 240];
-    if (resetForecastVisible) columnWidths.push(160);
+    const forecastWidth = 160;
+    const comparison = host.dataset.agentComparison === "true";
+    const columnWidths = [comparison ? 264 : 240, 240, forecastWidth];
     if (apiColumnsVisible) columnWidths.push(230, 170);
+    const columnCount = Math.max(columnWidths.length, Number.parseInt(host.dataset.columnCount, 10) || 0);
     while (columnWidths.length < columnCount) columnWidths.push(230);
     const columnWidthTotal = columnWidths.reduce((total, width) => total + width, 0);
     const historyOpen = host.dataset.historyOpen === "true";
@@ -243,26 +242,49 @@
     const availableHeight = Math.max(1, above, below);
     const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
     const minColumnWidth = 155;
+    const comparisonMinimum = 252;
+    const comparisonExtra = comparison && !historyOpen ? comparisonMinimum - minColumnWidth : 0;
     const popover = host.shadowRoot?.querySelector(".usage-popover");
+    const post = !historyOpen && !popover?.hidden && popover?.querySelector(".usage-tibo-activity");
+    const body = post && post.querySelector(".usage-tibo-activity-text");
+    const grid = post && post.closest(".usage-columns");
     const applyWidth = (width) => {
       const wrapped = columnWidthTotal + 24 > width;
-      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - 24) / minColumnWidth)));
+      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - 24 - comparisonExtra) / minColumnWidth)));
       host.dataset.wrappedColumns = String(wrapped);
       host.style.setProperty("--usage-column-widths", wrapped
-        ? `repeat(${columnsPerRow}, minmax(0, 1fr))`
+        ? comparisonExtra && columnsPerRow > 1
+          ? `minmax(${comparisonMinimum}px, 1fr) repeat(${columnsPerRow - 1}, minmax(0, 1fr))`
+          : `repeat(${columnsPerRow}, minmax(0, 1fr))`
         : columnWidths.map(columnWidth => `${columnWidth}px`).join(" "));
       host.style.setProperty("--usage-popover-width", `${width}px`);
+      if (!body || !body.clientWidth) return;
+      if (post.parentElement !== grid) {
+        // The other columns set the bottom of this row. Reserve the timestamp
+        // and fit whole lines, irrespective of window scale or text length.
+        const footer = post.querySelector(".usage-tibo-footer");
+        const available = post.clientHeight - body.offsetTop - footer.offsetHeight;
+        const line = parseFloat(getComputedStyle(body).lineHeight);
+        const folded = body.scrollHeight > available && line > 0;
+        if (folded) body.style.setProperty("--usage-tibo-lines", String(Math.max(1, Math.floor(available / line))));
+        body.toggleAttribute("data-folded", folded);
+        footer.querySelector("button").hidden = !folded;
+        return;
+      }
+      // Only a deliberate expansion opens the full-width reader.
+      const pages = post.querySelector(".usage-tibo-pages");
+      pages.hidden = Math.round(body.scrollWidth / body.clientWidth) <= 1;
     };
     const measureFit = (width) => {
       applyWidth(width);
       const height = popover?.offsetHeight || 0;
       return { width, height, scale: Math.min(1, viewportWidth / width, availableHeight / Math.max(1, height)) };
     };
-    let fit = measureFit(Math.min(viewportWidth, naturalWidth));
+    let fit = measureFit(Math.min(comparisonExtra ? Math.max(comparisonMinimum + 24, viewportWidth) : viewportWidth, naturalWidth));
     if (!historyOpen && fit.scale < 0.75) {
       // In short windows, an extra column can fit the content at a larger font size.
       for (let count = 2; count <= columnCount; count++) {
-        const width = count * minColumnWidth + 24;
+        const width = count * minColumnWidth + comparisonExtra + 24;
         if (width <= viewportWidth || width >= naturalWidth || viewportWidth / width <= fit.scale) continue;
         const candidate = measureFit(width);
         if (candidate.scale > fit.scale) fit = candidate;
@@ -270,12 +292,29 @@
       applyWidth(fit.width);
     }
     const { width: popoverWidth, height, scale } = fit;
+    if (body && post.parentElement === grid && body.clientWidth) {
+      const pages = post.querySelector(".usage-tibo-pages");
+      const count = Math.max(1, Math.round(body.scrollWidth / body.clientWidth));
+      const show = index => {
+        const page = Math.max(0, Math.min(index, count - 1));
+        post.dataset.page = String(page);
+        body.scrollLeft = Math.round(page * body.scrollWidth / count);
+        const label = pages.querySelector("span");
+        const text = `${page + 1} / ${count}`;
+        if (label.textContent !== text) label.textContent = text;
+        pages.firstElementChild.disabled = page === 0;
+        pages.lastElementChild.disabled = page === count - 1;
+      };
+      pages.firstElementChild.onclick = () => show(Number(post.dataset.page) - 1);
+      pages.lastElementChild.onclick = () => show(Number(post.dataset.page) + 1);
+      show(Number(post.dataset.page || 0));
+    }
     // Keep the bar clickable on either side of the expanded panel.
     const scaledHeight = height * scale;
     const bottomEdge = scaledHeight <= above + 0.01 ? barTop - panelGap : barBottom + panelGap + scaledHeight;
     host.style.setProperty("--usage-popover-scale", String(scale));
     host.style.setProperty("--usage-popover-bottom", `${barBottom - bottomEdge}px`);
-    const desiredLeftExtension = resetForecastVisible ? -160 : 0;
+    const desiredLeftExtension = -forecastWidth;
     const rightEdgeShift = window.innerWidth - 12 - placementX - popoverWidth * scale;
     const popoverShift = Math.max(12 - placementX, historyOpen
       ? Math.min(-16, rightEdgeShift)

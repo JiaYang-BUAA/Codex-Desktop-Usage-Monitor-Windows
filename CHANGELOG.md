@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.5.0 - 2026-12-19
+
+- 新增侧边栏「用量统计」，支持今天、近 7、14、30、90、180、365 天和全部历史。按需读取本机会话及归档日志，展示 Token 趋势、热力图、项目和模型排行、会话明细。入口默认开启，可在监视条设置中关闭。感谢 [@jhaoclass](https://github.com/jhaoclass) 的 [#19](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/19) 和 [#20](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/20)。
+- 「本会话」支持对比综合、主 Agent 与子 Agent 的累计和上轮 Token、缓存命中率、输出速度。支持递归汇总、悬停查看明细和逐项固定，排除继承记录，避免重复累计。回应 [#18](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/issues/18)。
+- 新增剩余 Credits、今日消耗 Credits 和本会话消耗 Credits。消耗按余额变化估算，数据不足或无法可靠归属时显示 `--`。维护者账号没有可消耗的 Credits，已用模拟数据测试计算逻辑，具体扣费尚未实测。回应 [#21](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/issues/21)。
+- 保留输入框监视条和原生会话标题。统计页 Token 按万、亿显示，综合输出速度与展开面板一致。优化额度恢复续跑区域及长动态的显示。
+- 修复折叠栏和展开面板中数字更新时悬停说明反复闪烁的问题。数字继续刷新，鼠标移开后再更新说明明细。
+- 用量统计新增「项目 → 模型」流向图和活跃日历，显示活跃天数与高峰时段。点选项目或日期即可筛选会话明细。
+- 统一小时和年度热力图的五档图例、无记录标记和键盘交互。页底单独显示最近 365 天，靠近图表时按需加载历史。
+- 改进 Codex 更新后延迟重启时的监视条恢复，核对本次更新编号和任务状态，避免在任务运行时重开。
+- 加入可手动运行的离线历史补录工具和回归测试。安装或更新时不会自动补写用户历史。
+
 ## 3.4.0 - 2026-12-16
 
 - 改进睡眠、休眠唤醒后的监视条恢复。检测到长时间暂停或系统时钟回拨时重新计算失联时间，避免刚唤醒就退出后台。

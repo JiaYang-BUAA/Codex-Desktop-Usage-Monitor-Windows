@@ -19,6 +19,12 @@ const safeVersion = (value) => Number.isSafeInteger(Number(value)) && Number(val
   ? Math.min(1000, Number(value))
   : 0;
 
+function migrateMetricId(source, id) {
+  if (source === "session" && id === "taskTotalTokens") return "currentTaskTokens";
+  if ((source === "session" || source === "official") && id === "currentStatus") return "executionTime";
+  return id;
+}
+
 export function normalizeUiSettings(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const metrics = {};
@@ -27,7 +33,7 @@ export function normalizeUiSettings(value) {
       if (!SOURCE_ID_PATTERN.test(sourceId) || sourceId === "quota-token" || !Array.isArray(ids)) continue;
       metrics[sourceId] = [...new Set(ids
         .filter((id) => typeof id === "string" && METRIC_ID_PATTERN.test(id))
-        .map((id) => ["session", "official"].includes(sourceId) && id === "currentStatus" ? "executionTime" : id))]
+        .map(id => migrateMetricId(sourceId, id)))]
         .slice(0, 14);
     }
   }
@@ -38,7 +44,7 @@ export function normalizeUiSettings(value) {
         if (separator <= 0 || separator !== key.lastIndexOf(":")) return false;
         return key.slice(0, separator) !== "quota-token"
           && SOURCE_ID_PATTERN.test(key.slice(0, separator)) && METRIC_ID_PATTERN.test(key.slice(separator + 1));
-      }).map((key) => key.replace(/^(session|official):currentStatus$/, "$1:executionTime")))].slice(0, 64)
+      }).map(key => key.replace(/^([^:]+):([^:]+)$/, (_, source, id) => source + ":" + migrateMetricId(source, id))))].slice(0, 64)
     : [];
   const normalized = { schemaVersion: UI_SETTINGS_SCHEMA_VERSION, metrics, metricOrder };
   for (const field of VERSION_FIELDS) normalized[field] = safeVersion(value[field]);
@@ -50,9 +56,7 @@ export function normalizeUiSettings(value) {
     ? Boolean(value.showApiColumns)
     : true;
   normalized.showHourlyActivity = value.showHourlyActivity !== false;
-  normalized.showResetForecast = Object.prototype.hasOwnProperty.call(value, "showResetForecast")
-    ? Boolean(value.showResetForecast)
-    : true;
+  normalized.showUsageDashboard = value.showUsageDashboard !== false;
   normalized.autoResumeMessage = normalizeAutoResumeMessage(value.autoResumeMessage, AUTO_RESUME_MESSAGE);
   normalized.autoResumeThreads = {};
   if (value.autoResumeThreads && typeof value.autoResumeThreads === "object" && !Array.isArray(value.autoResumeThreads)) {
@@ -84,7 +88,8 @@ export function mergeUiSettingsEdit(current, snapshot, edit) {
       for (const version of VERSION_FIELDS) next[version] = Math.max(next[version], safeVersion(snapshot[version]));
     }
   } else if (key === "metric") {
-    const { source, metric, checked } = edit;
+    const { source, checked } = edit;
+    const metric = migrateMetricId(source, edit.metric);
     if (!SOURCE_ID_PATTERN.test(source) || !METRIC_ID_PATTERN.test(metric) || typeof checked !== "boolean" || !Object.hasOwn(snapshot.metrics || {}, source)) return next;
     const selected = Object.hasOwn(next.metrics, source) ? next.metrics[source] : snapshot.metrics[source];
     if (!Array.isArray(selected)) return next;
@@ -124,7 +129,7 @@ export function mergeUiSettingsEdit(current, snapshot, edit) {
       for (const config of Object.values(next.autoResumeThreads)) config.message = next.autoResumeMessage;
     }
     next.autoResumeSharedMessage = snapshot.autoResumeSharedMessage === true;
-  } else if ([...BOOLEAN_FIELDS, "showApiColumns", "showResetForecast", "showHourlyActivity"].includes(key) && key !== "autoResume") {
+  } else if ([...BOOLEAN_FIELDS, "showApiColumns", "showHourlyActivity", "showUsageDashboard"].includes(key) && key !== "autoResume") {
     next[key] = snapshot[key] === true;
   }
   return normalizeUiSettings(next);

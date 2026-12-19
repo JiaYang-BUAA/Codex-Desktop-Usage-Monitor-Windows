@@ -13,12 +13,19 @@
       apiAccount: "API 账户",
       apiKey: "API Key",
       resetForecast: "重置概率预测（仅供参考）",
+      metricHeading: "指标",
+      comparison: { combined: "综合", main: "主 Agent", agents: "子 Agent" },
+      compareLabels: { currentTaskTokens: "累计 Token", lastTurnTokens: "上轮 Token", cacheHitRate: "总命中率", lastTurnCacheHitRate: "上轮命中率", turnOutputSpeed: "输出速度" },
+      speedScopes: "三组均按主会话整轮用时计算。会话综合计入所有可归属的输出，重叠时段只计一次。",
+      concurrency: "参与子 Agent · {count}　并发峰值 · {peak}",
       resetMethod: "预告方式：{value}",
       resetMethodBanked: "发放重置卡",
       resetMethodForced: "直接重置",
       resetMethodUnknown: "暂未明确",
       resetMethodHint: "按上游当前有效预告显示；重置卡需手动使用，直接重置会恢复额度。未明确时不根据概率或历史记录推断。",
       latestFromTibo: "Tibo 最新动态",
+      expandPost: "展开",
+      collapsePost: "收起",
       openX: "打开 X",
       publishedAt: "发布于 {value}",
       configure: "配置",
@@ -74,10 +81,13 @@
       englishUi: "English UI",
       updateNotifications: "自动更新",
       showApiColumns: "API 栏",
-      showResetForecast: "重置概率预测栏",
       showHourlyActivity: "用量图表",
+      showUsageDashboard: "用量统计面板",
       settings: "设置",
       autoResume: "额度恢复续跑",
+      pinResume: "固定到监视条",
+      pinResumeHint: "只在监视条上显示续跑开关，不会开启续跑。",
+      autoResumeError: "续跑遇到问题",
       autoResumeMessage: "续跑发送内容",
       autoResumeTimeout: "续跑发送超时，等待重试",
       autoResumeUnconfirmed: "未能确认续跑消息是否送达，已停止重发",
@@ -88,7 +98,7 @@
       settingsSaveFailed: "设置未能保存到磁盘。请重新修改该选项以重试。",
       autoResumeClientUnavailable: "Codex 发送通道暂不可用，等待重试",
       autoResumeSendFailed: "续跑发送失败，等待重试",
-      autoResumeSharedMessage: "为所有对话设置发送内容",
+      autoResumeSharedMessage: "所有对话共用此消息",
       autoResumeOff: "关闭",
       autoResumeOn: "开启",
       autoResumeWaitingValue: "等待中",
@@ -109,23 +119,40 @@
       refreshHint: "距离下次刷新官方订阅和 API 用量的时间。本会话数据随本机日志更新。",
       probabilityHint: "社区估算的未来 {hours} 小时内发生额外额度重置的概率。与个人额度的定期重置分开计算，不触发续跑。",
       runningHints: Object.freeze({
-        lastOutputSpeed: "本轮最近一次调用的非推理输出 Token 除以本次记录间隔，含等待时间。每次写入新用量时更新，结束后改用最终回答的正文速度。",
+        lastOutputSpeed: "主会话最近一次调用的非推理输出 Token 除以本次记录间隔，含等待时间。每次写入新用量时更新，结束后改用最终回答的正文速度。",
         firstTokenLatency: "… 表示正在等待首条输出记录。收到后按首条助手消息的开始时间估算，本轮结束后用 Codex 记录校准。",
         latencyUpperBound: "当前数值是根据首次用量记录推算的首字延迟上限，实际等待时间可能更短。本轮结束后用 Codex 记录校准。",
-        turnOutputSpeed: "本轮已记录的输出 Token（含推理）除以已用时间，包含工具等待。用量分批写入，均速按秒更新，本轮结束后校准。",
+        turnOutputSpeed: "主会话本轮已记录的输出 Token（含推理）除以已用时间，计入等待工具和子 Agent 的时间。输出速度按秒更新，本轮结束后校准。",
       }),
       maximum: "最多显示 {count} 项",
       minimalMaximum: "极简最多 {count} 项",
       refreshIn: "刷新 {seconds}",
       resetsAt: "{value}重置",
       metricHints: Object.freeze({
-        currentTaskTokens: "这段对话历次模型调用的输入和输出 Token 总和。输入包括命中缓存的部分，每次重复传入的上下文也会计入。",
-        lastTurnTokens: "上一轮从提问到回答结束，所有模型调用的输入和输出 Token 总和。生成新回答时保留上一轮的数值。",
-        cacheHitRate: "整段对话中，命中缓存的输入 Token 占全部输入 Token 的比例。输出 Token 不参与计算。",
-        lastTurnCacheHitRate: "上一轮所有模型调用命中的缓存输入 Token 总和，除以该轮输入 Token 总和。",
-        lastOutputSpeed: "上一轮最后一次模型调用的输出 Token 扣除推理 Token，再除以最终回答的输出用时。输出不足 1 秒时不估算。",
+        currentTaskTokens: "本会话与全部子 Agent 的输入和输出 Token 合计，含缓存和重复传入的上下文。",
+        subagentCount: "本会话直接或间接派生的子 Agent 数量。每个子会话只计一次，不含普通分叉。",
+        subagentTokens: "所有子 Agent 自身的 Token 合计。明细已排除继承的历史记录。",
+        mainThreadTokens: "仅统计主会话历次模型调用的输入和输出 Token。",
+        mainLastTurnTokens: "主会话上轮回答的输入和输出 Token，不含子 Agent。",
+        subagentLastTurnTokens: "上轮回答中能确认归属的子 Agent 用量。— 表示该轮没有子 Agent 用量。",
+        combinedCacheHitRate: "主会话和子 Agent 的累计缓存命中率。",
+        subagentCacheHitRate: "所有子 Agent 的缓存输入 Token 除以其输入 Token 总数。",
+        combinedLastTurnCacheHitRate: "主会话和子 Agent 在上轮已完成回答中的缓存命中率。",
+        subagentLastTurnCacheHitRate: "上轮已完成回答中子 Agent 的缓存命中率。",
+        combinedTurnOutputSpeed: "主会话和子 Agent 可归属的输出 Token（含推理）合计除以整轮用时。",
+        subagentTurnOutputSpeed: "子 Agent 的输出 Token（含推理）合计除以主会话整轮用时，含等待时间。",
+        creditsBalance: "官方主额度池返回的可用 Credits 余额。余额为零显示 0，未取得有效读数时显示 --。",
+        todayCredits: "按本地时间估算今日首次用量前至最近一次的余额降幅。缺少基线、余额增加或读数冲突时显示 --。",
+        sessionCredits: "根据本机余额快照估算。仅当首次用量前 5 分钟内有基线、末次有余额且扣减与本会话吻合时显示。跨日、并发或归属不清显示 --。其他设备的活动可能影响估算。",
+        partialTokens: "+ 表示仅合计已确认的用量，-- 表示暂无记录。",
+        lastTurnTokens: "最近一次已完成回答的用量。只计入能确认属于该轮的子 Agent 用量。",
+        cacheHitRate: "主会话累计缓存命中率，不含子 Agent。",
+        lastTurnCacheHitRate: "主会话上次已完成回答的缓存命中率，不含子 Agent。",
+        cacheFormula: "综合命中率按主会话和子 Agent 的缓存输入 Token 总数除以输入 Token 总数计算。",
+        cacheMissing: "缓存或回合记录缺失，无法核实的命中率显示为 --。",
+        lastOutputSpeed: "主会话上一轮最后一次模型调用的输出 Token 扣除推理 Token，再除以最终回答的输出用时。输出不足 1 秒时不估算。",
         firstTokenLatency: "Codex 记录的上一轮首个 Token 等待时间。如果先有进度消息，首个 Token 可能早于最终回答。",
-        turnOutputSpeed: "上一轮全部输出 Token（含推理）除以整轮用时，计入等待工具执行的时间。",
+        turnOutputSpeed: "主会话上一轮全部输出 Token（含推理）除以整轮用时。计入等待工具和子 Agent 的时间，不含子 Agent 的输出。",
         contextCompactions: "Codex 为腾出上下文空间而自动压缩本对话历史的次数，按本机日志中的窗口编号统计。",
         executionTime: "本会话各轮执行耗时之和，包含工具等待，不计两次提问之间的空闲时间。+ 表示记录不完整。",
         estimatedDuration: "当前耗时含估算值。",
@@ -158,8 +185,14 @@
         freeResetCount: "免费重置次数", freeResetExpiresAt: "免费重置到期",
         currentStreakDays: "当前连续使用天数", longestStreakDays: "历史最长连续使用天数",
         todayTokens: "今日 Token", last7DaysTokens: "近7天 Token", lifetimeTokens: "累计 Token", executionTime: "执行总耗时", autoResume: "额度恢复续跑", currentTaskTokens: "当前会话累计 Token",
+        subagentCount: "子 Agent 数量", subagentTokens: "子 Agent 累计 Token", mainThreadTokens: "仅主会话 Token",
         lastTurnTokens: "上次回答消耗 Token", cacheHitRate: "总缓存命中率", lastTurnCacheHitRate: "上次回答缓存命中率", contextCompactions: "自动压缩上下文次数", balance: "账户余额", usedQuota: "累计已用额度",
-        lastOutputSpeed: "输出速度", firstTokenLatency: "首字延迟", turnOutputSpeed: "综合速度",
+        lastOutputSpeed: "正文输出速度", firstTokenLatency: "首字延迟", turnOutputSpeed: "输出速度",
+        mainLastTurnTokens: "主 Agent 上轮 Token", subagentLastTurnTokens: "子 Agent 上轮 Token",
+        combinedCacheHitRate: "综合缓存命中率", subagentCacheHitRate: "子 Agent 缓存命中率",
+        combinedLastTurnCacheHitRate: "综合上轮缓存命中率", subagentLastTurnCacheHitRate: "子 Agent 上轮缓存命中率",
+        combinedTurnOutputSpeed: "综合输出速度", subagentTurnOutputSpeed: "子 Agent 输出速度",
+        creditsBalance: "剩余 Credits", todayCredits: "今日消耗 Credits", sessionCredits: "本会话消耗 Credits",
         totalTokens: "累计 Token", lastQuota: "上次消耗额度", lastModel: "上次响应模型",
         lastRequestAt: "上次请求时间", lastLatency: "上次响应耗时", usedAmount: "已用额度",
         quotaLimit: "限额", expiresAt: "到期时间", requestStatus: "请求状态",
@@ -168,8 +201,14 @@
       compact: Object.freeze({
         primaryRemaining: "5时", secondaryRemaining: "7天", primaryReset: "重置", todayTokens: "今日", last7DaysTokens: "近7天",
         freeResetCount: "免费重置", freeResetExpiresAt: "重置到期", currentStreakDays: "连续", longestStreakDays: "最长连续",
+        subagentCount: "子 Agent", subagentTokens: "子用量", mainThreadTokens: "主会话",
         lifetimeTokens: "累计", executionTime: "耗时", autoResume: "续跑", currentTaskTokens: "会话", lastTurnTokens: "回答", cacheHitRate: "总缓存", lastTurnCacheHitRate: "上次缓存", contextCompactions: "压缩", balance: "余额",
-        lastOutputSpeed: "速度", firstTokenLatency: "首字", turnOutputSpeed: "均速",
+        lastOutputSpeed: "正文", firstTokenLatency: "首字", turnOutputSpeed: "输出",
+        mainLastTurnTokens: "主上轮", subagentLastTurnTokens: "子上轮",
+        combinedCacheHitRate: "综合缓存", subagentCacheHitRate: "子缓存",
+        combinedLastTurnCacheHitRate: "综合上轮缓存", subagentLastTurnCacheHitRate: "子上轮缓存",
+        combinedTurnOutputSpeed: "综合输出", subagentTurnOutputSpeed: "子输出",
+        creditsBalance: "余额 Cr", todayCredits: "今日 Cr", sessionCredits: "会话 Cr",
         usedQuota: "已用", totalTokens: "累计", lastQuota: "消耗", lastModel: "模型",
         lastRequestAt: "请求", lastLatency: "耗时", usedAmount: "已用", quotaLimit: "限额",
         expiresAt: "到期", requestStatus: "状态",
@@ -188,12 +227,19 @@
       apiAccount: "API Account",
       apiKey: "API Key",
       resetForecast: "Reset Probability (FYI)",
+      metricHeading: "Metric",
+      comparison: { combined: "Combined", main: "Main agent", agents: "Subagents" },
+      compareLabels: { currentTaskTokens: "All tokens", lastTurnTokens: "Last tokens", cacheHitRate: "Cache hit", lastTurnCacheHitRate: "Last hit rate", turnOutputSpeed: "Output" },
+      speedScopes: "All groups use the same elapsed time. Combined throughput includes all attributed output and counts overlapping time once.",
+      concurrency: "Participating agents · {count}   Peak concurrency · {peak}",
       resetMethod: "Announced type: {value}",
       resetMethodBanked: "Reset credit",
       resetMethodForced: "Direct reset",
       resetMethodUnknown: "Unspecified",
       resetMethodHint: "Based on the current upstream announcement. Reset credits require manual use; direct resets restore quota. Probabilities and history do not determine the type.",
       latestFromTibo: "Latest from Tibo",
+      expandPost: "More",
+      collapsePost: "Less",
       openX: "Open X",
       publishedAt: "Posted {value}",
       configure: "Configure",
@@ -249,10 +295,13 @@
       englishUi: "中文界面",
       updateNotifications: "Auto update",
       showApiColumns: "API columns",
-      showResetForecast: "Reset probability",
       showHourlyActivity: "Usage charts",
+      showUsageDashboard: "Usage dashboard",
       settings: "Settings",
       autoResume: "Resume after reset",
+      pinResume: "Pin to bar",
+      pinResumeHint: "Show the switch on the bar without turning on auto-resume.",
+      autoResumeError: "Resume needs attention",
       autoResumeMessage: "Resume message",
       autoResumeTimeout: "Resume request timed out; retry pending",
       autoResumeUnconfirmed: "Delivery could not be confirmed. Automatic retries have stopped.",
@@ -263,7 +312,7 @@
       settingsSaveFailed: "Settings could not be saved to disk. Change the option again to retry.",
       autoResumeClientUnavailable: "Codex send channel unavailable; retry pending",
       autoResumeSendFailed: "Resume request failed; retry pending",
-      autoResumeSharedMessage: "Set message for all chats",
+      autoResumeSharedMessage: "Share across chats",
       autoResumeOff: "Off",
       autoResumeOn: "On",
       autoResumeWaitingValue: "Waiting",
@@ -284,23 +333,40 @@
       refreshHint: "Time until the next subscription and API usage refresh. Session data updates from local logs.",
       probabilityHint: "Community estimate of an extra quota reset in the next {hours} hours. This is separate from your scheduled reset and cannot trigger auto-resume.",
       runningHints: Object.freeze({
-        lastOutputSpeed: "Non-reasoning output tokens from the latest call divided by the time since the preceding usage sample, including waits. Updates with each sample, then switches to the final answer’s speed.",
+        lastOutputSpeed: "Non-reasoning output tokens from the main chat’s latest call divided by the time since the preceding usage sample, including waits. Updates with each sample, then switches to the final answer’s speed.",
         firstTokenLatency: "… counts the wait for the first output record. The first assistant message’s start time gives an estimate until Codex confirms the timing at the end of the turn.",
         latencyUpperBound: "The first usage sample gives an upper bound. The actual wait may be shorter. Codex confirms the timing when the turn ends.",
-        turnOutputSpeed: "Output tokens logged so far, including reasoning, divided by elapsed time including tool waits. Tokens arrive in batches. The average updates every second until the final measurement.",
+        turnOutputSpeed: "Main chat output tokens so far, including reasoning, divided by elapsed time including waits for tools and subagents. The average updates every second until the final measurement.",
       }),
       maximum: "Up to {count} items",
       minimalMaximum: "Minimal up to {count}",
       refreshIn: "Refresh in {seconds}",
       resetsAt: "resets {value}",
       metricHints: Object.freeze({
-        currentTaskTokens: "Total input and output tokens across all model calls in this chat. Input includes cached tokens and context sent again on later calls.",
-        lastTurnTokens: "Total input and output tokens across all model calls in the previous turn. The value stays visible while the next answer is in progress.",
-        cacheHitRate: "Share of input tokens served from cache across the entire chat. Output tokens are excluded.",
-        lastTurnCacheHitRate: "Cached input tokens divided by all input tokens across the model calls in the previous turn.",
-        lastOutputSpeed: "Output tokens from the last model call of the previous turn, excluding reasoning, divided by the final answer’s output time. No estimate below 1 second.",
+        currentTaskTokens: "Input and output tokens in this chat and all its subagents, including cached input and repeated context.",
+        subagentCount: "Distinct subagents spawned by this chat, including nested agents. Ordinary forks are excluded.",
+        subagentTokens: "Tokens used by all subagents, excluding inherited history.",
+        mainThreadTokens: "Input and output tokens in the main chat alone. Select to show this value in the bar.",
+        partialTokens: "+ marks a partial total. -- means no usage recorded yet.",
+        lastTurnTokens: "Tokens used for the last completed answer. Only subagent usage linked to that turn is included.",
+        cacheHitRate: "The main chat’s cumulative cache hit rate. Excludes subagents.",
+        lastTurnCacheHitRate: "The cache hit rate for the main chat’s last completed turn. Excludes subagents.",
+        mainLastTurnTokens: "Input and output tokens in the main chat’s last completed turn, excluding subagents.",
+        subagentLastTurnTokens: "Subagent usage attributed to the last completed turn. An em dash means no subagent usage.",
+        combinedCacheHitRate: "Cumulative cache hit rate across the main chat and subagents.",
+        subagentCacheHitRate: "Cached input tokens divided by total input tokens across all subagents.",
+        combinedLastTurnCacheHitRate: "Combined cache hit rate for the last completed turn.",
+        subagentLastTurnCacheHitRate: "Subagent cache hit rate for the last completed turn.",
+        combinedTurnOutputSpeed: "All attributed output tokens including reasoning divided by the full turn duration.",
+        subagentTurnOutputSpeed: "Subagent output tokens including reasoning divided by the full main turn duration, including waits.",
+        creditsBalance: "Available Credits in the official primary pool. Zero is a valid reading. Missing balances show --.",
+        todayCredits: "Estimated drop in the account balance since before the first usage today, in local time. Missing baselines, top-ups and conflicting readings show --.",
+        sessionCredits: "Estimated from a balance within five minutes before first usage and a final reading. Each drop must match this chat. Overlaps, missing data or chats spanning days show --. Other devices may affect estimates.",
+        cacheFormula: "The combined rate divides cached input tokens by all input tokens across the main chat and its subagents.",
+        cacheMissing: "Some cache or turn records are missing. Unavailable rates appear as --.",
+        lastOutputSpeed: "Output tokens from the main chat’s last call of the previous turn, excluding reasoning, divided by the final answer’s output time. No estimate below 1 second.",
         firstTokenLatency: "Time to the first token recorded by Codex for the previous turn. A progress update may arrive before the final answer.",
-        turnOutputSpeed: "All output tokens in the previous turn, including reasoning, divided by the full turn duration, including time spent waiting for tools.",
+        turnOutputSpeed: "Main chat output tokens in the previous turn, including reasoning, divided by the full turn duration. Includes time waiting for tools and subagents. Excludes subagent output.",
         contextCompactions: "How often Codex automatically condensed the chat history to free context space, based on the window number in local logs.",
         executionTime: "Time spent running turns in this chat, including tool waits. Idle gaps between turns are excluded. + indicates incomplete records.",
         estimatedDuration: "This duration includes estimates.",
@@ -333,8 +399,14 @@
         freeResetCount: "Free resets", freeResetExpiresAt: "Reset expires",
         currentStreakDays: "Current streak", longestStreakDays: "Longest streak",
         todayTokens: "Tokens today", last7DaysTokens: "Tokens in last 7 days", lifetimeTokens: "Lifetime tokens", executionTime: "Total execution time", autoResume: "Resume after reset", currentTaskTokens: "Current session tokens",
+        subagentCount: "Subagents", subagentTokens: "Subagent tokens", mainThreadTokens: "Main chat tokens",
         lastTurnTokens: "Last answer tokens", cacheHitRate: "Total cache hit rate", lastTurnCacheHitRate: "Last answer cache hit rate", contextCompactions: "Automatic context compactions", balance: "Balance", usedQuota: "Total quota used",
-        lastOutputSpeed: "Output speed", firstTokenLatency: "Time to first token", turnOutputSpeed: "Turn average speed",
+        lastOutputSpeed: "Answer text speed", firstTokenLatency: "Time to first token", turnOutputSpeed: "Output speed",
+        mainLastTurnTokens: "Main last turn tokens", subagentLastTurnTokens: "Subagent last turn tokens",
+        combinedCacheHitRate: "Combined cache hit rate", subagentCacheHitRate: "Subagent cache hit rate",
+        combinedLastTurnCacheHitRate: "Combined last turn hit rate", subagentLastTurnCacheHitRate: "Subagent last turn hit rate",
+        combinedTurnOutputSpeed: "Combined output speed", subagentTurnOutputSpeed: "Subagent output speed",
+        creditsBalance: "Credits remaining", todayCredits: "Credits used today", sessionCredits: "Credits used in chat",
         totalTokens: "Total tokens", lastQuota: "Last quota cost", lastModel: "Last response model",
         lastRequestAt: "Last request", lastLatency: "Last latency", usedAmount: "Amount used",
         quotaLimit: "Limit", expiresAt: "Expires", requestStatus: "Request status",
@@ -343,8 +415,14 @@
       compact: Object.freeze({
         primaryRemaining: "5h", secondaryRemaining: "7d", primaryReset: "Reset", todayTokens: "Today", last7DaysTokens: "7d tokens",
         freeResetCount: "Free", freeResetExpiresAt: "Expires", currentStreakDays: "Streak", longestStreakDays: "Longest",
+        subagentCount: "Agents", subagentTokens: "Subagents", mainThreadTokens: "Main chat",
         lifetimeTokens: "Total", executionTime: "Time", autoResume: "Resume", currentTaskTokens: "Session", lastTurnTokens: "Answer", cacheHitRate: "Total cache", lastTurnCacheHitRate: "Last cache", contextCompactions: "Compactions", balance: "Balance",
-        lastOutputSpeed: "Speed", firstTokenLatency: "TTFT", turnOutputSpeed: "Avg",
+        lastOutputSpeed: "Text", firstTokenLatency: "TTFT", turnOutputSpeed: "Output",
+        mainLastTurnTokens: "Main last", subagentLastTurnTokens: "Sub last",
+        combinedCacheHitRate: "All hits", subagentCacheHitRate: "Sub hits",
+        combinedLastTurnCacheHitRate: "All last hits", subagentLastTurnCacheHitRate: "Sub last hits",
+        combinedTurnOutputSpeed: "All output", subagentTurnOutputSpeed: "Sub output",
+        creditsBalance: "Cr left", todayCredits: "Cr today", sessionCredits: "Cr chat",
         usedQuota: "Used", totalTokens: "Total", lastQuota: "Cost", lastModel: "Model",
         lastRequestAt: "Request", lastLatency: "Latency", usedAmount: "Used", quotaLimit: "Limit",
         expiresAt: "Expires", requestStatus: "Status",
@@ -359,8 +437,50 @@
     const dictionary = messages[locale];
     const t = (key, variables) => interpolate(dictionary[key] ?? messages.zh[key] ?? key, variables);
     t.metric = (id, fallback = id) => dictionary.metrics[id] ?? messages.zh.metrics[id] ?? fallback;
-    t.metricHint = (id, accountType, metric = {}) => {
+    t.comparison = dictionary.comparison;
+    t.compareLabels = dictionary.compareLabels;
+    t.metricHint = (id, accountType, metric = {}, speeds) => {
       if (accountType === "session") {
+        if (speeds && metric.speedBreakdown) {
+          const { agentCount, peakConcurrency } = metric.speedBreakdown;
+          return [
+            (metric.running && dictionary.runningHints[id]) || dictionary.metricHints[id],
+            t("speedScopes"),
+            ...Object.entries(t.comparison).map(([scope, name]) => name + " · " + speeds[scope] + (speeds[scope] === "--" ? "" : " tok/s")),
+            t("concurrency", { count: agentCount ?? "--", peak: peakConcurrency ?? "--" }),
+          ].join("\n");
+        }
+        if (metric.cacheBreakdown) {
+          const { hasSubagents, subagentRate, combinedRate, incomplete } = metric.cacheBreakdown;
+          const rate = value => Number.isFinite(value) ? Number(value.toFixed(1)) + "%" : "--";
+          const child = hasSubagents ? rate(subagentRate) : locale === "en" ? "No usage" : "无用量";
+          const lines = [
+            dictionary.metricHints[id],
+            dictionary.compact.mainThreadTokens + " · " + (metric.value || "--"),
+            (locale === "en" ? "Subagents" : "子 Agent") + " · " + child,
+            (locale === "en" ? "Combined" : "综合") + " · " + rate(combinedRate),
+            dictionary.metricHints.cacheFormula,
+          ];
+          if (incomplete) lines.push(dictionary.metricHints.cacheMissing);
+          return lines.join("\n");
+        }
+        if (["currentTaskTokens", "lastTurnTokens", "mainThreadTokens", "subagentTokens", "mainLastTurnTokens", "subagentLastTurnTokens"].includes(id)) {
+          const count = (value, partial = false) => value == null ? "--" : value.toLocaleString("en-US") + (partial ? "+" : "");
+          const lines = [dictionary.metricHints[id]];
+          if (metric.incomplete) lines.push(dictionary.metricHints.partialTokens);
+          if (metric.exactTokens != null || metric.incomplete) {
+            lines.push(count(metric.exactTokens, metric.incomplete) + (locale === "en" ? " tokens" : " Token"));
+          }
+          if ((id === "currentTaskTokens" || id === "lastTurnTokens") && (metric.agents?.length || metric.incomplete)) {
+            const partialAgents = (metric.incomplete && metric.mainTokens != null) || metric.agents?.some(agent => agent.tokens == null);
+            lines.push(dictionary.compact.mainThreadTokens + " · " + count(metric.mainTokens));
+            lines.push((locale === "en" ? "Subagents" : "子 Agent 合计") + " · " + count(metric.subagentTokens, partialAgents));
+          }
+          for (const [index, agent] of (metric.agents || []).entries()) {
+            lines.push(`${index + 1}. ${agent.name || "Agent"} · ${count(agent.tokens)}`);
+          }
+          return lines.join("\n");
+        }
         if (id === "executionTime" && (metric.estimated || metric.running)) {
           return `${dictionary.metricHints.executionTime} ${dictionary.metricHints.estimatedDuration}`;
         }

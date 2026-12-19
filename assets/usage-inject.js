@@ -14,12 +14,16 @@
   const { findPlacement, configurePosition, clearPlacement } = modules.placement;
   const SESSION_METRIC_FALLBACKS = [
     { id: "currentTaskTokens", label: "当前会话累计 Token", display: "会话 --", value: "--", defaultVisible: true },
+    { id: "mainThreadTokens", optional: true },
+    { id: "subagentCount", optional: true },
+    { id: "subagentTokens", optional: true },
+    { id: "sessionCredits", optional: true },
     { id: "lastTurnTokens", label: "上次回答消耗 Token", display: "上次回答 --", value: "--", defaultVisible: false },
     { id: "cacheHitRate", label: "总缓存命中率", display: "总缓存 --", value: "--", defaultVisible: false },
     { id: "lastTurnCacheHitRate", label: "上次回答缓存命中率", display: "上次缓存 --", value: "--", defaultVisible: false },
-    { id: "lastOutputSpeed", label: "输出速度", display: "速度 --", value: "--", defaultVisible: false },
+    { id: "lastOutputSpeed", label: "正文输出速度", display: "正文 --", value: "--", defaultVisible: false },
     { id: "firstTokenLatency", label: "首字延迟", display: "首字 --", value: "--", defaultVisible: false },
-    { id: "turnOutputSpeed", label: "综合速度", display: "均速 --", value: "--", defaultVisible: false },
+    { id: "turnOutputSpeed", label: "输出速度", display: "输出 --", value: "--", defaultVisible: false },
     { id: "contextCompactions", label: "自动压缩上下文次数", display: "压缩 --", value: "--", defaultVisible: false },
     { id: "executionTime", label: "执行总耗时", display: "耗时 --", value: "--", durationMs: null, defaultVisible: false },
     { id: "autoResume", label: "额度恢复续跑", display: "续跑 --", value: "--", defaultVisible: false },
@@ -83,8 +87,32 @@
 
   const setText = (node, value) => {
     const text = String(value ?? "");
-    if (node && node.textContent !== text) node.textContent = text;
+    if (!node || node.textContent === text) return;
+    if (node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE) node.firstChild.data = text;
+    else node.textContent = text;
   };
+  // Chromium restarts a native tooltip when its title changes. Hold just the
+  // hovered metric's titles, never the displayed numbers or accessible labels.
+  const heldTitles = new WeakMap();
+  const hoverItem = ".usage-summary-item, .usage-detail-row";
+  const setMetricTitle = (node, text) => {
+    const pending = heldTitles.get(node.closest(hoverItem));
+    if (pending) pending.set(node, text);
+    else if (node.title !== text) node.title = text;
+  };
+  function trackMetricHover(event) {
+    if (event.pointerType === "touch") return;
+    const item = event.target.closest?.(hoverItem);
+    if (!item || (event.relatedTarget instanceof Node && item.contains(event.relatedTarget))) return;
+    if (event.type === "pointerover") {
+      if (!heldTitles.has(item)) heldTitles.set(item, new Map());
+      return;
+    }
+    const pending = heldTitles.get(item);
+    if (!pending) return;
+    heldTitles.delete(item);
+    for (const [node, title] of pending) if (node.title !== title) node.title = title;
+  }
   const finiteNumber = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
   const normalizeAutoResumeMessage = (value) => {
     if (typeof value !== "string") return AUTO_RESUME_DEFAULT_MESSAGE;
@@ -94,6 +122,8 @@
       : AUTO_RESUME_DEFAULT_MESSAGE;
   };
   const validStatus = (value) => ["loading", "ready", "stale", "unavailable", "error", "rate-limited"].includes(value) ? value : "unavailable";
+  const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const cachePercent = value => Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
   const normalizeMetric = (item) => {
     if (!item || typeof item !== "object" || typeof item.id !== "string") return null;
     const id = item.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
@@ -108,6 +138,27 @@
       durationMs: finiteNumber(item.durationMs) && Number(item.durationMs) >= 0 ? Number(item.durationMs) : null,
       estimated: item.estimated === true,
       incomplete: item.incomplete === true,
+      exactTokens: tokenCount(item.exactTokens),
+      mainTokens: tokenCount(item.mainTokens),
+      subagentTokens: tokenCount(item.subagentTokens),
+      speedBreakdown: id === "turnOutputSpeed" && item.speedBreakdown ? {
+        durationMs: tokenCount(item.speedBreakdown.durationMs),
+        subagentOutputTokens: tokenCount(item.speedBreakdown.subagentOutputTokens),
+        combinedOutputTokens: tokenCount(item.speedBreakdown.combinedOutputTokens),
+        agentCount: tokenCount(item.speedBreakdown.agentCount),
+        peakConcurrency: tokenCount(item.speedBreakdown.peakConcurrency),
+        incomplete: item.speedBreakdown.incomplete === true,
+      } : null,
+      cacheBreakdown: (id === "cacheHitRate" || id === "lastTurnCacheHitRate") && item.cacheBreakdown ? {
+        hasSubagents: item.cacheBreakdown.hasSubagents === true,
+        subagentRate: cachePercent(item.cacheBreakdown.subagentRate),
+        combinedRate: cachePercent(item.cacheBreakdown.combinedRate),
+        incomplete: item.cacheBreakdown.incomplete === true,
+      } : null,
+      agents: ["currentTaskTokens", "lastTurnTokens", "subagentTokens"].includes(id) && Array.isArray(item.agents) ? item.agents.map(agent => ({
+        name: typeof agent?.name === "string" ? agent.name.slice(0, 48) : "",
+        tokens: tokenCount(agent?.tokens),
+      })) : null,
       running: item.running === true,
       waiting: item.waiting === true,
       upperBound: item.upperBound === true || String(item.value).startsWith("≤"),
@@ -285,6 +336,12 @@
       message: normalizeAutoResumeMessage(settings.autoResumeSharedMessage ? settings.autoResumeMessage : config?.message ?? settings.autoResumeMessage),
     };
   };
+  const migrateMetricId = (source, id) => {
+    if (id === "dayTokens") return "todayTokens";
+    if (source === "session" && id === "taskTotalTokens") return "currentTaskTokens";
+    if ((source === "session" || source === "official") && id === "currentStatus") return "executionTime";
+    return id;
+  };
   const loadSettings = () => {
     try {
       const persisted = window[PERSISTED_SETTINGS_KEY];
@@ -294,9 +351,12 @@
       const metrics = value?.metrics && typeof value.metrics === "object" ? value.metrics : {};
       const hasSettings = Boolean(value && typeof value === "object" && !Array.isArray(value));
       return {
-        metrics: Object.fromEntries(Object.entries(metrics).filter(([id]) => id !== "quota-token").map(([id, ids]) => [id, Array.isArray(ids) ? [...new Set(ids.map((item) => item === "dayTokens" ? "todayTokens" : ["session", "official"].includes(id) && item === "currentStatus" ? "executionTime" : item).filter((item) => typeof item === "string"))].slice(0, 12) : []])),
+        metrics: Object.fromEntries(Object.entries(metrics).filter(([id]) => id !== "quota-token").map(([id, ids]) => [
+          id, Array.isArray(ids) ? [...new Set(ids.filter(item => typeof item === "string").map(item => migrateMetricId(id, item)))].slice(0, MAX_MINIMAL_SELECTED_METRICS) : [],
+        ])),
         metricOrder: Array.isArray(value?.metricOrder)
-          ? [...new Set(value.metricOrder.filter((item) => typeof item === "string" && item.includes(":") && !item.startsWith("quota-token:")).map((key) => key.replace(/^(session|official):currentStatus$/, "$1:executionTime")))].slice(0, 64)
+          ? [...new Set(value.metricOrder.filter(item => typeof item === "string" && item.includes(":") && !item.startsWith("quota-token:"))
+            .map(key => key.replace(/^([^:]+):([^:]+)$/, (_, source, id) => source + ":" + migrateMetricId(source, id))))].slice(0, 64)
           : [],
         apiKeyMetricsVersion: Number(value?.apiKeyMetricsVersion) || 0,
         officialMetricsVersion: Number(value?.officialMetricsVersion) || 0,
@@ -312,9 +372,7 @@
           ? (Object.prototype.hasOwnProperty.call(value, "showApiColumns") ? Boolean(value.showApiColumns) : true)
           : false,
         showHourlyActivity: value?.showHourlyActivity !== false,
-        showResetForecast: Object.prototype.hasOwnProperty.call(value || {}, "showResetForecast")
-          ? Boolean(value.showResetForecast)
-          : true,
+        showUsageDashboard: value?.showUsageDashboard !== false,
         autoResumeMessage: normalizeAutoResumeMessage(value?.autoResumeMessage),
         autoResumeSharedMessage: value?.autoResumeSharedMessage === true,
       };
@@ -323,8 +381,8 @@
         metrics: {}, metricOrder: [], apiKeyMetricsVersion: 0, officialMetricsVersion: 0, unifiedMetricsVersion: 0,
         minimalMode: false, countdownVisualization: false, refreshEvery30Seconds: false, englishUi: false, updateNotifications: false, autoResume: false,
         showApiColumns: false,
-        showResetForecast: true,
         showHourlyActivity: true,
+        showUsageDashboard: true,
         autoResumeThreads: {},
         autoResumeMessage: AUTO_RESUME_DEFAULT_MESSAGE,
         autoResumeSharedMessage: false,
@@ -346,6 +404,11 @@
       host.shadowRoot.querySelector(".usage-popover").hidden = false;
     }
   };
+  const syncDashboard = (enabled) => {
+    const dashboard = window.__CODEX_USAGE_DASHBOARD__;
+    if (!enabled) dashboard?.dispose?.();
+    else if (!dashboard) modules.dashboard?.mount();
+  };
   const saveSettings = (value, edit = null) => {
     if (edit?.threadId && Object.keys(value.autoResumeThreads).length > 128) {
       const removable = Object.keys(value.autoResumeThreads).find(id => id !== edit.threadId &&
@@ -363,6 +426,7 @@
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(value));
       localStorage.removeItem(PREVIOUS_SETTINGS_KEY);
     } catch {}
+    if (applyingSettings || edit?.key === "showUsageDashboard") syncDashboard(value.showUsageDashboard);
     if (!applyingSettings && edit && typeof window[SETTINGS_BINDING] === "function") {
       window[SETTINGS_BINDING](JSON.stringify({ ...value, edit: { ...edit, writer: settingsWriter, seq: ++settingsSequence } }));
     }
@@ -370,6 +434,11 @@
   };
   const selectedMetrics = (source, settings) => {
     const available = new Map(source.metrics.map((item) => [item.id, item]));
+    // A chat with no children has the same total for either selection.
+    if (source.id === "session" && !available.has("mainThreadTokens") && available.has("currentTaskTokens")
+      && !settings.metrics.session?.includes("currentTaskTokens")) {
+      available.set("mainThreadTokens", { ...available.get("currentTaskTokens"), id: "mainThreadTokens" });
+    }
     const hasSavedSelection = Object.prototype.hasOwnProperty.call(settings.metrics, source.id);
     let ids = hasSavedSelection && Array.isArray(settings.metrics[source.id])
       ? settings.metrics[source.id].filter((id) => available.has(id))
@@ -492,21 +561,50 @@
         : value;
       rows.push({ id, label, display: `${compactLabel} ${displayValue}`, value: displayValue, defaultVisible: false });
     }
-    for (const id of ["currentStreakDays", "longestStreakDays"]) {
+    for (const id of ["creditsBalance", "todayCredits", "currentStreakDays", "longestStreakDays"]) {
       if (metricById.has(id)) rows.push(metricById.get(id));
     }
     return rows;
   };
+  // Pin IDs stay stable when moving between the single-chat view and the table.
+  // Columns are combined, main and subagents, in that order.
+  const comparisonRows = {
+    currentTaskTokens: ["currentTaskTokens", "mainThreadTokens", "subagentTokens"],
+    lastTurnTokens: ["lastTurnTokens", "mainLastTurnTokens", "subagentLastTurnTokens"],
+    cacheHitRate: ["combinedCacheHitRate", "cacheHitRate", "subagentCacheHitRate"],
+    lastTurnCacheHitRate: ["combinedLastTurnCacheHitRate", "lastTurnCacheHitRate", "subagentLastTurnCacheHitRate"],
+    turnOutputSpeed: ["combinedTurnOutputSpeed", "turnOutputSpeed", "subagentTurnOutputSpeed"],
+  };
   const sessionMetrics = (source) => {
     const metricById = new Map(source.metrics.map((item) => [item.id, item]));
-    return SESSION_METRIC_FALLBACKS.map((fallback) => {
-      const metric = metricById.get(fallback.id) || fallback;
-      return {
-        ...metric,
-        defaultVisible: metric.defaultVisible ?? fallback.defaultVisible,
-      };
-    });
+    const metrics = SESSION_METRIC_FALLBACKS.map(fallback =>
+      metricById.get(fallback.id) || (fallback.optional ? null : fallback)).filter(Boolean);
+    if (!metricById.has("mainThreadTokens") || !metricById.has("subagentTokens")) return metrics;
+    const last = metricById.get("lastTurnTokens") || {};
+    const sub = last.subagentTokens;
+    const noChildren = !last.agents?.length && sub === 0 && !last.incomplete;
+    const partial = last.incomplete && sub != null && (last.mainTokens != null || last.agents?.some(a => a.tokens == null));
+    metrics.push(
+      { id: "mainLastTurnTokens", exactTokens: last.mainTokens, value: "--" },
+      { id: "subagentLastTurnTokens", exactTokens: noChildren ? null : sub, value: noChildren ? "—" : "--",
+        incomplete: partial, agents: last.agents },
+    );
+    const rate = n => n == null ? "--" : Number(n.toFixed(1)) + "%";
+    for (const id of ["cacheHitRate", "lastTurnCacheHitRate"]) {
+      const origin = metricById.get(id);
+      const data = origin?.cacheBreakdown;
+      metrics.push(
+        { id: comparisonRows[id][0], origin, value: rate(data?.combinedRate) },
+        { id: comparisonRows[id][2], origin, value: data && !data.hasSubagents && !data.incomplete ? "—" : rate(data?.subagentRate) },
+      );
+    }
+    const origin = metricById.get("turnOutputSpeed") || { id: "turnOutputSpeed" };
+    metrics.push({ id: "combinedTurnOutputSpeed", origin, speedScope: "combined" },
+      { id: "subagentTurnOutputSpeed", origin, speedScope: "agents" });
+    return metrics;
   };
+  const otherTotal = id => id === "currentTaskTokens" ? "mainThreadTokens"
+    : id === "mainThreadTokens" ? "currentTaskTokens" : null;
   const selectableSource = (source) => ({
     ...source,
     metrics: source.accountType === "forecast" ? source.metrics
@@ -655,7 +753,8 @@
     :host([data-wrapped-columns="true"]) .usage-column { padding-inline: 5px; }
     .usage-column { box-sizing: border-box; display: flex; flex-direction: column; width: 100%; min-width: 0; padding: 0 11px; }
     .usage-column:first-child { padding-left: 0; }
-    .usage-column:last-child { padding-right: 0; }
+    .usage-column:last-of-type { padding-right: 0; }
+    .usage-column[data-source="reset-forecast"] { padding-inline: 5px; }
     .usage-column-title {
       display: flex;
       align-items: center;
@@ -752,9 +851,9 @@
     .usage-config-submit:disabled { cursor: wait; opacity: .55; }
     .usage-config-trigger:active, .usage-config-reveal:active, .usage-config-submit:active { opacity: .72; }
     .usage-status { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #a1a1aa; }
-    .usage-column[data-status="ready"] .usage-status { background: #22c55e; }
-    .usage-column[data-status="loading"] .usage-status { background: #facc15; }
-    .usage-column[data-status="stale"] .usage-status { background: #fb3f4f; }
+    .usage-column[data-status="ready"] > .usage-column-title .usage-status { background: #22c55e; }
+    .usage-column[data-status="loading"] > .usage-column-title .usage-status { background: #facc15; }
+    .usage-column[data-status="stale"] > .usage-column-title .usage-status { background: #fb3f4f; }
     .usage-column-rows { display: grid; }
     .usage-detail-row {
       display: grid;
@@ -796,6 +895,42 @@
     .usage-detail-label { min-width: 0; color: inherit; font-weight: 650; }
     .usage-detail-value { max-width: 138px; overflow: hidden; color: inherit; font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .usage-detail-reset { font-weight: 500; opacity: .58; }
+    .usage-comparison {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+      margin: 2px 0 6px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+    }
+    .usage-comparison th, .usage-comparison td { padding: 0; height: 26px; text-align: center; vertical-align: middle; }
+    .usage-comparison th:first-child { width: 24%; text-align: left; }
+    /* Match the 11px checkbox and 2px gap so headings sit over the numbers. */
+    .usage-comparison thead th:not(:first-child) { padding-left: 13px; }
+    .usage-comparison:lang(en) thead th { font-size: 10px; letter-spacing: -.25px; }
+    .usage-comparison th { white-space: nowrap; font-weight: 550; }
+    .usage-comparison thead { color: color-mix(in srgb, currentColor 74%, transparent); }
+    .usage-comparison thead th { border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
+    .usage-comparison tbody tr:hover { background: color-mix(in srgb, currentColor 4%, transparent); }
+    .usage-comparison .usage-detail-row { display: block; min-height: 0; }
+    .usage-comparison .usage-detail-select {
+      display: grid;
+      grid-template-columns: 11px minmax(0, 1fr);
+      min-height: 24px;
+      max-width: 56px;
+      margin-inline: auto;
+      gap: 2px;
+      border-radius: 3px;
+    }
+    .usage-comparison .usage-detail-select:has(input:disabled) { opacity: 1; }
+    .usage-comparison th small { display: block; line-height: 1; opacity: .72; font-weight: 500; }
+    .usage-comparison tbody tr:last-child th { padding-block: 3px 5px; }
+    .usage-comparison input:disabled { opacity: .45; }
+    .usage-comparison .usage-detail-select input { width: 11px; height: 11px; flex-basis: 11px; }
+    .usage-comparison .usage-detail-select input:checked { background: #147f69; color: white; border-color: #147f69; }
+    .usage-comparison .usage-detail-value { min-width: 0; text-align: center; font-weight: 600; white-space: nowrap; }
+    .usage-comparison .usage-detail-value[data-long] { font-size: 10px; letter-spacing: -.2px; }
     :host([data-wrapped-columns="true"]) .usage-column-heading,
     :host([data-wrapped-columns="true"]) .usage-detail-value { white-space:normal; overflow-wrap:anywhere; }
     .usage-reset-method { margin-top: 6px; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -805,7 +940,33 @@
       padding-top: 6px;
       border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
     }
-    .usage-tibo-activity-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0; }
+    .usage-column > .usage-tibo-activity {
+      position: relative;
+      flex: 1;
+      contain: size;
+      min-height: 106px;
+    }
+    .usage-tibo-activity-head, .usage-tibo-footer { display: flex; align-items: center; justify-content: space-between; gap: 3px; min-width: 0; }
+    .usage-tibo-footer { min-height: 15px; padding-top: 3px; }
+    .usage-tibo-toggle { flex: none; padding: 0; border: none; color: inherit; background: transparent; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; }
+    .usage-tibo-toggle:hover { text-decoration: underline; }
+    .usage-tibo-activity-text[data-folded] {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: var(--usage-tibo-lines);
+      overflow: hidden;
+    }
+    .usage-columns > .usage-tibo-activity { grid-column: 1 / -1; margin-top: 0; }
+    .usage-columns > .usage-tibo-activity .usage-tibo-activity-text {
+      max-height: 10lh;
+      column-count: 1;
+      column-fill: auto;
+      column-gap: 0;
+      overflow: hidden;
+    }
+    .usage-tibo-pages { display: flex; gap: 6px; align-items: center; margin-left: auto; font-size: 10px; }
+    .usage-tibo-pages button { background: transparent; color: inherit; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 4px; cursor: pointer; }
+    .usage-tibo-pages button:disabled { opacity: .35; cursor: default; }
     .usage-tibo-activity-label { min-width: 0; overflow: hidden; font-size: 10px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
     .usage-tibo-activity-link { flex: 0 0 auto; color: inherit; font-size: 9px; font-weight: 600; opacity: .62; text-underline-offset: 2px; }
     .usage-tibo-activity-text {
@@ -817,7 +978,7 @@
       opacity: .78;
       overflow-wrap: anywhere;
     }
-    .usage-tibo-activity-time { display: block; margin-top: 3px; overflow: hidden; font-size: 9px; opacity: .5; text-overflow: ellipsis; white-space: nowrap; }
+    .usage-tibo-activity-time { display: block; overflow: hidden; font-size: 9px; opacity: .5; text-overflow: ellipsis; white-space: nowrap; }
     .usage-column-brand {
       display: flex;
       flex-direction: column;
@@ -870,9 +1031,10 @@
       cursor: pointer;
     }
     .usage-mode-toggle > span:first-child {
-      overflow: hidden;
       text-align: right;
-      text-overflow: ellipsis;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.15;
     }
     .usage-mode-toggle input,
     .usage-inline-toggle input {
@@ -912,10 +1074,19 @@
     .usage-inline-toggle input:focus-visible + .usage-toggle-track { outline: 2px solid color-mix(in srgb, #86efac 60%, transparent); outline-offset: 1px; }
     .usage-inline-toggle { position: relative; display: block; width: 24px; height: 14px; cursor: pointer; }
     .usage-inline-toggle .usage-toggle-track { display: block; }
-    .usage-auto-resume-field { display: grid; gap: 3px; min-width: 0; padding: 0 0 5px 19px; }
-    .usage-auto-resume-error, .usage-auto-resume-note { padding: 3px 0 5px 19px; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
-    .usage-auto-resume-error { color: #b45309; }
-    .usage-inline-toggle.usage-shared-resume { display: flex; width: auto; height: auto; min-height: 14px; gap: 6px; align-items: center; margin-left: 19px; font-size: 10px; justify-content: space-between; }
+    .usage-auto-resume-section {
+      --resume-indent: 19px;
+      min-width: 0;
+      margin: 8px 0 0;
+      padding: 2px 7px 7px;
+      border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+      border-radius: 8px;
+      background: color-mix(in srgb, currentColor 2.5%, transparent);
+    }
+    .usage-auto-resume-field { display: grid; gap: 3px; min-width: 0; padding: 0 0 5px var(--resume-indent); }
+    .usage-auto-resume-error, .usage-auto-resume-note { padding: 3px 0 5px var(--resume-indent); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+    .usage-auto-resume-error { color: light-dark(#b45309, #fbbf24); }
+    .usage-inline-toggle.usage-shared-resume { display: flex; width: auto; height: auto; min-height: 14px; gap: 6px; align-items: center; margin-left: var(--resume-indent); font-size: 10px; justify-content: space-between; }
     .usage-shared-resume > span:first-child { white-space: normal; }
     .usage-auto-resume-label { font-size: 9px; font-weight: 650; line-height: 1.2; opacity: .72; }
     .usage-auto-resume-message {
@@ -963,6 +1134,7 @@
       .usage-column { padding-inline: 6px; }
       .usage-detail-row { gap: 4px; }
       .usage-detail-select { gap: 4px; }
+      .usage-auto-resume-section { --resume-indent: 17px; }
       .usage-detail-value { max-width: 116px; }
       .usage-brand-product { font-size: 10px; }
       .usage-brand-credit { font-size: 8px; }
@@ -1013,6 +1185,15 @@
     ? minimalSummaryDisplay(metric)
     : density === "normal" ? metric?.display : compactSummaryDisplay(metric);
   const timedSessionIds = new Set(["executionTime", "firstTokenLatency", "turnOutputSpeed", "lastOutputSpeed"]);
+  const sinceSample = (metric, now) => metric.running && metric.sampledAt ? Math.max(0, now - Date.parse(metric.sampledAt)) : 0;
+  const turnSpeeds = (metric, value, now) => {
+    const main = value.replace(/\s*tok\/s$/, "");
+    const parts = metric.speedBreakdown;
+    if (!parts) return { combined: main, main, agents: main === "--" ? "--" : "—" };
+    const ms = parts.durationMs > 0 ? parts.durationMs + Math.min(sinceSample(metric, now), 60000) : 0;
+    const rate = tokens => ms && tokens != null ? (tokens * 1000 / ms).toFixed(1) : "--";
+    return { combined: rate(parts.combinedOutputTokens), main, agents: rate(parts.subagentOutputTokens) };
+  };
   const timedSessionValue = (metric, t, now = Date.now()) => {
     // Only the wait clock and turn average can change between usage snapshots.
     // Never extrapolate the token count or the most recent model call's speed.
@@ -1022,8 +1203,7 @@
       return String(metric.value || "--").replace(/^[≈=≤]\s*/, "");
     }
     if (!finiteNumber(metric.durationMs)) return "--";
-    const sampledAt = Date.parse(metric.sampledAt);
-    const elapsed = metric.running && Number.isFinite(sampledAt) ? Math.max(0, now - sampledAt) : 0;
+    const elapsed = sinceSample(metric, now);
     // Stop extrapolating if the local data feed disappears. A later snapshot
     // reconciles this estimate; never turn a disconnected monitor into a clock.
     const elapsedMs = Number(metric.durationMs) + Math.min(elapsed, 60000);
@@ -1038,6 +1218,57 @@
     const duration = hours ? `${hours}${units[0]}${pad(minutes)}${units[1]}${pad(rest)}${units[2]}`
       : minutes ? `${minutes}${units[1]}${pad(rest)}${units[2]}` : `${rest}${units[2]}`;
     return `${duration}${metric.incomplete || elapsed > 60000 ? "+" : ""}`;
+  };
+
+  const speedText = speed => speed === "--" || speed === "—" ? speed : `${speed} tok/s`;
+  const setComparisonValue = (node, value) => {
+    setText(node, value);
+    node.toggleAttribute("data-long", value.length > 5);
+  };
+  const createComparison = (rows, t) => {
+    const table = document.createElement("table");
+    table.className = "usage-comparison";
+    table.lang = t.language;
+    table.setAttribute("aria-label", t("session"));
+    const head = document.createElement("thead");
+    const titles = document.createElement("tr");
+    const header = (text, scope) => {
+      const th = document.createElement("th");
+      th.scope = scope;
+      th.textContent = text;
+      return th;
+    };
+    titles.append(header(t("metricHeading"), "col"));
+    for (const name of Object.values(t.comparison)) titles.append(header(name, "col"));
+    head.append(titles);
+    const body = document.createElement("tbody");
+    for (const [id, pins] of Object.entries(comparisonRows)) {
+      const tr = document.createElement("tr");
+      tr.dataset.metricId = id;
+      const heading = header(t.compareLabels[id], "row");
+      if (id === "turnOutputSpeed") {
+        const units = document.createElement("small");
+        units.textContent = "tok/s";
+        heading.append(units);
+      }
+      tr.append(heading);
+      for (const pin of pins) {
+        const cell = document.createElement("td");
+        const line = rows.get(pin);
+        rows.delete(pin);
+        const label = line.querySelector(".usage-detail-label");
+        line.querySelector("input").setAttribute("aria-label", label.textContent);
+        label.remove();
+        const value = line.querySelector(".usage-detail-value");
+        setComparisonValue(value, value.textContent.replace(/\s*tok\/s$/, ""));
+        line.querySelector("label").append(value);
+        cell.append(line);
+        tr.append(cell);
+      }
+      body.append(tr);
+    }
+    table.append(head, body);
+    return table;
   };
 
   const summaryTooltip = (source, label, value, hint) =>
@@ -1062,29 +1293,38 @@
       count: host.shadowRoot.querySelectorAll('.usage-summary-item[data-metric]').length,
     }));
     const editing = host.shadowRoot.activeElement?.closest(".usage-config-form,.usage-auto-resume-field");
-    for (const id of timedSessionIds) {
-      const metric = usage.sources.session?.metrics.find((item) => item.id === id) || { id };
-      if (!editing && !metric.running && id !== "executionTime") continue;
-      const text = timedSessionValue(metric, t, now);
-      const hint = t.metricHint(id, "session", metric);
+    const updateMetric = (id, text, hint, detailText = text) => {
       const selector = `[data-source="session"][data-metric="${id}"]`;
       const input = host.shadowRoot.querySelector(`input${selector}`);
       const row = input?.closest(".usage-detail-row");
       const detail = row?.querySelector(".usage-detail-value");
-      setText(detail, text);
+      if (detail && detailText !== text) setComparisonValue(detail, detailText);
+      else setText(detail, detailText);
       // While an editor has focus, render() keeps the existing rows mounted.
-      if (row && row.title !== hint) {
-        row.title = hint;
-        detail.title = hint;
-        input.setAttribute("aria-description", hint);
+      if (row) {
+        setMetricTitle(row, hint);
+        setMetricTitle(detail, hint);
+        if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
       }
       const summary = host.shadowRoot.querySelector(`.usage-summary-item${selector}`);
       if (summary) {
         const display = `${t.compact(id)} ${text}`;
         setText(summary, summaryDisplay({ id, value: text, display }, settings.minimalMode, host.dataset.density));
         const title = summaryTooltip(t("session"), t.metric(id), text, hint);
-        if (summary.title !== title) summary.title = title;
+        setMetricTitle(summary, title);
       }
+    };
+    for (const id of timedSessionIds) {
+      const metric = usage.sources.session?.metrics.find((item) => item.id === id) || { id };
+      if (!editing && !metric.running && id !== "executionTime") continue;
+      const text = timedSessionValue(metric, t, now);
+      const speeds = id === "turnOutputSpeed" ? turnSpeeds(metric, text, now) : null;
+      if (speeds && host.shadowRoot.querySelector(".usage-comparison")) {
+        comparisonRows.turnOutputSpeed.forEach((pin, index) => {
+          const speed = speeds[Object.keys(t.comparison)[index]];
+          updateMetric(pin, speedText(speed), t.metricHint(pin, "session", metric, speeds), speed);
+        });
+      } else updateMetric(id, text, t.metricHint(id, "session", metric, speeds));
     }
     const remainingMs = finiteNumber(usage.nextRefreshAt)
       ? Math.max(0, Number(usage.nextRefreshAt) - now)
@@ -1273,7 +1513,130 @@
     return errors;
   };
 
+  const resumeDisplay = (t, enabled, { status, reason }) => {
+    const state = !enabled ? "off" : reason === "desktop-queue-pending" ? "waiting" : reason ? "error" : status;
+    const value = t({
+      off: "autoResumeOff", idle: "autoResumeOn", waiting: "autoResumeWaitingValue",
+      sending: "autoResumeSendingValue", queued: "autoResumeQueuedValue", sent: "autoResumeSentValue",
+      error: "autoResumeError",
+    }[state]);
+    const description = t({
+      off: "autoResumeOff", idle: "autoResumeIdle", waiting: "autoResumeWaiting",
+      sending: "autoResumeSending", queued: "autoResumeQueued", sent: "autoResumeSent",
+      error: "autoResumeError",
+    }[state]);
+    const noteKey = enabled && reason ? ({
+      "desktop-send-timeout": "autoResumeTimeout", "desktop-send-unconfirmed": "autoResumeUnconfirmed",
+      "desktop-queue-pending": "autoResumeQueuePending", "account-unconfirmed": "autoResumeAccountUnconfirmed",
+      "desktop-request-client-unavailable": "autoResumeClientUnavailable",
+      "codex-desktop-unavailable": "autoResumeClientUnavailable",
+    }[reason] || "autoResumeSendFailed") : null;
+    return { state, value, description, note: noteKey ? t(noteKey) : state === "queued" ? description : "" };
+  };
+
+  const createResumeSection = (t, settings, threadId, config, createSelection) => {
+    const section = document.createElement("section");
+    section.className = "usage-auto-resume-section";
+    section.setAttribute("aria-label", t("autoResume"));
+    const toggle = (key, checked) => {
+      const control = document.createElement("label");
+      control.className = "usage-inline-toggle";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.setting = key;
+      input.checked = checked;
+      input.disabled = key === "autoResume" && !threadId;
+      input.setAttribute("aria-label", t(key));
+      const track = document.createElement("span");
+      track.className = "usage-toggle-track";
+      track.setAttribute("aria-hidden", "true");
+      control.append(input, track);
+      return control;
+    };
+    const title = document.createElement("div");
+    title.className = "usage-detail-row";
+    title.title = t("pinResumeHint");
+    const pin = createSelection("session", { id: "autoResume", label: t("autoResume"), hint: title.title });
+    pin.querySelector("input").setAttribute("aria-label", t("pinResume"));
+    title.append(pin, toggle("autoResume", config.enabled));
+    const note = document.createElement("div");
+    note.setAttribute("role", "status");
+    section.append(title, note);
+    const field = document.createElement("label");
+    field.className = "usage-auto-resume-field";
+    field.title = t("autoResumeMessageHint");
+    const fieldLabel = document.createElement("span");
+    fieldLabel.className = "usage-auto-resume-label";
+    fieldLabel.textContent = t("autoResumeMessage");
+    const messageInput = document.createElement("input");
+    messageInput.type = "text";
+    messageInput.className = "usage-auto-resume-message";
+    messageInput.dataset.settingText = "autoResumeMessage";
+    messageInput.maxLength = MAX_AUTO_RESUME_MESSAGE_LENGTH;
+    messageInput.value = config.message;
+    messageInput.disabled = !threadId;
+    messageInput.placeholder = AUTO_RESUME_DEFAULT_MESSAGE;
+    messageInput.autocomplete = "off";
+    messageInput.setAttribute("aria-label", t("autoResumeMessage"));
+    field.append(fieldLabel, messageInput);
+    section.append(field);
+    if (!config.enabled && settings.autoResumeThreads[threadId] && Object.keys(settings.autoResumeThreads).length >= 128) {
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.className = "usage-config-trigger";
+      forget.dataset.forgetResumeThread = threadId;
+      forget.textContent = t("forgetResumeThread");
+      section.append(forget);
+    }
+    const shared = toggle("autoResumeSharedMessage", settings.autoResumeSharedMessage);
+    shared.classList.add("usage-shared-resume");
+    shared.title = t("autoResumeSharedHint");
+    const sharedLabel = document.createElement("span");
+    sharedLabel.textContent = t("autoResumeSharedMessage");
+    shared.prepend(sharedLabel);
+    section.append(shared);
+    return section;
+  };
+
+  // Update the switch and delivery feedback without disturbing the message editor.
+  const updateResumeStatus = (section, t, resume) => {
+    const { state, description, note } = resume;
+    const title = section.firstElementChild;
+    const control = title.querySelector(".usage-inline-toggle");
+    const input = control.querySelector("input");
+    const feedback = title.nextElementSibling;
+    const tooltip = t("autoResume") + " · " + (note || description) + "\n" + t.metricHint("autoResume", "session");
+    if (section.dataset.resumeState === state && control.title === tooltip) return;
+    section.dataset.resumeState = state;
+    input.setAttribute("aria-description", note || description);
+    input.title = control.title = tooltip;
+    feedback.className = note ? state === "error" ? "usage-auto-resume-error" : "usage-auto-resume-note" : "";
+    feedback.hidden = !note;
+    setText(feedback, note);
+  };
+
   const columnSnapshots = new WeakMap();
+  function updateRow({ row, input, value }, metric, t) {
+    const text = metric.value || "--";
+    const hint = metric.hint || "";
+    setMetricTitle(row, hint);
+    if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
+    if (["primaryRemaining", "secondaryRemaining"].includes(metric.id) && Number(metric.resetsAt) > 0) {
+      let reset = value.querySelector(".usage-detail-reset");
+      if (!reset) {
+        reset = document.createElement("span");
+        reset.className = "usage-detail-reset";
+        value.replaceChildren(reset, document.createTextNode(""));
+      }
+      setText(reset, t("resetsAt", { value: formatReset(metric.resetsAt) }));
+      const remaining = ` · ${text}`;
+      if (value.lastChild.data !== remaining) value.lastChild.data = remaining;
+    } else if (row.closest(".usage-comparison")) {
+      setComparisonValue(value, text.replace(/\s*tok\/s$/, ""));
+    } else setText(value, text);
+    setMetricTitle(value, metric.id === "lastModel" && text !== "--"
+      ? `${text}\n${hint}` : hint || metric.detail || value.textContent);
+  }
   const render = (host, value, forceColumns = false, { refresh, threadChanged } = {}) => {
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
@@ -1291,6 +1654,8 @@
     }
     const currentAutoResume = autoResumeForThread(settings, usage.currentThreadId);
     const t = createTranslator(settings.englishUi ? "en" : "zh");
+    const resume = resumeDisplay(t, currentAutoResume.enabled, usage.autoResume);
+    const now = Date.now();
     const apiKeySource = Object.values(usage.sources).find((item) => item.accountType === "api-key")
       || normalizeSource({ id: "api-key", label: "API Key", accountType: "api-key", status: "unavailable", error: "未配置 API key" }, "api-key");
     const sources = [
@@ -1311,21 +1676,21 @@
           : source.accountType === "api-account" ? t("apiAccount")
             : source.accountType === "api-key" ? t("apiKey") : source.label,
         metrics: source.metrics.map((metric) => {
-          const autoResumeValueKey = !currentAutoResume.enabled ? "autoResumeOff" : ({
-            waiting: "autoResumeWaitingValue", sending: "autoResumeSendingValue",
-            queued: "autoResumeQueuedValue", sent: "autoResumeSentValue",
-          }[usage.autoResume.status] || "autoResumeOn");
-          const value = metric.id === "autoResume" ? t(autoResumeValueKey)
-            : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t)
+          const origin = metric.origin || metric;
+          const speeds = origin.id === "turnOutputSpeed" ? turnSpeeds(origin, timedSessionValue(origin, t, now), now) : null;
+          const value = metric.speedScope ? speedText(speeds[metric.speedScope])
+            : metric.id === "autoResume" ? resume.value
+            : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t, now)
             : metric.id === "requestStatus" ? localizedStatus
             : ["freeResetCount", "currentStreakDays", "longestStreakDays"].includes(metric.id) ? t.subscriptionCount(metric.id, metric.value)
+            : metric.exactTokens != null ? formatLocalizedTokenUnit(metric.exactTokens, t.language) + (metric.incomplete ? "+" : "")
             : metric.id.endsWith("Tokens") ? formatLocalizedTokenUnit(metric.value, t.language)
               : metric.value;
           return {
             ...metric,
             value,
             label: t.metric(metric.id, metric.label),
-            hint: t.metricHint(metric.id, source.accountType, metric),
+            hint: t.metricHint(metric.id, source.accountType, origin, speeds),
             display: `${t.compact(metric.id, metric.label)} ${value || "--"}`,
           };
         }),
@@ -1384,7 +1749,7 @@
     const summaryRoot = shadow.querySelector(".usage-summary-items");
     if (summaryRoot) {
       const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
-      const reusable = refresh && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
+      const reusable = refresh && !threadChanged && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
         summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
       const renderedItems = items.map(({ source, metric }, index) => {
         const item = reusable ? summaryRoot.children[index] : document.createElement("span");
@@ -1417,7 +1782,7 @@
             item.dataset.metric = metric.id;
           }
           const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
-          if (item.title !== title) item.title = title;
+          setMetricTitle(item, title);
         }
         return item;
       });
@@ -1428,32 +1793,66 @@
     const columns = shadow.querySelector(".usage-columns");
     const editing = shadow.activeElement?.closest?.(".usage-config-form,.usage-auto-resume-field");
     if (columns && (forceColumns || !editing || refresh)) {
-      const visibleSources = sources.filter((source) => {
-        if (["api-account", "api-key"].includes(source.accountType)) return settings.showApiColumns;
-        if (source.accountType === "forecast") return settings.showResetForecast;
-        return true;
-      });
+      const visibleSources = settings.showApiColumns ? sources
+        : sources.filter(source => !["api-account", "api-key"].includes(source.accountType));
       host.dataset.apiColumns = String(settings.showApiColumns);
-      host.dataset.resetForecast = String(settings.showResetForecast);
       host.dataset.columnCount = String(visibleSources.length);
+      host.dataset.agentComparison = String(sources[0].metrics.some(m => m.id === "mainThreadTokens"));
       columns.style.setProperty("--usage-column-count", String(visibleSources.length));
       const selectedKeys = new Set(selected.map((item) => `${item.source.id}:${item.metric.id}`));
+      const createSelection = (sourceId, metric, selectionId = metric.id) => {
+        const checked = selectedKeys.has(metricSelectionKey(sourceId, selectionId));
+        const select = document.createElement("label");
+        select.className = "usage-detail-select";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.dataset.source = sourceId;
+        input.dataset.metric = metric.id;
+        if (selectionId !== metric.id) input.dataset.selectionId = selectionId;
+        if (metric.hint) input.setAttribute("aria-description", metric.hint);
+        input.checked = checked;
+        const canSwap = otherTotal(metric.id) && selectedKeys.has(metricSelectionKey(sourceId, otherTotal(metric.id)));
+        input.disabled = !checked && !canSwap && selected.length >= selectedLimit;
+        const label = document.createElement("span");
+        label.className = "usage-detail-label";
+        label.textContent = metric.label;
+        select.append(input, label);
+        return select;
+      };
       // Keep other columns live while the user types. Ordinary usage refreshes
       // should not remove unrelated controls or restart their hover timers.
-      const partial = refresh && !settingsChanged && columns.children.length === visibleSources.length &&
+      const partial = refresh && !settingsChanged && columns.querySelectorAll(".usage-column").length === visibleSources.length &&
         visibleSources.every((source, index) => columns.children[index].dataset.source === source.id);
+      const expandedPost = columns.querySelector(":scope > .usage-tibo-activity");
       const refreshed = visibleSources.map((source, index) => {
         const previous = columns.children[index];
-        if (partial && editing && previous.contains(editing) && !(threadChanged && source.id === "session")) {
+        const editingHere = partial && editing && previous.contains(editing);
+        if (editingHere && source.id !== "session") {
           columnSnapshots.delete(previous);
           return null;
         }
-        const snapshot = JSON.stringify([
+        const metrics = source.metrics.filter(metric => metric.id !== "autoResume");
+        const configurationOpen = window[STATE_KEY]?.configuration?.openSourceId === source.id;
+        const layout = JSON.stringify([
           source.label, source.status, source.error, source.latestActivity, source.resetMethod, source.accountType,
-          source.metrics.map(metric => [metric.id, metric.label, metric.value, metric.resetsAt, metric.running, metric.detail]),
-          source.id === "session" ? [usage.currentThreadId, usage.autoResume] : null, [...selectedKeys],
+          configurationOpen, metrics.map(metric => [metric.id, metric.label]),
+          source.id === "session" ? [usage.currentThreadId, currentAutoResume, settings.autoResumeSharedMessage] : null, [...selectedKeys],
         ]);
-        if (partial && columnSnapshots.get(previous) === snapshot) return null;
+        // Keep the row and its hit target mounted. Values and precise per-agent
+        // details can change independently, even when rounded totals are equal.
+        const last = partial && columnSnapshots.get(previous);
+        if (last && last.layout === layout) {
+          if (!configurationOpen) metrics.forEach((metric, i) => {
+            const old = last.metrics[i];
+            if (metric.value !== old.value || metric.hint !== old.hint || metric.running !== old.running ||
+                metric.detail !== old.detail || metric.resetsAt !== old.resetsAt) {
+              updateRow(last.nodes.get(metric.id), metric, t);
+            }
+          });
+          last.metrics = metrics;
+          return null;
+        }
+        const snapshot = { layout, metrics, nodes: new Map() };
         const column = document.createElement("section");
         columnSnapshots.set(column, snapshot);
         column.className = "usage-column";
@@ -1473,7 +1872,6 @@
         heading.textContent = source.label;
         title.append(status, heading);
         const configurable = ["api-account", "api-key"].includes(source.accountType);
-        const configurationOpen = window[STATE_KEY]?.configuration?.openSourceId === source.id;
         if (configurable) {
           const configure = document.createElement("button");
           configure.type = "button";
@@ -1486,124 +1884,27 @@
         const createRows = (metrics) => {
           const rows = document.createElement("div");
           rows.className = "usage-column-rows";
-          const children = [];
+          const children = new Map();
           for (const metric of metrics) {
-            const key = `${source.id}:${metric.id}`;
-            const checked = selectedKeys.has(key);
+            const fallbackTotal = metric.id === "currentTaskTokens" && selectedKeys.has("session:mainThreadTokens")
+              && !metrics.some(item => item.id === "mainThreadTokens");
+            const selectionId = fallbackTotal ? "mainThreadTokens" : metric.id;
             const row = document.createElement("div");
             row.className = "usage-detail-row";
-            if (metric.hint) row.title = metric.hint;
-            const select = document.createElement("label");
-            select.className = "usage-detail-select";
-            const input = document.createElement("input");
-            input.type = "checkbox";
-            input.dataset.source = source.id;
-            input.dataset.metric = metric.id;
-            if (metric.hint) input.setAttribute("aria-description", metric.hint);
-            input.checked = checked;
-            input.disabled = !checked && selected.length >= selectedLimit;
-            const label = document.createElement("span");
-            label.className = "usage-detail-label";
-            label.textContent = metric.label;
-            select.append(input, label);
-            if (metric.id === "autoResume") {
-              const statusKey = !currentAutoResume.enabled ? "autoResumeOff" : {
-                waiting: "autoResumeWaiting",
-                sending: "autoResumeSending",
-                queued: "autoResumeQueued",
-                sent: "autoResumeSent",
-              }[usage.autoResume.status] || "autoResumeIdle";
-              const toggle = document.createElement("label");
-              toggle.className = "usage-inline-toggle";
-              toggle.title = `${metric.label} · ${t(statusKey)}\n${metric.hint}`;
-              const toggleInput = document.createElement("input");
-              toggleInput.type = "checkbox";
-              toggleInput.dataset.setting = "autoResume";
-              toggleInput.checked = currentAutoResume.enabled;
-              toggleInput.disabled = !usage.currentThreadId;
-              toggleInput.title = toggle.title;
-              toggleInput.setAttribute("aria-label", t("autoResume"));
-              const track = document.createElement("span");
-              track.className = "usage-toggle-track";
-              track.setAttribute("aria-hidden", "true");
-              toggle.append(toggleInput, track);
-              row.append(select, toggle);
-              children.push(row);
-
-              const field = document.createElement("label");
-              if (usage.autoResume.reason || usage.autoResume.status === "queued") {
-                const note = document.createElement("div");
-                note.className = usage.autoResume.status === "queued" || usage.autoResume.reason === "desktop-queue-pending"
-                  ? "usage-auto-resume-note" : "usage-auto-resume-error";
-                note.setAttribute("role", "status");
-                note.textContent = t(usage.autoResume.status === "queued" ? "autoResumeQueued"
-                  : usage.autoResume.reason === "desktop-send-timeout" ? "autoResumeTimeout"
-                  : usage.autoResume.reason === "desktop-send-unconfirmed" ? "autoResumeUnconfirmed"
-                  : usage.autoResume.reason === "desktop-queue-pending" ? "autoResumeQueuePending"
-                  : usage.autoResume.reason === "account-unconfirmed" ? "autoResumeAccountUnconfirmed"
-                  : ["desktop-request-client-unavailable", "codex-desktop-unavailable"].includes(usage.autoResume.reason) ? "autoResumeClientUnavailable" : "autoResumeSendFailed");
-                children.push(note);
-              }
-              field.className = "usage-auto-resume-field";
-              field.title = t("autoResumeMessageHint");
-              const fieldLabel = document.createElement("span");
-              fieldLabel.className = "usage-auto-resume-label";
-              fieldLabel.textContent = t("autoResumeMessage");
-              const messageInput = document.createElement("input");
-              messageInput.type = "text";
-              messageInput.className = "usage-auto-resume-message";
-              messageInput.dataset.settingText = "autoResumeMessage";
-              messageInput.maxLength = MAX_AUTO_RESUME_MESSAGE_LENGTH;
-              messageInput.value = currentAutoResume.message;
-              messageInput.disabled = !usage.currentThreadId;
-              messageInput.placeholder = AUTO_RESUME_DEFAULT_MESSAGE;
-              messageInput.autocomplete = "off";
-              messageInput.setAttribute("aria-label", t("autoResumeMessage"));
-              field.append(fieldLabel, messageInput);
-              children.push(field);
-              if (!currentAutoResume.enabled && settings.autoResumeThreads[usage.currentThreadId] && Object.keys(settings.autoResumeThreads).length >= 128) {
-                const forget = document.createElement("button");
-                forget.type = "button";
-                forget.className = "usage-config-trigger";
-                forget.dataset.forgetResumeThread = usage.currentThreadId;
-                forget.textContent = t("forgetResumeThread");
-                children.push(forget);
-              }
-              const shared = document.createElement("label");
-              shared.className = "usage-inline-toggle usage-shared-resume";
-              shared.title = t("autoResumeSharedHint");
-              const sharedLabel = document.createElement("span");
-              sharedLabel.textContent = t("autoResumeSharedMessage");
-              const sharedInput = document.createElement("input");
-              sharedInput.type = "checkbox";
-              sharedInput.dataset.setting = "autoResumeSharedMessage";
-              sharedInput.checked = settings.autoResumeSharedMessage;
-              sharedInput.setAttribute("aria-label", t("autoResumeSharedMessage"));
-              const sharedTrack = document.createElement("span");
-              sharedTrack.className = "usage-toggle-track";
-              sharedTrack.setAttribute("aria-hidden", "true");
-              shared.append(sharedLabel, sharedInput, sharedTrack);
-              children.push(shared);
-              continue;
-            }
+            const select = createSelection(source.id, metric, selectionId);
             const metricValueNode = document.createElement("span");
             metricValueNode.className = "usage-detail-value";
             if (metric.id === "executionTime") metricValueNode.dataset.durationValue = "true";
-            const valueText = metric.value || "--";
-            if (["primaryRemaining", "secondaryRemaining"].includes(metric.id)
-              && finiteNumber(metric.resetsAt) && Number(metric.resetsAt) > 0) {
-              const reset = document.createElement("span");
-              reset.className = "usage-detail-reset";
-              reset.textContent = t("resetsAt", { value: formatReset(metric.resetsAt) });
-              metricValueNode.append(reset, document.createTextNode(` · ${valueText}`));
-            } else metricValueNode.textContent = valueText;
-            // The full model name can be clipped in a narrow column.
-            metricValueNode.title = metric.id === "lastModel" && metric.value && metric.value !== "--"
-              ? `${metric.value}\n${metric.hint}` : metric.hint || metric.detail || metricValueNode.textContent;
             row.append(select, metricValueNode);
-            children.push(row);
+            const nodes = { row, input: select.querySelector("input"), value: metricValueNode };
+            updateRow(nodes, metric, t);
+            snapshot.nodes.set(metric.id, nodes);
+            children.set(metric.id, row);
           }
-          rows.replaceChildren(...children);
+          if (source.id === "session" && children.has("mainThreadTokens") && children.has("subagentTokens")) {
+            rows.append(createComparison(children, t));
+          }
+          rows.append(...children.values());
           return rows;
         };
         if (configurationOpen) {
@@ -1611,7 +1912,7 @@
           return column;
         }
         column.append(title);
-        column.append(createRows(source.metrics));
+        column.append(createRows(metrics));
         if (source.accountType === "forecast") {
           const method = document.createElement("div");
           method.className = "usage-reset-method";
@@ -1637,14 +1938,42 @@
           const activityText = document.createElement("div");
           activityText.className = "usage-tibo-activity-text";
           activityText.textContent = source.latestActivity.text;
-          activityText.title = source.latestActivity.text;
           const activityTime = document.createElement("time");
           activityTime.className = "usage-tibo-activity-time";
           activityTime.dateTime = new Date(source.latestActivity.createdAt).toISOString();
           activityTime.textContent = t("publishedAt", { value: formatActivityTime(source.latestActivity.createdAt, t.language) });
-          activityHead.append(activityLabel, activityLink);
-          activity.append(activityHead, activityText, activityTime);
-          column.append(activity);
+          const pages = document.createElement("div");
+          pages.className = "usage-tibo-pages";
+          pages.hidden = true;
+          pages.innerHTML = '<button type="button">‹</button><span aria-live="polite"></span><button type="button">›</button>';
+          pages.firstElementChild.setAttribute("aria-label", t.language === "en" ? "Previous page" : "上一页");
+          pages.lastElementChild.setAttribute("aria-label", t.language === "en" ? "Next page" : "下一页");
+          const foot = document.createElement("div");
+          foot.className = "usage-tibo-footer";
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "usage-tibo-toggle";
+          const setExpanded = expanded => {
+            toggle.textContent = t(expanded ? "collapsePost" : "expandPost");
+            toggle.setAttribute("aria-expanded", String(expanded));
+            toggle.hidden = !expanded;
+            pages.hidden = true;
+            activityText.removeAttribute("data-folded");
+            if (expanded) columns.append(activity);
+            else column.append(activity);
+          };
+          toggle.onclick = () => {
+            setExpanded(activity.parentElement !== columns);
+            ensure();
+            toggle.focus({ preventScroll: true });
+          };
+          activityHead.append(activityLabel, pages, activityLink);
+          foot.append(activityTime, toggle);
+          activity.append(activityHead, activityText, foot);
+          const keepExpanded = partial && expandedPost && expandedPost.querySelector("a").href === activityLink.href
+            && expandedPost.querySelector(".usage-tibo-activity-text").textContent === activityText.textContent;
+          if (keepExpanded) activity.dataset.page = expandedPost.dataset.page || "0";
+          setExpanded(Boolean(keepExpanded));
         }
         if (source.id === "official") {
           const footer = document.createElement("div");
@@ -1658,8 +1987,8 @@
             ["englishUi", t("englishUi")],
             ["updateNotifications", t("updateNotifications")],
             ["showApiColumns", t("showApiColumns")],
-            ["showResetForecast", t("showResetForecast")],
             ["showHourlyActivity", t("showHourlyActivity")],
+            ["showUsageDashboard", t("showUsageDashboard")],
           ]) {
             const toggle = document.createElement("label");
             toggle.className = "usage-mode-toggle";
@@ -1719,11 +2048,24 @@
           brand.append(product, credit);
           column.append(brand);
         }
+        if (source.id === "session") {
+          // Refresh live numbers without detaching an in-progress message or its caret.
+          if (editingHere && !threadChanged) {
+            previous.querySelector(".usage-column-rows").replaceWith(column.querySelector(".usage-column-rows"));
+            previous.querySelector(".usage-column-title").replaceWith(title);
+            previous.dataset.status = source.status;
+            columnSnapshots.set(previous, snapshot);
+            return null;
+          }
+          column.append(createResumeSection(t, settings, usage.currentThreadId, currentAutoResume, createSelection));
+        }
         return column;
       });
+      if (expandedPost && refreshed.some(column => column?.dataset.source === "reset-forecast")) expandedPost.remove();
       if (partial) {
         refreshed.forEach((column, index) => { if (column) columns.children[index].replaceWith(column); });
       } else columns.replaceChildren(...refreshed);
+      updateResumeStatus(columns.querySelector(".usage-auto-resume-section"), t, resume);
     }
     updateCountdowns(host, usage);
     host.dataset.rendered = "true";
@@ -1759,6 +2101,7 @@
   };
   const ensure = () => {
     const state = window[STATE_KEY];
+    const currentSettings = loadSettings();
     const wasReady = state?.health.ok;
     const placement = findPlacement(HOST_ID, preferredComposer);
     if (!placement.composer) {
@@ -1782,6 +2125,9 @@
       created = true;
       host.setAttribute("data-codex-usage-ui", "monitor");
       host.attachShadow({ mode: "open" }).innerHTML = `<style>${css}</style>${markup}`;
+      for (const event of ["pointerover", "pointerout", "pointercancel"]) {
+        host.shadowRoot.addEventListener(event, trackMetricHover);
+      }
       const summary = host.shadowRoot.querySelector(".usage-summary");
       const toggleSummary = () => {
         const open = host.dataset.open !== "true";
@@ -1930,7 +2276,7 @@
         if (input.type !== "checkbox") return;
         const state = window[STATE_KEY];
         const usage = normalizeUsage(state?.usage || window[USAGE_KEY]);
-        if (["minimalMode", "countdownVisualization", "refreshEvery30Seconds", "englishUi", "updateNotifications", "autoResume", "autoResumeSharedMessage", "showApiColumns", "showResetForecast", "showHourlyActivity"].includes(input.dataset.setting)) {
+        if (["minimalMode", "countdownVisualization", "refreshEvery30Seconds", "englishUi", "updateNotifications", "autoResume", "autoResumeSharedMessage", "showApiColumns", "showHourlyActivity", "showUsageDashboard"].includes(input.dataset.setting)) {
           const settings = loadSettings();
           if (input.dataset.setting === "autoResume") {
             if (!usage.currentThreadId) return;
@@ -1959,32 +2305,50 @@
         if (!rawSource) return;
         const source = selectableSource(rawSource);
         const settings = loadSettings();
-        const current = selectedMetrics(source, settings).map((item) => item.id);
+        const metric = input.dataset.selectionId || input.dataset.metric;
+        const current = settings.metrics[source.id] ?? selectedMetrics(source, settings).map((item) => item.id);
         const selectedCount = Object.values(usage.sources)
           .map(selectableSource)
           .reduce((count, candidate) => count + selectedMetrics(candidate, settings).length, 0);
-        if (input.checked && selectedCount >= selectedMetricLimit(settings)) {
+        const full = input.checked && selectedCount >= selectedMetricLimit(settings);
+        const swap = full && source.id === "session" && otherTotal(metric);
+        if (swap && current.includes(swap)) {
+          const base = JSON.stringify([settings.metricOrder, settings.metrics, settings.minimalMode]);
+          settings.metrics.session = current.map(id => id === swap ? metric : id);
+          settings.metricOrder = settings.metricOrder.map(key => key === "session:" + swap ? "session:" + metric : key);
+          saveSettings(settings, { key: "layout", base });
+          render(host, usage);
+          return;
+        }
+        if (full) {
           input.checked = false;
           return;
         }
-        let next = input.checked
-          ? [...new Set([...current, input.dataset.metric])]
-          : current.filter((id) => id !== input.dataset.metric);
+        if (!input.checked && metric === "currentTaskTokens" && current.includes("mainThreadTokens")
+          && !source.metrics.some(m => m.id === "mainThreadTokens")) {
+          const base = JSON.stringify([settings.metricOrder, settings.metrics, settings.minimalMode]);
+          settings.metrics.session = current.filter(id => !otherTotal(id));
+          settings.metricOrder = settings.metricOrder.filter(key => !["session:currentTaskTokens", "session:mainThreadTokens"].includes(key));
+          saveSettings(settings, { key: "layout", base });
+          render(host, usage);
+          return;
+        }
+        const next = input.checked
+          ? [...new Set([...current, metric])]
+          : current.filter((id) => id !== metric);
         settings.metrics[source.id] = next;
-        const key = metricSelectionKey(source.id, input.dataset.metric);
+        const key = metricSelectionKey(source.id, metric);
         settings.metricOrder = (settings.metricOrder || []).filter((item) => item !== key);
         if (input.checked) settings.metricOrder.push(key);
-        saveSettings(settings, { key: "metric", source: source.id, metric: input.dataset.metric, checked: input.checked });
+        saveSettings(settings, { key: "metric", source: source.id, metric, checked: input.checked });
         render(host, usage);
       });
     }
     const portal = document.body || placement.composer.parentElement;
     const moved = host.parentElement !== portal;
     if (moved) portal.appendChild(host);
-    const currentSettings = loadSettings();
     host.dataset.apiColumns = String(currentSettings.showApiColumns);
-    host.dataset.resetForecast = String(currentSettings.showResetForecast);
-    host.dataset.columnCount = String(2 + (currentSettings.showApiColumns ? 2 : 0) + (currentSettings.showResetForecast ? 1 : 0));
+    host.dataset.columnCount = String(currentSettings.showApiColumns ? 5 : 3);
     const analyticsOpen = Boolean(state?.analyticsView?.());
     if (analyticsOpen && host.dataset.open === "true") outsideHandler({ target: document.body });
     host.dataset.analyticsOpen = String(analyticsOpen);
@@ -2084,9 +2448,16 @@
     usage: normalizeUsage(previousUsage),
     analytics: {},
     analyticsView() {
-      if (window.__CODEX_USAGE_DASHBOARD__?.isOpen?.()) return "dashboardStats";
-      if (window.__CODEX_USAGE_CONTEXT_PANEL__?.isOpen?.()) return "sessionContext";
-      return null;
+      return window.__CODEX_USAGE_DASHBOARD__?.isOpen?.() ? "dashboardStats" : null;
+    },
+    analyticsAllTime() {
+      return Boolean(window.__CODEX_USAGE_DASHBOARD__?.needsAllTime?.());
+    },
+    combinedOutputSpeed() {
+      const metric = this.usage.sources?.session?.metrics?.find(item => item.id === "turnOutputSpeed");
+      if (!metric) return "--";
+      const now = Date.now();
+      return speedText(turnSpeeds(metric, timedSessionValue(metric, null, now), now).combined);
     },
     configuration: {
       summary: normalizeConfigurationSummary(window[CONFIGURATION_KEY]),
@@ -2122,7 +2493,6 @@
       this.usage = usage;
       window[USAGE_KEY] = usage;
       const host = ensure();
-      window.__CODEX_USAGE_CONTEXT_PANEL__?.sync?.();
       if (host) render(host, usage, false, { refresh: true, threadChanged });
       return true;
     },
@@ -2151,7 +2521,6 @@
         if (draft && typeof draft === "object") { draft.token = ""; draft.apiKey = ""; }
       }
       observer.disconnect();
-      window.__CODEX_USAGE_CONTEXT_PANEL__?.dispose?.();
       window.__CODEX_USAGE_DASHBOARD__?.dispose?.();
       clearInterval(timer);
       clearInterval(countdownTimer);
@@ -2174,8 +2543,7 @@
   };
   window[USAGE_KEY] = window[STATE_KEY].usage;
   const host = ensure();
-  modules.dashboard?.mount();
-  modules.contextPanel?.mount();
+  syncDashboard(loadSettings().showUsageDashboard);
   return {
     installed: Boolean(host),
     mode: "monitor-only",

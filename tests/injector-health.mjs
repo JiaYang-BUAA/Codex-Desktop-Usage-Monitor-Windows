@@ -28,6 +28,9 @@ const now = Date.now();
     const idleEvent = event.replace("trigger=user", "trigger=idle") + " attemptId=" + attemptId;
     assert.deepEqual(parseHandoff(idleEvent, now, desktop.version), { at: now, attemptId, trigger: "idle" });
     assert.equal(parseHandoff(idleEvent.replace(attemptId,"-RefreshIdentity"),now,desktop.version).attemptId,null);
+    assert.equal(parseHandoff(idleEvent.replace(attemptId,"-RefreshIdentity"),now+60001,desktop.version),null);
+    assert.equal(parseHandoff(idleEvent, now + 900000, desktop.version).attemptId, attemptId);
+    assert.equal(parseHandoff(idleEvent, now + 900001, desktop.version), null);
     assert.equal(parseHandoff(idleEvent, now, "26.1.2.4"), null);
     assert.equal(parseHandoff(idleEvent.replace(time, new Date(now+6000).toISOString()), now, desktop.version), null);
     const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...time.slice(0,10).split("-"));
@@ -38,6 +41,38 @@ const now = Date.now();
     assert.deepEqual(await recentHandoff(local, desktop, now), { at: now, attemptId, trigger: "idle" });
     const state = path.join(local, "CodexUsageMonitor");
     await fs.mkdir(state);
+    // Delayed user update, including midnight rotation, a handoff far outside
+    // the old 64 KiB tail and a record straddling the read boundary.
+    const lostAt = Date.parse("2026-12-18T00:00:39.560Z");
+    const handoffAt = lostAt - 336332;
+    const stamp = new Date(handoffAt).toISOString();
+    const delayed = event.replace(time, stamp).replace(String(now), String(handoffAt)) + " attemptId=" + attemptId;
+    const delayedDesktop = { ...desktop, processId: 789 };
+    const delayedDir = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...stamp.slice(0,10).split("-"));
+    await fs.mkdir(delayedDir, {recursive:true});
+    const delayedLog = path.join(delayedDir, "codex-desktop-fixture-789-t0-i1-000000-0.log");
+    const earlier = delayed.replace(stamp, new Date(handoffAt - 10000).toISOString())
+      .replace(String(handoffAt), String(handoffAt - 10000)).replace(attemptId, "01234567-1234-4abc-8234-0123456789ac");
+    for (const distance of [65536 + 42, 148549]) {
+      await fs.writeFile(delayedLog, earlier + "\r\n" + delayed + "\n" + "x".repeat(distance - delayed.length - 1));
+      await fs.utimes(delayedLog, new Date(handoffAt), new Date(handoffAt));
+      assert.deepEqual(await recentHandoff(local, delayedDesktop, lostAt), {at:handoffAt,attemptId,trigger:"user"});
+    }
+    const delayedLaunches = [];
+    await fs.writeFile(path.join(state,"state.json"), JSON.stringify({injectorPid:process.pid, desktop:delayedDesktop, port:9335}));
+    const delayedRecovery = createDesktopRecovery(9335,{local,now:()=>lostAt+3500,
+      spawnImpl: (_,args) => { delayedLaunches.push(args); return {on(){},unref(){}}; }});
+    await delayedRecovery.observe(null,1);
+    await delayedRecovery.observe(lostAt,0);
+    assert.equal(delayedLaunches.length,1);
+    const [args] = delayedLaunches;
+    assert.ok(args.includes("-UserUpdate"));
+    assert.equal(args[args.indexOf("-AttemptId")+1],attemptId);
+    assert.equal(args[args.indexOf("-LostAtMs")+1],String(lostAt));
+    assert.equal(args[args.indexOf("-HandoffMs")+1],String(handoffAt));
+    await fs.appendFile(delayedLog, "x".repeat(4 * 1024 * 1024));
+    await fs.utimes(delayedLog, new Date(lostAt), new Date(lostAt));
+    assert.equal(await recentHandoff(local, delayedDesktop, lostAt), null, "bounded log scan");
     await fs.writeFile(path.join(state,"state.json"), JSON.stringify({injectorPid:process.pid, desktop, port:9335}));
     const launches = [];
     let clock = now + 5000;
@@ -214,23 +249,22 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
 {
   // Exercise real heartbeat/delivery expressions in separate windows, without
   // letting a fixture touch real Codex log files or a running desktop.
-  const firstId = "01a0f260-c8d0-7890-8c72-81e0efc8ace9";
-  const nextId = "01a0f260-c8d0-7890-8c72-81e0efc8ace0";
-  const files = new Map([["fixture", { threadId: firstId }]]);
-  function makeWindow(threadId = firstId) {
+  function makeWindow() {
     const state = {
-      view: null, analytics: {}, usage: { currentThreadId: threadId },
-      updateUsage() {}, analyticsView() { return this.view; },
+      openedAt: null, allTime: false, analytics: {},
+      updateUsage() {},
+      analyticsView() { return this.openedAt ? "dashboardStats" : null; },
+      analyticsAllTime() { return this.allTime; },
     };
     const synced = [], commands = [];
     const page = {
       __CODEX_USAGE_MONITOR_STATE__: state,
-      __CODEX_USAGE_DASHBOARD__: { sync: () => synced.push("dashboardStats") },
-      __CODEX_USAGE_CONTEXT_PANEL__: { sync: () => synced.push("sessionContext") },
+      __CODEX_USAGE_DASHBOARD__: { sync: () => synced.push(state.analytics.dashboardStats.at) },
     };
     const renderer = vm.createContext({ window: page, document: {
-      getElementById: () => null,
-      querySelectorAll: () => state.usage.currentThreadId ? [{ getAttribute: () => state.usage.currentThreadId }] : [],
+      getElementById: id => id === "codex-usage-dashboard-page" && state.openedAt
+        ? { dataset: { openedAt: state.openedAt } } : null,
+      querySelectorAll: () => [],
     } });
     const entry = { session: { evaluate(source) {
       commands.push(source);
@@ -240,35 +274,32 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
       state, entry, synced, commands,
       async poll() { return (await pollWindowHealth(entry, now)).heartbeat; },
       send(heartbeat, read, current = () => true) {
-        return refreshAnalytics(entry, heartbeat, files, current, read);
+        return refreshAnalytics(entry, heartbeat, current, read);
       },
     };
   }
-  const main = makeWindow(), other = makeWindow(nextId), blank = makeWindow(null);
+  const main = makeWindow(), other = makeWindow();
   const reads = [];
-  const dashboard = { at: now, sessions: [{ id: firstId, days: [] }] };
-  const read = async (view, threadId, index) => {
-    reads.push([view, threadId, index]);
-    return view === "dashboardStats" ? dashboard : { threadId, status: "ready" };
+  const recent = { at: now, allTime: false, sessions: [] };
+  const full = { at: now + 1, allTime: true, sessions: [] };
+  const read = async ({ allTime }) => {
+    reads.push(allTime);
+    return allTime ? full : recent;
   };
   const closed = await main.poll();
-  assert.equal(closed.analyticsView, null);
+  assert.equal(closed.analyticsOpenedAt, null);
   assert.equal(closed.analyticsReady, false);
   await main.send(closed, read);
-  blank.state.view = "sessionContext";
-  await blank.send(await blank.poll(), read);
-  await other.send({ analyticsView: "unknown" }, read);
-  assert.equal(reads.length, 0, "closed tabs, unknown views and contexts without a thread never read logs");
+  assert.equal(reads.length, 0, "closed panels never read logs");
 
-  main.state.view = "dashboardStats";
+  main.state.openedAt = "1";
   const opened = await main.poll();
-  assert.equal(opened.analyticsView, "dashboardStats");
+  assert.equal(opened.analyticsOpenedAt, "1");
   assert.equal(opened.analyticsReady, false);
   await main.send(opened, read);
   await other.send(await other.poll(), read);
-  assert.deepEqual(reads, [["dashboardStats", null, files]]);
-  assert.deepEqual(main.synced, ["dashboardStats"]);
-  assert.equal(main.state.analytics.dashboardStats.at, now);
+  assert.deepEqual(reads, [false]);
+  assert.deepEqual(main.synced, [now]);
   assert.deepEqual(other.state.analytics, {}, "another window does not receive dashboard data");
   const ready = await main.poll();
   assert.equal(ready.analyticsReady, true);
@@ -277,7 +308,6 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   main.entry.analytics.next = 0;
   const before = main.commands.length;
   await main.send(ready, read);
-  assert.equal(reads.length, 2, "a later poll checks for fresh data");
   assert.equal(main.commands.length, before, "an acknowledged snapshot object is not transmitted twice");
   main.state.analytics = {};
   main.entry.analytics.next = 0;
@@ -286,60 +316,60 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   await main.send(reloaded, read);
   assert.equal(main.synced.length, 2, "a reloaded renderer receives the same cached object again");
 
-  main.state.view = "sessionContext";
-  const contextBeat = await main.poll();
-  assert.equal(contextBeat.analyticsReady, false, "a dashboard snapshot does not mark the context tab ready");
+  main.entry.analytics.next = 0;
   const slow = Promise.withResolvers();
-  const old = main.send(contextBeat, async (view, id) => {
-    reads.push([view, id, files]);
-    return slow.promise;
-  });
+  const old = main.send(await main.poll(), () => slow.promise);
   await main.send(await main.poll(), read);
-  assert.equal(reads.length, 4, "a second heartbeat must not start a duplicate in-flight request");
-  main.state.usage.currentThreadId = nextId;
-  await main.send(await main.poll(), read);
-  assert.equal(main.state.analytics.sessionContext.threadId, nextId, "a new thread need not wait for the old request");
-  assert.deepEqual(reads.slice(-2), [["sessionContext", firstId, files], ["sessionContext", nextId, files]]);
-  slow.resolve({ threadId: firstId, status: "ready" });
+  assert.deepEqual(reads, [false, false, false], "no duplicate in-flight reads");
+  main.state.allTime = true;
+  const fullBeat = await main.poll();
+  assert.equal(fullBeat.analyticsReady, false, "a 30-day snapshot cannot satisfy a longer range");
+  await main.send(fullBeat, read);
+  assert.equal(main.state.analytics.dashboardStats.at, full.at, "an expanded range requests all history immediately");
+  slow.resolve(recent);
   await old;
-  assert.equal(main.state.analytics.sessionContext.threadId, nextId);
-  assert.deepEqual(main.synced, ["dashboardStats", "dashboardStats", "sessionContext"]);
-  assert.deepEqual(other.synced, []);
+  assert.deepEqual(main.synced, [now, now, full.at], "a delayed short result cannot replace the full view");
+  main.state.allTime = false;
+  await main.send(await main.poll(), async () => full);
+  assert.equal((await main.poll()).analyticsReady, true, "a shorter range can reuse all history");
 
-  // Reject stale results even if the user navigates between a heartbeat and
-  // the renderer applying the result, before the backend sees another poll.
-  other.state.view = "sessionContext";
+  // The user may switch ranges or reopen the panel before the next heartbeat.
+  other.state.openedAt = "2";
+  await other.send(await other.poll(), async () => {
+    other.state.allTime = true;
+    return recent;
+  });
   const beat = await other.poll();
   await other.send(beat, async () => {
-    other.state.usage.currentThreadId = firstId;
-    return { threadId: nextId, status: "ready" };
+    other.state.openedAt = "3";
+    return full;
   });
-  assert.deepEqual(other.state.analytics, {});
-  other.state.usage.currentThreadId = nextId;
+  assert.deepEqual(other.state.analytics, {}, "the renderer rejects obsolete ranges and panel instances");
+  await other.send(await other.poll(), async () => recent);
+  assert.deepEqual(other.state.analytics, {}, "recent-only snapshots are never delivered as full history");
   other.entry.analytics.next = 0;
-  await other.send(beat, async () => ({ threadId: firstId }));
-  assert.deepEqual(other.state.analytics, {}, "a snapshot belonging to another thread cannot be rendered");
-  other.entry.analytics.next = 0;
-  await other.send(beat, read, () => false);
+  await other.send(await other.poll(), read, () => false);
   assert.deepEqual(other.state.analytics, {}, "a replaced window cannot receive a late result");
-  other.state.view = "dashboardStats";
+  other.entry.analytics.next = 0;
   const delayed = Promise.withResolvers();
   const pending = other.send(await other.poll(), () => delayed.promise);
-  other.state.view = null;
+  other.state.openedAt = null;
   await other.send(await other.poll(), read);
   assert.equal(other.entry.analytics, null);
-  delayed.resolve(dashboard);
+  delayed.resolve(full);
   await pending;
-  assert.deepEqual(other.synced, [], "closing a tab invalidates an in-flight request");
-  other.state.view = "sessionContext";
+  assert.deepEqual(other.synced, [], "closing a panel invalidates an in-flight request");
+
+  other.state.openedAt = "4";
   await other.send(await other.poll(), async () => { throw new Error("private-file-path"); });
-  assert.equal(other.state.analytics.sessionContext.status, "unavailable");
+  assert.equal(other.state.analytics.dashboardStats.error, true);
+  assert.equal(other.state.analytics.dashboardStats.allTime, true);
   assert.ok(!JSON.stringify(other.state.analytics).includes("private-file-path"));
   assert.equal(other.entry.analytics.pending, false, "failed reads can be retried");
   other.entry.analytics.next = 0;
   await other.send(await other.poll(), read);
-  assert.equal(other.state.analytics.sessionContext.status, "ready");
-  console.log("PASS: on-demand analytics, isolated windows, request coalescing, stale results and renderer reloads");
+  assert.equal(other.state.analytics.dashboardStats.at, full.at);
+  console.log("PASS: on-demand dashboard, range changes, isolated windows, stale results, reloads and retries");
 }
 
 {

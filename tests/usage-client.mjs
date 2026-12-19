@@ -42,6 +42,7 @@ import {
   validateApiProviderConfig,
 } from "../scripts/usage-client.mjs";
 import { localTokenNextScanDelay } from "../scripts/usage/scheduling.mjs";
+import { UsageHistory } from "../scripts/usage/history.mjs";
 
 assert.equal(localTokenNextScanDelay({ now: 20000, lastActivityAt: 10000, activeScanMs: 2000, idleScanMs: 12000, activeWindowMs: 15000 }), 2000);
 assert.equal(localTokenNextScanDelay({ now: 30001, lastActivityAt: 10000, activeScanMs: 2000, idleScanMs: 12000, activeWindowMs: 15000 }), 12000);
@@ -141,7 +142,7 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
       let result = {};
       let error = null;
       if (message.method === "account/rateLimits/read") {
-        result = { rateLimits: { limitId: "codex", primary: {
+        result = { rateLimits: { limitId: "codex", credits: { balance: "12.30", unlimited: false }, primary: {
           usedPercent: cached.usedPercent, windowDurationMins: 10080, resetsAt: 1793100277,
         } } };
         if (rejectLimits) error = { message: "fixture quota unavailable" };
@@ -173,6 +174,8 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
     assert.equal(children.length, 1, "overlapping refreshes share one connection");
     assert.equal(children[0].requests.filter((item) => item.method === "account/rateLimits/read").length, 1);
     assert.equal(remaining(), 59);
+    assert.equal(client.view.creditsBalance, "12.3");
+    assert.ok(Number.isFinite(client.view.creditsObservedAt));
     const firstKey = client.view.resumeAccountKey;
     assert.match(firstKey, /^[0-9a-f]{64}$/);
     const firstSince = client.view.resumeAccountSince;
@@ -187,11 +190,17 @@ assert.throws(() => parseAppServerLine("not-json"), SyntaxError);
       {limitId: "codex", primary: {resetsAt: 1793300277}},
     ]) {
       client.handleNotification("account/rateLimits/updated", {rateLimits: change});
+      assert.equal(client.view.creditsObservedAt, null, "sparse notifications must not refresh a balance");
       assert.equal(client.view.resumeQuota, null, "a notification must never authorize recovery of an inherited window");
       assert.equal(client.view.resumeAccountKey, firstKey);
       assert.equal(client.view.resumeAccountSince, firstSince);
     }
     assert.equal(client.view.lifetimeTokens, 100);
+    client.handleNotification("account/rateLimits/updated", {
+      rateLimits: { limitId: "codex", credits: { balance: "0", hasCredits: false } },
+    });
+    assert.equal(client.view.creditsBalance, "0");
+    assert.ok(Number.isFinite(client.view.creditsObservedAt));
     await client.refresh();
     assert.equal(children.length, 1, "an unchanged login reuses the connection");
 
@@ -713,6 +722,12 @@ assert.deepEqual(parseLocalTokenContextEvent(JSON.stringify({
   forked: true,
 });
 
+const forkMeta = parseLocalTokenContextEvent(JSON.stringify({
+  type: "session_meta", payload: { forked_from_id: "019f8e6a-f751-7963-8474-551fcc730400" },
+}));
+assert.equal(forkMeta.parentThreadId, "019f8e6a-f751-7963-8474-551fcc730400");
+assert.equal(forkMeta.forked, true);
+assert.equal(forkMeta.agentParent, undefined);
 assert.equal(conversationTokenDelta(150, 100), 50);
 assert.equal(conversationTokenDelta(150, null), 150);
 assert.equal(conversationTokenDelta(0, null), 0);
@@ -783,7 +798,7 @@ function tokenCount(timestamp, totalTokens, lastTokens = totalTokens) {
   });
 }
 
-function tokenCountWithCache(timestamp, totalTokens, lastTokens, inputTokens, cachedInputTokens, lastInputTokens, lastCachedInputTokens) {
+function tokenCountWithCache(timestamp, totalTokens, lastTokens, inputTokens, cachedInputTokens, lastInputTokens, lastCachedInputTokens, outputTokens) {
   return JSON.stringify({
     timestamp: new Date(timestamp).toISOString(),
     type: "event_msg",
@@ -799,6 +814,7 @@ function tokenCountWithCache(timestamp, totalTokens, lastTokens, inputTokens, ca
           total_tokens: lastTokens,
           input_tokens: lastInputTokens,
           cached_input_tokens: lastCachedInputTokens,
+          output_tokens: outputTokens,
         },
       },
     },
@@ -1407,6 +1423,10 @@ try {
   appendFileSync(sessionPath, `${taskComplete(trackerNow - 4_000, turnId)}\n`);
   const completedCache = await tracker.refresh();
   assert.ok(Math.abs(completedCache.lastTurnCacheHitRate - 86 / 152 * 100) < 1e-9);
+  for (const id of ["cacheHitRate", "lastTurnCacheHitRate"]) {
+    assert.deepEqual(toSessionUsageSource(completedCache).metrics.find(item => item.id === id).cacheBreakdown,
+      { subagentRate: null, combinedRate: completedCache.cacheHitRate, hasSubagents: false, incomplete: false });
+  }
   assert.equal(toSessionUsageSource(completedCache, trackerNow).metrics.find(item => item.id === "lastTurnCacheHitRate").value, "56.6%");
   const nextCacheTurn = uuidAt(trackerNow - 3_000, 26);
   appendFileSync(sessionPath, `${turnContext(trackerNow - 3_000, nextCacheTurn)}\n${tokenCountWithCache(trackerNow - 2_000, 200, 40, 160, 102, 32, 32)}\n`);
@@ -1522,6 +1542,7 @@ try {
   assert.ok(metrics(completed).every(m => m.defaultVisible === false));
   assert.equal(completed.lastOutputSpeed, 808_000 / 20_227);
   assert.equal(completed.turnOutputSpeed, 6_239_000 / 239_176);
+  assert.equal(completed.speedBreakdown, null, "no subagent activity leaves speed unchanged");
   assert.equal(completed.firstTokenLatencyMs, 55_383);
   assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
   const restored = newTracker();
@@ -1709,6 +1730,326 @@ try {
   rmSync(forkTrackerRoot, { recursive: true, force: true });
 }
 
+const creditsRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-credits-"));
+try {
+  const start = localNoonTimestamp();
+  let clock = start + 10_000;
+  const first = uuidAt(start, 1), second = uuidAt(start, 2);
+  const file = id => path.join(creditsRoot, `rollout-${id}.jsonl`);
+  const checkpoint = path.join(creditsRoot, "counter.json");
+  const options = { sessionRoot: creditsRoot, counterPath: checkpoint, now: () => clock };
+  const cli = (balance, at, key = "account-a", since = start) => ({
+    resumeAccountKey: key, resumeAccountSince: since, creditsBalance: balance, creditsObservedAt: at,
+  });
+  const row = (at, balance, total, id = "codex") => {
+    const item = JSON.parse(tokenCount(at, total, 1));
+    if (total === undefined) item.payload.info = null;
+    item.payload.rate_limits = { limit_id: id, credits: { balance, unlimited: false } };
+    return JSON.stringify(item);
+  };
+  const append = (id, ...lines) => appendFileSync(file(id), [...lines, ""].join("\n"));
+  const metric = (source, id) => source.metrics.find(m => m.id === id);
+  const balance = value => metric(toOfficialUsageSource(normalizeUsageView(value)), "creditsBalance").value;
+  const legacy = { limitId: "spark", credits: { balance: "800" } };
+  assert.equal(balance({ rateLimits: legacy }), "--");
+  assert.equal(balance({ rateLimits: legacy, rateLimitsByLimitId: { codex: {
+    credits: { balance: "0.00", hasCredits: false },
+  } } }), "0");
+  for (const invalid of [null, "", " ", false, [], {}, "-10", "NaN", "1.2x"]) {
+    assert.equal(balance({ rateLimits: { credits: { balance: invalid } } }), "--");
+  }
+  assert.equal(balance({ rateLimits: { credits: { balance: "50", unlimited: true } } }), "--");
+  assert.equal(balance({ rateLimits: { credits: { balance: "1234.5600" } } }), "1,234.56");
+
+  const tracker = new LocalCodexTokenTracker(options);
+  const summary = (t = tracker) => {
+    const { creditsBalance, todayCredits } = t.credits.summary(t.officialModelProviders);
+    return [creditsBalance, todayCredits];
+  };
+  append(first, sessionMeta(start, first, "openai"), row(start + 1100, "12.1", 10),
+    row(start + 1200, "12.1", 10), row(start + 1300, "12.05", 11), row(start + 1400, "12.05", 11));
+  append(second, sessionMeta(start, second, "other"), row(start + 1150, "999", 11));
+  tracker.setCurrentThreadId(first);
+  await tracker.refresh();
+  assert.deepEqual(summary(), [null, null], "unconfirmed identity and provider");
+  tracker.bindOfficialCredits(cli("12.3", start + 1000));
+  tracker.setOfficialModelProviders(["openai"]);
+  await tracker.refresh();
+  assert.deepEqual(summary(), ["12.05", "0.25"]);
+  assert.equal(tracker.getThreadView(first).sessionCredits, "0.25");
+  const combined = Object.assign(Object.create(CombinedUsageClient.prototype), { localOfficial: tracker, refreshMs: 30000 });
+  const perWindow = id => metric(combined.usageForThread({ sources: {} }, id).sources.session, "sessionCredits").value;
+  assert.equal(perWindow(first), "0.25");
+  assert.equal(perWindow(second), "--");
+  let published;
+  Object.assign(combined, { officialView: cli("12.3", start + 1000), localOfficialView: tracker.view,
+    apiView: { id: "fixture" }, onUpdate: value => { published = value; } });
+  combined.emit();
+  assert.equal(metric(published.sources.official, "creditsBalance").value, "12.05");
+  assert.equal(metric(published.sources.official, "todayCredits").value, "0.25");
+  assert.equal(metric(published.sources.session, "sessionCredits").value, "0.25");
+  const restored = new LocalCodexTokenTracker({ ...options, officialModelProviders: ["openai"] });
+  restored.bindOfficialCredits(cli("12.05", start + 1500));
+  await restored.refresh();
+  assert.deepEqual(summary(restored), ["12.05", "0.25"], "restart retains the opening sample");
+  assert.equal(restored.getThreadView(first).sessionCredits, "0.25");
+  restored.bindOfficialCredits({ ...cli(null, start + 1800), creditsUnlimited: true });
+  assert.deepEqual(summary(restored), [null, null], "an unlimited response supersedes stale balances");
+  restored.bindOfficialCredits(cli(null, null, "account-a", start + 1900));
+  assert.deepEqual(summary(restored), [null, null], "a newer login boundary also invalidates same-key history");
+  restored.bindOfficialCredits(cli("10", start + 2000, "account-a", start + 1900));
+  assert.deepEqual(summary(restored), ["10", null], "never infer a debit from a pre-login reading");
+  append(second, providerSettings(start + 1251, "openai"), row(start + 1252, "12.08", 12));
+  await tracker.refresh();
+  assert.deepEqual(summary(), ["12.05", "0.25"], "sort samples across files and providers");
+  assert.equal(perWindow(first), "--", "concurrent threads cannot share an attributed charge");
+  append(first, row(start + 2000, "22.05"));
+  await tracker.refresh();
+  assert.deepEqual(summary(), ["22.05", null], "a balance-only grant invalidates the daily delta");
+  tracker.bindOfficialCredits(cli("1.20", start + 3000, "account-b", start + 2500));
+  assert.deepEqual(summary(), ["1.2", null]);
+  tracker.bindOfficialCredits(cli("1.10", start + 4000, "account-b", start + 2500));
+  assert.deepEqual(summary(), ["1.1", "0.1"]);
+  assert.equal(perWindow(first), "--");
+  tracker.bindOfficialCredits({ resumeAccountKey: null });
+  assert.deepEqual(summary(), [null, null], "logout hides even a cached balance");
+  clock += 86_400_000;
+  tracker.bindOfficialCredits(cli("0", clock, "account-b", start + 2500));
+  await tracker.refresh();
+  assert.deepEqual(summary(), ["0", null], "no subtraction across midnight");
+  tracker.bindOfficialCredits(cli("0", ++clock, "account-b", start + 2500));
+  assert.deepEqual(summary(), ["0", "0"]);
+  const saved = readFileSync(checkpoint, "utf8");
+  tracker.bindOfficialCredits(cli("0", ++clock, "account-b", start + 2500));
+  assert.equal(readFileSync(checkpoint, "utf8"), saved, "unchanged balances do not rewrite the counter every poll");
+
+  // No local usage can be assigned to an unobserved opening balance or a
+  // decrease seen only by a background account poll between two calls.
+  const isolated = new LocalCodexTokenTracker({ ...options, officialModelProviders: ["openai"], counterPath: null });
+  isolated.bindOfficialCredits(cli(null, null, "isolated", clock));
+  const third = uuidAt(clock, 3);
+  append(third, sessionMeta(clock, third, "openai"), row(clock + 100, "50", 20), row(clock + 200, "49.7", 22));
+  clock += 500;
+  isolated.setCurrentThreadId(third);
+  await isolated.refresh();
+  assert.deepEqual(summary(isolated), ["49.7", null], "a debit observed before an opening sample is incomplete");
+  assert.equal(isolated.getThreadView(third).sessionCredits, null);
+  isolated.bindOfficialCredits(cli("51", clock - 500, "isolated", clock - 500));
+  assert.equal(isolated.getThreadView(third).sessionCredits, "1.3");
+  isolated.bindOfficialCredits(cli("49.9", clock - 350, "isolated", clock - 500));
+  assert.deepEqual(summary(isolated), ["49.7", "1.3"]);
+  assert.equal(isolated.getThreadView(third).sessionCredits, null, "a poll-only debit belongs to no known thread");
+} finally {
+  rmSync(creditsRoot, { recursive: true, force: true });
+}
+
+const agentRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-subagents-"));
+try {
+  const clock = localNoonTimestamp();
+  const start = clock - 90_000;
+  const root = uuidAt(start, 1);
+  const parentTurn = uuidAt(start + 1000, 2);
+  const child = uuidAt(start + 2000, 3);
+  const sibling = uuidAt(start + 3000, 4);
+  const nested = uuidAt(start + 4000, 5);
+  const fork = uuidAt(start + 5000, 6);
+  const pending = uuidAt(start + 6000, 7);
+  const file = id => path.join(agentRoot, `rollout-${id}.jsonl`);
+  const write = (id, lines) => writeFileSync(file(id), [...lines, ""].join("\n"));
+  const spawned = (id, parent, name) => sessionMeta(start + 7000, id, "openai", {
+    source: { subagent: { thread_spawn: { parent_thread_id: parent, agent_nickname: name } } },
+  });
+  const round = (n, tokens, input, cached) => [
+    turnContext(start + 10_000, uuidAt(start + 10_000, n)),
+    tokenCountWithCache(start + 11_000, tokens, tokens, input, cached, input, cached),
+  ];
+  const metrics = view => Object.fromEntries(toSessionUsageSource(mergeOfficialLocalUsage(null, view))
+    .metrics.map(item => [item.id, item]));
+  const counts = view => view.subagents.map(agent => agent.tokens).sort((a, b) => a - b);
+  const history = new UsageHistory({ now: () => clock });
+  const historyTotal = () => history.snapshot().tokenBuckets.reduce((sum, bucket) => sum + bucket.totalTokens, 0);
+  const options = { sessionRoot: agentRoot, counterPath: null, officialModelProviders: ["openai"], history };
+  const tracker = new LocalCodexTokenTracker({ ...options, now: () => clock });
+  const rootHeader = sessionMeta(start, root, "openai");
+  write(root, [rootHeader, turnContext(start + 1000, parentTurn),
+    tokenCountWithCache(start + 1100, 2_614_206, 2_614_206, 2000, 500, 2000, 500)]);
+  // Copied history can have new timestamps and another session header.
+  const inherited = [rootHeader, turnContext(start + 8000, parentTurn), tokenCount(start + 9000, 2_614_206)];
+  const childRows = [spawned(child, root, "Alpha"), ...inherited, ...round(1, 522_742, 300, 100)];
+  write(child, childRows);
+  tracker.setCurrentThreadId(root);
+  for (let i = 0; i < 2; i++) {
+    const view = await tracker.refresh();
+    assert.equal(view.currentTaskTokens, 2_614_206);
+    assert.deepEqual(counts(view), [522_742]);
+    const total = metrics(view).currentTaskTokens;
+    assert.deepEqual([total.mainTokens, total.subagentTokens, total.exactTokens], [2_614_206, 522_742, 3_136_948]);
+    assert.equal(total.agents[0].tokens, 522_742);
+    assert.equal(typeof total.agents[0].name, "string");
+    assert.equal(view.todayTokens, 3_136_948, "issue #18 counts the two independent threads once");
+    assert.equal(historyTotal(), 3_136_948);
+  }
+
+  write(uuidAt(start + 7500, 8), childRows); // same session with a new runtime UUID
+  write(sibling, [spawned(sibling, root, "Beta"), ...round(2, 21, 10, 0)]);
+  write(nested, [spawned(nested, sibling, "Gamma"), ...round(3, 32, 20, 6)]);
+  write(fork, [sessionMeta(start + 5000, fork, "openai", { parent_thread_id: root }), ...round(4, 43, 40, 40)]);
+  tracker.setVisibleThreadIds([root, sibling, fork]);
+  const parallel = await tracker.refresh();
+  assert.deepEqual(counts(parallel), [21, 32, 522_742], "only spawned descendants contribute");
+  assert.equal(metrics(parallel).subagentCount.value, "3");
+  const cumulative = metrics(parallel).cacheHitRate;
+  assert.equal(cumulative.value, "25%");
+  assert.ok(Math.abs(cumulative.cacheBreakdown.subagentRate - 100 * 106 / 330) < 1e-9);
+  assert.ok(Math.abs(cumulative.cacheBreakdown.combinedRate - 100 * 606 / 2330) < 1e-9,
+    "weight by input, excluding repeated events, inherited context, outputs and ordinary forks");
+  const branch = tracker.getThreadView(sibling);
+  assert.deepEqual(counts(branch), [32], "a second window sees only its own descendants");
+  assert.equal(metrics(branch).subagentTokens.value, "32");
+  assert.equal(metrics(branch).currentTaskTokens.value, "53");
+  assert.equal(metrics(branch).mainThreadTokens.value, "21");
+  assert.equal(metrics(branch).cacheHitRate.value, "0%");
+  assert.deepEqual(metrics(branch).cacheHitRate.cacheBreakdown,
+    { subagentRate: 30, combinedRate: 20, hasSubagents: true, incomplete: false });
+  assert.equal(metrics(branch).taskTotalTokens, undefined);
+  assert.deepEqual(tracker.getThreadView(fork).subagents, []);
+  assert.equal(metrics(tracker.getThreadView(fork)).mainThreadTokens, undefined);
+  assert.equal(parallel.todayTokens, 3_136_948 + 21 + 32 + 43);
+  assert.equal(historyTotal(), parallel.todayTokens);
+
+  write(pending, [spawned(pending, sibling, "Delta"), tokenCount(start + 7001, 100), ...inherited]);
+  await tracker.refresh();
+  const partial = tracker.getThreadView(sibling);
+  const unknown = partial.subagents.filter(agent => agent.tokens === null);
+  assert.equal(unknown.length, 1, "inherited events alone are not a usage sample");
+  assert.equal(metrics(partial).subagentTokens.value, "32+");
+  assert.equal(metrics(partial).currentTaskTokens.value, "53+");
+  assert.equal(metrics({ ...partial, subagents: unknown }).subagentTokens.value, "--");
+  assert.equal(metrics({ ...partial, currentTaskTokens: null, subagents: unknown }).currentTaskTokens.value, "--");
+  appendFileSync(file(pending), [...round(5, 17, 9, undefined), ""].join("\n"));
+  const updated = await tracker.refresh();
+  const missingRates = { subagentRate: null, combinedRate: null, hasSubagents: true, incomplete: true };
+  assert.deepEqual(metrics(updated).cacheHitRate.cacheBreakdown, missingRates, "missing cache counts are not zero hits");
+  assert.deepEqual(counts(updated), [17, 21, 32, 522_742]);
+  assert.equal(metrics(tracker.getThreadView(sibling)).currentTaskTokens.value, "70");
+  assert.equal(updated.todayTokens, parallel.todayTokens + 17);
+  // Replayed sequences with different timestamps have different raw line hashes.
+  const replay = uuidAt(start + 12000, 9);
+  const sequence = offset => [
+    spawned(replay, sibling, "Echo"), turnContext(start + offset, uuidAt(start + 13000, 10)),
+    tokenCount(start + offset + 1, 5), tokenCount(start + offset + 2, 12, 7),
+  ];
+  write(replay, sequence(13000));
+  write(uuidAt(start + 14000, 11), sequence(14000));
+  const rotated = await tracker.refresh();
+  assert.deepEqual(counts(rotated), [12, 17, 21, 32, 522_742]);
+  assert.equal(rotated.todayTokens, updated.todayTokens + 12);
+  assert.equal(historyTotal(), rotated.todayTokens);
+
+  // One parent turn, five descendants. Attribution can arrive at completion.
+  const append = (id, ...rows) => appendFileSync(file(id), [...rows, ""].join("\n"));
+  const tag = (row, fields) => {
+    const item = JSON.parse(row);
+    return JSON.stringify({ ...item, payload: { ...item.payload, ...fields } });
+  };
+  const t = start + 20000;
+  const first = uuidAt(t, 20), second = uuidAt(t + 10000, 21);
+  const beta = uuidAt(t + 100, 22), delta = uuidAt(t + 300, 23);
+  append(root, taskStarted(t, first), tokenCountWithCache(t + 500, 2_614_306, 100, 2080, 540, 80, 40, 20),
+    taskComplete(t + 5000, first, null, 5000));
+  append(child, tag(turnContext(t + 100, uuidAt(t + 100, 24)), { root_turn_id: first }),
+    tokenCountWithCache(t + 600, 522_753, 11, 310, 110, 10, 10, 1), tokenCount(t + 6000, 522_755, 2));
+  append(sibling, tag(taskStarted(t + 100, beta), { turn_attribution: { parent_turn_id: first } }),
+    tokenCountWithCache(t + 700, 33, 12, 15, 1, 5, 1, 7));
+  append(nested, tag(taskStarted(t + 200, uuidAt(t + 200, 25)), { turn_attribution: { parent_turn_id: beta } }),
+    tokenCountWithCache(t + 800, 45, 13, 30, 6, 10, 0, 3), tokenCountWithCache(t + 801, 45, 13, 30, 6, 10, 0, 3));
+  append(pending, taskStarted(t + 300, delta), tokenCountWithCache(t + 900, 31, 14, 11, 0, 2, 0, 12),
+    tag(taskComplete(t + 1000, delta), { root_turn_id: first }));
+  append(replay, tag(taskStarted(t + 400, uuidAt(t + 400, 26)), { root_turn_id: first }),
+    tokenCountWithCache(t + 1100, 27, 15, 3, 0, 3, 0, 12));
+  const answered = await tracker.refresh();
+  assert.equal(answered.lastTurnTokens, 100);
+  assert.equal(answered.lastTurnCacheHitRate, 50);
+  assert.equal(answered.turnOutputSpeed, 4, "output speed uses only the parent's 20 output tokens over five seconds");
+  assert.deepEqual(metrics(answered).turnOutputSpeed.speedBreakdown, {
+    durationMs: 5000, subagentOutputTokens: 35, combinedOutputTokens: 55,
+    agentCount: 5, peakConcurrency: null, incomplete: true,
+  }, "incomplete timings do not discard deduplicated output or include late samples");
+  const answerCache = metrics(answered).lastTurnCacheHitRate;
+  assert.equal(answerCache.value, "50%");
+  assert.ok(Math.abs(answerCache.cacheBreakdown.subagentRate - 100 * 11 / 30) < 1e-9);
+  assert.ok(Math.abs(answerCache.cacheBreakdown.combinedRate - 100 * 51 / 110) < 1e-9);
+  const last = metrics(answered).lastTurnTokens;
+  assert.deepEqual([last.mainTokens, last.subagentTokens, last.exactTokens], [100, 65, 165]);
+  assert.deepEqual(last.agents.map(a => a.tokens).sort((a, b) => a - b), [11, 12, 13, 14, 15]);
+  assert.equal(last.value, "165", "late child usage belongs only to the cumulative total");
+
+  append(root, taskStarted(t + 10000, second), tokenCountWithCache(t + 10400, 2_614_356, 50, 2105, 540, 25, 0));
+  append(child, tag(taskStarted(t + 10100, uuidAt(t + 10100, 27)), { turn_attribution: { root_turn_id: second } }),
+    tokenCountWithCache(t + 10500, 522_760, 5, 314, 110, 4, 0));
+  append(sibling, turnContext(t + 10200, uuidAt(t + 10200, 28)), tokenCountWithCache(t + 10600, 40, 7, 20, 6, 5, 5));
+  const running = metrics(await tracker.refresh());
+  assert.equal(running.lastTurnTokens.value, "165", "new activity preserves the last completed answer");
+  assert.deepEqual(running.lastTurnCacheHitRate, answerCache);
+  append(root, taskComplete(t + 11000, second, null, 1000));
+  const finished = await tracker.refresh();
+  assert.deepEqual(finished.speedBreakdown, { durationMs: 1000, subagentOutputTokens: null,
+    combinedOutputTokens: null, agentCount: null, peakConcurrency: null, incomplete: true });
+  assert.equal(metrics(finished).lastTurnCacheHitRate.value, "0%");
+  assert.deepEqual(metrics(finished).lastTurnCacheHitRate.cacheBreakdown, missingRates, "untagged overlap leaves attribution incomplete");
+  const next = metrics(finished).lastTurnTokens;
+  assert.equal(next.incomplete, true, "time overlap alone cannot attribute an older untagged event");
+  assert.equal(next.value, "55+");
+  assert.equal(next.subagentTokens, 5);
+  assert.equal(finished.todayTokens, rotated.todayTokens + 165 + 2 + 50 + 5 + 7);
+  await tracker.stop();
+
+  // Reopen yesterday's task with only the root selected, including its rotated child.
+  const old = new Date(clock);
+  for (const filePath of tracker.sessionDiscovery.files) utimesSync(filePath, old, old);
+  const restored = new LocalCodexTokenTracker({ ...options, now: () => clock + 86400000 });
+  restored.setCurrentThreadId(root);
+  const reopened = await restored.refresh();
+  assert.deepEqual(counts(reopened), counts(finished));
+  assert.equal(metrics(reopened).lastTurnTokens.value, "55+");
+  assert.equal(reopened.todayTokens, 0);
+  assert.equal(historyTotal(), finished.todayTokens);
+
+  const liveAt = clock + 86400000 - 20000;
+  const liveId = uuidAt(liveAt, 30), a = uuidAt(liveAt + 100, 31), b = uuidAt(liveAt + 200, 32);
+  const output = (at, total, tokens) => tokenCountWithCache(at, total, 10, 5, 0, 5, 0, tokens);
+  append(root, taskStarted(liveAt, liveId));
+  append(child, tag(taskStarted(liveAt + 100, a), { root_turn_id: liveId }), output(liveAt + 300, 522_770, 4));
+  append(sibling, tag(taskStarted(liveAt + 200, b), { root_turn_id: liveId }), output(liveAt + 400, 50, 5));
+  const waiting = await restored.refresh();
+  assert.deepEqual(waiting.speedBreakdown, { durationMs: 20000, subagentOutputTokens: 9,
+    combinedOutputTokens: null, agentCount: 2, peakConcurrency: 2, incomplete: true });
+  assert.equal(metrics(waiting).lastTurnTokens.value, "55+");
+  append(root, output(liveAt + 500, 2_614_366, 5));
+  const liveView = await restored.refresh();
+  assert.equal(liveView.turnOutputSpeed, 0.25);
+  assert.deepEqual(metrics(liveView).turnOutputSpeed.speedBreakdown, { ...waiting.speedBreakdown,
+    combinedOutputTokens: 14, incomplete: false });
+  append(child, taskComplete(liveAt + 1000, a));
+  append(sibling, taskComplete(liveAt + 1500, b));
+  append(root, taskComplete(liveAt + 2000, liveId, null, 1800));
+  assert.deepEqual((await restored.refresh()).speedBreakdown, { ...liveView.speedBreakdown, durationMs: 1800 });
+
+  // Two reused agents whose turns meet at one boundary run serially.
+  const at = liveAt + 3000, serial = uuidAt(at, 33);
+  append(root, taskStarted(at, serial), output(at + 50, 2_614_376, 5), taskComplete(at + 3000, serial, null, 3000));
+  for (const [id, offset, total, tokens] of [[child, 100, 522_780, 4], [sibling, 1100, 60, undefined]]) {
+    const turn = uuidAt(at + offset, 34);
+    append(id, tag(taskStarted(at + offset, turn), { root_turn_id: serial }),
+      output(at + offset + 100, total, tokens), taskComplete(at + offset + 1000, turn));
+  }
+  assert.deepEqual((await restored.refresh()).speedBreakdown, { durationMs: 3000, subagentOutputTokens: null,
+    combinedOutputTokens: null, agentCount: 2, peakConcurrency: 1, incomplete: true });
+  await restored.stop();
+} finally {
+  rmSync(agentRoot, { recursive: true, force: true });
+}
+
 const midnightTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-midnight-token-test-"));
 try {
   const sessionRoot = path.join(midnightTrackerRoot, "sessions");
@@ -1814,7 +2155,7 @@ const noOfficialWindows = toOfficialUsageSource({ ...view, windows: [] }, now.ge
 assert.equal(noOfficialWindows.metrics.find((item) => item.id === "primaryReset").value, "--");
 const noSessionUsage = toSessionUsageSource({ ...view, currentThreadId: null, currentStatus: null, currentTaskTokens: null, lastTurnTokens: null, cacheHitRate: null, contextCompactions: null }, now.getTime());
 assert.equal(noSessionUsage.status, "unavailable");
-assert.equal(noSessionUsage.metrics.length, 10);
+assert.equal(noSessionUsage.metrics.length, 11);
 assert.ok(noSessionUsage.metrics.every(item => item.value === "--"));
 
 const cctq = normalizeCctqUsageView({

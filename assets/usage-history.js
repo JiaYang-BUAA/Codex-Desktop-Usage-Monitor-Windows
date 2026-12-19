@@ -420,5 +420,5 @@
     else if(focusPoint)panel.querySelector(`[data-history-focus="${focusPoint}"]`)?.focus();
     else if(focusClose)panel.querySelector('[data-history-close]')?.focus();
   }
-  registry.history={render, renderCharts};
+  registry.history={render, renderCharts, tokenDetail};
 })();

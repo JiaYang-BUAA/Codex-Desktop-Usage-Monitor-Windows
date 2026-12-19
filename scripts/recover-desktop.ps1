@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([int]$MonitorId, [int]$DesktopId, [long]$HandoffMs, [int]$Port, [string]$AttemptId, [switch]$RefreshIdentity, [switch]$UserUpdate)
+param([int]$MonitorId, [int]$DesktopId, [long]$HandoffMs, [long]$LostAtMs, [int]$Port, [string]$AttemptId, [switch]$RefreshIdentity, [switch]$UserUpdate)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'monitor-utils.ps1')
@@ -136,8 +136,8 @@ function Get-RecoveryWindowBlocker($App, $Process, [string]$ExpectedPath) {
   $exe = [regex]::Escape($ExpectedPath)
   if ($line -notmatch ('^(?:"{0}"|{0})(?:\s+(?<args>.+))?$' -f $exe)) { return 'command-path' }
   $arguments = [string]$Matches['args']
-  if (!$arguments) { return }
-  if ($AttemptId -notmatch '^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$') { return 'missing-attempt' }
+  if (!$arguments -and !$delayed) { return }
+  if (!$arguments -or $AttemptId -notmatch '^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$') { return 'missing-attempt' }
   $expected = "--codex-update-attempt=$AttemptId"
   if ($arguments -ne $expected -and $arguments -ne ('"' + $expected + '"')) { return 'unexpected-arguments' }
 }
@@ -150,9 +150,16 @@ function Invoke-DesktopRecovery {
   if ($env:CODEX_USAGE_DESKTOP_PATH -or $env:CODEX_USAGE_APP_USER_MODEL_ID -or
       $MonitorId -le 0 -or $DesktopId -le 0 -or !(Test-RecoveryOwner)) { return 'superseded' }
   $handoff = [DateTimeOffset]::FromUnixTimeMilliseconds($HandoffMs).UtcDateTime
+  $lost = [DateTimeOffset]::FromUnixTimeMilliseconds($LostAtMs).UtcDateTime
   $previous = [version](Get-CodexUsageState).desktop.version
-  if ($handoff -gt [datetime]::UtcNow -or [datetime]::UtcNow -gt $handoff.AddSeconds(90)) { return 'expired' }
-  $deadline = $handoff.AddSeconds(150)
+  # Preparation can take minutes while the old process is still working.
+  # Start the worker's budget at disconnect, retaining the original idle cutoff.
+  $now = [datetime]::UtcNow
+  if ($handoff -gt $now -or $lost -gt $now -or $now -gt $lost.AddSeconds(90) -or
+      $handoff -gt $lost.AddSeconds(2) -or $handoff -lt $lost.AddMinutes(-15)) { return 'expired' }
+  $delayed = $handoff -lt $lost.AddSeconds(-60)
+  if ($delayed -and !$AttemptId) { return 'unconfirmed reason=missing-attempt' }
+  $deadline = $lost.AddSeconds(150)
   $package = $null
   $candidateId = 0
   $activated = $false
@@ -175,7 +182,9 @@ function Invoke-DesktopRecovery {
           # Only compete for the first launch after a confirmed version change.
           # Never reopen a replacement the user has already closed.
           if ($candidateId) { return 'closed' }
-          if (!$activated) {
+          # An older handoff cannot authorize a speculative launch. Wait for
+          # the updater's matching process before allowing a single reopen.
+          if (!$activated -and (!$delayed -or $reopened)) {
             $selected = Resolve-CodexUsageAvailablePort -PreferredPort $Port
             if (!(Test-RecoveryOwner)) { return 'superseded' }
             if (!@(Get-CodexUsageDesktopProcesses).Count) {
@@ -202,6 +211,13 @@ function Invoke-DesktopRecovery {
         if ($hasPort -or ($app.HasWindow -and ($immediate -or $settled))) {
           $active = Resolve-CodexUsageCdpPort $Port
           if (!(Test-RecoveryOwner)) { return 'superseded' }
+          # Verify the target before any quit. A delayed update must also
+          # prove its identity before connecting to the replacement.
+          $needsReopen = !$active -and !$hasPort -and !$connectionErrors
+          if (!$reopened -and ($delayed -or $needsReopen)) {
+            $blocker = Get-RecoveryWindowBlocker $app $process $expected
+            if ($blocker) { return "unconfirmed reason=$blocker" }
+          }
           if ($active) {
             try { Connect-RecoveredMonitor $active } catch {
               if (++$connectionErrors -ge 3) { throw }
@@ -212,13 +228,11 @@ function Invoke-DesktopRecovery {
             if ($activated) { return 'launched' }
             return 'reconnected'
           }
-          if ($hasPort -or $connectionErrors) {
+          if (!$needsReopen) {
             Start-Sleep -Milliseconds 500
             continue
           }
           if ($reopened) { return 'unconfirmed reason=second-reopen' }
-          $blocker = Get-RecoveryWindowBlocker $app $process $expected
-          if ($blocker) { return "unconfirmed reason=$blocker" }
           $node = Resolve-CodexUsageNodePath
           if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
           Initialize-RecoveryQuit

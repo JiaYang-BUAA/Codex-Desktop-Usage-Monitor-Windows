@@ -13,6 +13,12 @@ const input={dashboardStats:{sessions:[{id:"1",project:"AFDX",days:rows}]}};
 const today=summarize(input,1,now),monthly=summarize(input,30,now);
 assert.equal(today.total,120);assert.equal(today.cached,80);assert.equal(today.calls,2);assert.equal(today.sessions.length,1);
 assert.equal(monthly.total,150);assert.equal(monthly.daily.reduce((n,r)=>n+r.total,0),monthly.sessions.reduce((n,r)=>n+r.tokens,0));assert.equal(monthly.models[0][1],150);
+assert.equal(monthly.byProject.get("AFDX").get("test"),150);
+for(const [models,missing] of [[{mini:40},80],[{mini:200},120],[undefined,120]]){
+  const sample=summarize({dashboardStats:{sessions:[{project:"demo",days:[{...rows[0],models}]}]}},1,now);
+  assert.equal(sample.byProject.get("demo").get("未识别模型"),missing);
+  assert.equal(sample.models.reduce((sum,[,n])=>sum+n,0),sample.total,"unknown model usage never inflates totals");
+}
 assert.equal(summarize({usageHistory:{tokenBuckets:[{start:now-1000,totalTokens:21,inputTokens:20,cachedInputTokens:10,outputTokens:1}]}},1,now).total,21);
 console.log("PASS: date filter, project/session totals, token composition and history fallback");
 
@@ -115,7 +121,12 @@ try {
     + snapshot(500_000, 20, 430) + call(41, "private-key", "sk-invalidkey")
     + event(42, "event_msg", { type: "token_count", thread_id: parent,
       info: { last_token_usage: usage(800), total_token_usage: usage(800) } }));
+  // These changes run milliseconds apart on Windows, unlike the simulated clock.
+  const dirTime = new Date(base - 86_400_000);
+  await fs.utimes(archive, dirTime, dirTime);
+  await fs.utimes(log, dirTime, dirTime);
   const limited = await query(6);
+  assert.equal(limited.allTime, false);
   assert.equal(dayOf(limited, edge).tokens, 10, "30 calendar days by local date, excluding future and foreign records");
   assert.ok(!JSON.stringify(limited).includes("sk-invalidkey"));
   assert.equal(summarize({ dashboardStats: limited }, 30, limited.at).total, 163);
@@ -125,6 +136,65 @@ try {
   await cancelled;
   assert.equal(dayOf(await query(8), parent).tokens, 140, "a cancelled worker can restart");
   console.log("PASS: dashboard worker, resumed logs, forks, usage records, incremental reads and privacy");
+
+  // An old archive outside even a 365-day filter, plus a duplicate saved
+  // under a different filename. Both the file times and event times are old.
+  const ancient = new Date(base);
+  ancient.setFullYear(ancient.getFullYear() - 2);
+  const offset = ancient.getTime() - base;
+  const oldId = uuid(ancient.getTime()), oldTurn = uuid(ancient.getTime() + 1);
+  const past = event(offset, "session_meta", { id: oldId, cwd: "C:\\private-folder\\omega" })
+    + start(offset + 1, oldTurn) + call(offset + 2, "tool-old", "read_file")
+    + snapshot(offset + 3, 81, 81) + record(offset + 4, oldId, oldTurn, "past", 81);
+  for (const dir of [archive, log]) {
+    const file = path.join(dir, "prior.jsonl");
+    await fs.writeFile(file, past);
+    await fs.utimes(file, ancient, ancient);
+    await fs.utimes(dir, dirTime, dirTime);
+  }
+  const all = step => dashboardSnapshot({ home, now: base + 1000 + step * 46_000, allTime: true });
+  const [recent, history, concurrent] = await Promise.all([query(9), all(9), all(9)]);
+  assert.equal(dayOf(recent, oldId), undefined, "the initial scan skips inactive old archives");
+  assert.equal(recent.allTime, false);
+  assert.equal(history.allTime, true);
+  assert.equal(history, concurrent, "concurrent upgrades share a single expanded scan");
+  assert.equal(history, await query(9), "a smaller range can use the full snapshot");
+  const old = dayOf(history, oldId);
+  assert.deepEqual([old.tokens, old.turns, old.tools.read_file], [81, 1, 1]);
+  assert.equal(history.sessions.find(s => s.id === oldId).project, "omega");
+  assert.ok(!JSON.stringify(history).includes("private-"));
+  const totalFor = (data, id) => data.sessions.find(s => s.id === id).days.reduce((sum, d) => sum + d.tokens, 0);
+  assert.equal(totalFor(history, edge), 410, "restores pre-cutoff events from an already indexed file");
+  assert.equal(summarize({ dashboardStats: history }, 30, history.at).total, 163);
+  assert.equal((await query(10)).allTime, true, "refreshing a narrower view keeps the complete index");
+  assert.equal(totalFor(await all(11), edge), 430, "future events enter the totals when their time arrives");
+
+  const next = new Date(base);
+  next.setHours(24, 0, 0, 0);
+  const before = await dashboardSnapshot({ home, now: next.getTime() - 1, allTime: true });
+  const after = await dashboardSnapshot({ home, now: next.getTime() });
+  assert.notEqual(before, after, "a snapshot must not survive local midnight even inside the 45-second TTL");
+  assert.equal(after.allTime, true);
+  assert.equal(totalFor(after, edge), 430);
+  assert.equal(dayOf(after, oldId).tokens, 81);
+  await disposeDashboard();
+  const fresh = await dashboardSnapshot({ home, now: next.getTime() });
+  assert.equal(fresh.allTime, false);
+  assert.equal(totalFor(fresh, edge), 20, "30-day range rolls forward on a new local day");
+  assert.equal(totalFor(await dashboardSnapshot({ home, now: next.getTime(), allTime: true }), edge), 430);
+  // A resumed archive can be saved without a final newline, or rewritten in
+  // place with a larger file. Test both UTF-8 tail recovery and boundary checks.
+  const file = path.join(archive, "prior.jsonl");
+  const tail = Buffer.from(record(offset + 5, oldId, oldTurn, "测试", 18).trimEnd());
+  const split = tail.indexOf("测") + 1;
+  const refresh = n => dashboardSnapshot({ home, now: next.getTime() + n * 46_000, allTime: true });
+  await fs.appendFile(file, tail.subarray(0, split));
+  assert.equal(totalFor(await refresh(1), oldId), 81);
+  await fs.appendFile(file, tail.subarray(split));
+  assert.equal(totalFor(await refresh(2), oldId), 99);
+  await fs.writeFile(file, past + record(offset + 6, oldId, oldTurn, "replacement", 12) + " ".repeat(1024) + "\n");
+  assert.equal(totalFor(await refresh(3), oldId), 93);
+  console.log("PASS: all-time archive coverage, concurrent range expansion and local midnight rollover");
 } finally {
   await disposeDashboard();
   await fs.rm(home, { recursive: true, force: true });

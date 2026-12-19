@@ -1,9 +1,10 @@
-import { lstat, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { parseLocalTokenUsageEvent, parseLocalTokenContextEvent } from "./usage-client.mjs";
-import { logBoundary, mergeTokenRecords, parseUsageRecord, readContextLines, uuidTime } from "./session-context.mjs";
 
 const THREAD = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RELEVANT = /"(?:session_meta|turn_context|task_started|turn_started|token_usage_record|token_count|function_call|custom_tool_call)"/;
@@ -12,6 +13,28 @@ const SNAPSHOT_MS = 45_000;
 const IDLE_MS = 75_000;
 const cache = new Map();
 const directories = new Map();
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+
+// A replay can have fresh event timestamps. Only v7 IDs encode the original time.
+function uuidTime(id, fallback) {
+  return THREAD.test(id) && id[14] === "7" ? Number.parseInt(id.slice(0, 13).replace("-", ""), 16) : fallback;
+}
+
+// Per-response records and legacy token_count usually describe the same calls.
+// First pair matching totals, then keep only unpaired legacy calls.
+function mergeTokenRecords(records, fallback) {
+  if (!records.length) return fallback;
+  if (records.length >= fallback.length) return records;
+  const outstanding = new Map();
+  for (const record of records) outstanding.set(record.total, (outstanding.get(record.total) || 0) + 1);
+  const rest = fallback.filter(record => {
+    const n = outstanding.get(record.total);
+    if (!n) return true;
+    outstanding.set(record.total, n - 1);
+    return false;
+  });
+  return [...records, ...rest.slice(records.length - fallback.length)];
+}
 
 function label(value, fallback) {
   if (typeof value !== "string" || !/^[\p{L}\p{N}_.:+-]{1,80}$/u.test(value) || /^sk-/i.test(value)
@@ -33,8 +56,10 @@ async function listFiles(dir, files, visited, stats) {
     if (!info.isDirectory() || info.isSymbolicLink()) return;
     visited.add(dir);
     let entry = directories.get(dir);
-    if (!entry || entry.mtime !== info.mtimeMs) {
-      entry = { mtime: info.mtimeMs, names: await readdir(dir, { withFileTypes: true }) };
+    // Discover newly restored archives on the first all-time request even on
+    // file systems where rapid directory changes have identical timestamps.
+    if (!entry || entry.mtime !== info.mtimeMs || (stats.allTime && !entry.allTime)) {
+      entry = { mtime: info.mtimeMs, allTime: stats.allTime, names: await readdir(dir, { withFileTypes: true }) };
       directories.set(dir, entry);
     }
     for (const item of entry.names) {
@@ -46,7 +71,7 @@ async function listFiles(dir, files, visited, stats) {
   }
 }
 
-function consume(state, line, item, cutoff) {
+function consume(state, line, item) {
   const p = item.payload ?? {};
   if (item.type === "session_meta") {
     if (state.header) return;
@@ -81,7 +106,6 @@ function consume(state, line, item, cutoff) {
     state.project = projectName(p.cwd) ?? state.project;
     state.model = label(p.model, state.model);
   }
-  if (at < cutoff) return;
   if (e) {
     if (e.totalTokens !== null && e.totalTokens === previous) return;
     state.events.push({ kind: "snapshot", key: e.identity, at, turn: turn || state.turn,
@@ -90,9 +114,14 @@ function consume(state, line, item, cutoff) {
     return;
   }
   if (item.type === "token_usage_record") {
-    const r = parseUsageRecord(item, state.id);
-    if (!r) return;
-    state.events.push({ ...r, kind: "record", model: label(r.model, state.model), turn: r.turnId || state.turn });
+    const usage = p.usage;
+    const total = count(usage?.total_tokens ?? usage?.totalTokens);
+    if (total === null) return;
+    const key = String(p.response_id || p.responseId || `${turn}:${at}:${total}`);
+    state.events.push({ kind: "record", key, at, turn: turn || state.turn,
+      model: label(p.model, state.model), total, input: count(usage.input_tokens ?? usage.inputTokens),
+      cached: count(usage.cached_input_tokens ?? usage.cachedInputTokens),
+      output: count(usage.output_tokens ?? usage.outputTokens) });
     return;
   }
   if (start) {
@@ -104,6 +133,55 @@ function consume(state, line, item, cutoff) {
   }
 }
 
+// Never keep raw lines in the cache. Limit memory even for large images and tool
+// output. If the writer stopped midway through a line, retry from its byte offset.
+async function readLog(file, state, size) {
+  const start = state.offset;
+  if (start >= size) return start;
+  let offset = start, lineStart = start, parts = [], oversized = false;
+  const finishLine = partial => {
+    if (oversized) return !partial;
+    const line = (parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8");
+    const matches = RELEVANT.test(line);
+    if (!partial && !matches) return true;
+    let row;
+    try { row = JSON.parse(line); } catch { return !partial; }
+    if (row?.type && matches) consume(state, line, row);
+    return true;
+  };
+  const stream = createReadStream(file, { start, end: size - 1, highWaterMark: 128 * 1024 });
+  for await (const chunk of stream) {
+    let from = 0;
+    while (from < chunk.length) {
+      const newline = chunk.indexOf(10, from);
+      const end = newline < 0 ? chunk.length : newline;
+      if (offset + end - lineStart > 4 * 1024 * 1024) oversized = true;
+      if (!oversized) parts.push(chunk.subarray(from, end));
+      if (newline < 0) break;
+      finishLine(false);
+      from = newline + 1;
+      lineStart = offset + from;
+      oversized = false;
+      parts = [];
+    }
+    offset += chunk.length;
+  }
+  if (offset !== size) throw new Error("Log changed during read");
+  return lineStart === offset || finishLine(true) ? offset : lineStart;
+}
+
+// A growing file may have been rewritten in place. Compare a small boundary
+// before appending to an existing index. These bytes stay local to the reader.
+async function logBoundary(file, end) {
+  const handle = await open(file, "r");
+  try {
+    const bytes = Buffer.alloc(Math.min(end, 128));
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, end - bytes.length);
+    if (bytesRead !== bytes.length) throw new Error("Log changed during read");
+    return createHash("sha256").update(bytes).digest("hex");
+  } finally { await handle.close(); }
+}
+
 async function scan(file, cutoff) {
   const info = await lstat(file);
   if (!info.isFile() || info.isSymbolicLink() || info.mtimeMs < cutoff || !info.size) return null;
@@ -113,7 +191,9 @@ async function scan(file, cutoff) {
   const extend = same && info.size > old.size && old.boundary === await logBoundary(file, old.offset);
   const state = extend ? old : { offset: 0, events: [], model: "未记录模型", turn: "unknown" };
   state.summary = null;
-  state.offset = await readContextLines(file, state.offset, info.size, (line, row) => consume(state, line, row, cutoff), RELEVANT);
+  // Keep all events from files we already have to read. A resumed session can
+  // span the cutoff, and expanding the range must not rescan a multi-GB log.
+  state.offset = await readLog(file, state, info.size);
   state.boundary = await logBoundary(file, state.offset);
   Object.assign(state, { size: info.size, mtime: info.mtimeMs, ino: info.ino, birth: info.birthtimeMs });
   cache.set(file, state);
@@ -136,10 +216,6 @@ function summarize(id, files, cutoff, now) {
   }
   // Resume and archive files can contain both overlapping and disjoint history.
   // Merge by the first session_meta ID, then de-duplicate across all segments.
-  for (const file of files) {
-    if (file.cutoff !== undefined && file.cutoff < cutoff) file.events = file.events.filter(e => e.at >= cutoff);
-    file.cutoff = cutoff;
-  }
   const events = (single ? single.events : files.flatMap(file => file.events)).sort((a, b) => a.at - b.at);
   let previous = null, until = Infinity;
   for (const e of events) {
@@ -182,13 +258,13 @@ function summarize(id, files, cutoff, now) {
   return value;
 }
 
-async function collect(home, now) {
+async function collect(home, now, allTime) {
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - WINDOW_DAYS + 1);
-  const cutoff = start.getTime();
+  const cutoff = allTime ? -Infinity : start.getTime();
   const files = [], visited = new Set(), bySession = new Map();
-  const result = { at: now, skipped: 0, sessions: [] };
+  const result = { at: now, skipped: 0, sessions: [], allTime };
   for (const root of ["sessions", "archived_sessions"]) {
     await listFiles(path.join(home, root), files, visited, result);
   }
@@ -235,8 +311,9 @@ export function disposeDashboard() {
 export async function dashboardSnapshot({
   home = process.env.CODEX_HOME || (process.env.USERPROFILE && path.join(process.env.USERPROFILE, ".codex")),
   now = Date.now(),
+  allTime = false,
 } = {}) {
-  if (!home) return { at: now, skipped: 0, sessions: [] };
+  if (!home) return { at: now, skipped: 0, sessions: [], allTime };
   home = path.resolve(home);
   if (active && active.home !== home) disposeDashboard();
   if (!active) {
@@ -259,22 +336,29 @@ export async function dashboardSnapshot({
     worker.on("error", failed);
     worker.on("exit", failed);
   }
-  if (active.pending) return active.pending;
-  const age = now - active.snapshot?.at;
-  if (age >= 0 && age < SNAPSHOT_MS) return active.snapshot;
-  clearTimeout(active.timer);
   const state = active;
+  // Multiple windows share a worker. If a 30-day scan is in progress, wait for
+  // it before expanding the index, and share a single expansion among callers.
+  while (state.pending) {
+    await state.pending;
+    if (state !== active) throw new Error("Dashboard scan cancelled");
+  }
+  const snapshot = state.snapshot;
+  const age = now - snapshot?.at;
+  if (age >= 0 && age < SNAPSHOT_MS && (!allTime || snapshot.allTime) &&
+      new Date(now).toDateString() === new Date(snapshot.at).toDateString()) return snapshot;
+  clearTimeout(state.timer);
   state.worker.ref();
   state.pending = new Promise((resolve, reject) => {
     state.resolve = resolve;
     state.reject = reject;
-    state.worker.postMessage(now);
+    state.worker.postMessage({ now, allTime: allTime || snapshot?.allTime === true });
   });
   return state.pending;
 }
 
 if (!isMainThread && workerData?.dashboard) {
-  parentPort.on("message", async now => parentPort.postMessage(await collect(workerData.home, now)));
+  parentPort.on("message", async ({ now, allTime }) => parentPort.postMessage(await collect(workerData.home, now, allTime)));
 } else if (isMainThread && process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   process.stdout.write(JSON.stringify(await dashboardSnapshot()));
 }

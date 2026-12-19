@@ -51,6 +51,8 @@
   "scripts/usage-client.mjs",
   "scripts/usage/scheduling.mjs",
   "scripts/usage/history.mjs",
+  "scripts/usage/credits.mjs",
+  "scripts/usage/backfill.mjs",
   "scripts/validate-provider.mjs",
   "tests/provider-persistence.ps1",
   "tests/auto-updater.mjs",
@@ -68,16 +70,12 @@
   "tests/desktop-recovery.ps1",
   "tests/usage-client.mjs",
   "tests/usage-history.mjs",
+  "tests/usage-backfill.mjs",
   "tests/usage-monitor-lifecycle.mjs",
   "tests/ui-settings.mjs",
   "assets/usage-dashboard.js",
   "scripts/dashboard-stats.mjs",
   "tests/dashboard.mjs",
-  "assets/usage-context.js",
-  "scripts/session-context.mjs",
-  "tests/session-context.mjs",
   "tests/usage-tabs.mjs",
-  "docs/images/usage-dashboard.png",
-  "docs/images/conversation-tabs.png",
-  "docs/images/session-context.png"
+  "docs/images/usage-dashboard.png"
 ]
