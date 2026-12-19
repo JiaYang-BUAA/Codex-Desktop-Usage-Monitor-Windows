@@ -30,11 +30,21 @@ export function creditBalance(snapshot) {
   return decimal(snapshot?.credits?.balance);
 }
 
-export function creditMetric(id, label, value) {
+function twoDecimals(amount) {
+  const [whole, fraction = ""] = amount.split(".");
+  // decimal() already stripped trailing zeroes. Don't turn a small debit into zero.
+  if (whole === "0" && fraction.startsWith("00")) return "<0.01";
+  const digits = fraction.padEnd(3, "0");
+  const cents = BigInt(whole + digits.slice(0, 2)) + (digits[2] >= "5" ? 1n : 0n);
+  return String(cents / 100n) + "." + String(cents % 100n).padStart(2, "0");
+}
+
+export function creditMetric(id, label, value, estimated = false) {
   const exactCredits = decimal(value);
-  const [whole, fraction] = (exactCredits ?? "--").split(".");
+  const [whole, fraction] = (exactCredits === null ? "--" : twoDecimals(exactCredits)).split(".");
   const formatted = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (fraction ? "." + fraction : "");
-  return { id, label, value: formatted, display: `${label} ${formatted}`, exactCredits, defaultVisible: false };
+  return { id, label, value: formatted, display: `${label} ${formatted}`, exactCredits,
+    estimated: estimated && exactCredits !== null, defaultVisible: false };
 }
 
 // Keep the first and most recent observation of a plateau. Replaying the same
@@ -135,10 +145,15 @@ export class CreditLedger {
       else if (subtract(a.balance, b.balance) === null) invalidAt = b.at;
       else drops.push(b.at);
     }
-    const incomplete = rows.some(row => row.last >= this.since && (row.todayFirst <= first?.at || row.last > last?.at));
-    const todayCredits = first?.at < last?.at && !invalidAt && !incomplete
-      ? subtract(first.balance, last.balance) : null;
+    // A missing opening balance can yield a partial estimate. A later debit
+    // without a balance, a conflicting sample or any increase cannot.
+    const covered = first?.at < last?.at && invalidAt === null && !rows.some(row => row.last > last.at);
+    const missingOpening = covered && rows.some(row => row.last >= this.since && row.todayFirst <= first.at);
+    const drop = covered ? subtract(first.balance, last.balance) : null;
+    const todayCredits = missingOpening ? null : drop;
+    const dailyNet = missingOpening && this.since === this.dayStart ? drop : null;
     return this.cache = {
+      dailyNet,
       revision: this.revision, providers, rows, points, invalidAt, drops, todayCredits,
       creditsBalance: conflictAt === last?.at ? null : last?.balance ?? null,
     };

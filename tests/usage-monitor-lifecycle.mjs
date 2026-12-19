@@ -596,6 +596,10 @@ try {
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-source="quota-token"]'), null);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showQuotaToken, undefined);
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-config-trigger")].map((button) => button.textContent), ["配置", "配置"]);
+  // Both forms share the same button. Mixing currentColor with Canvas used to hide its label.
+  const submitStyle = host.shadowRoot.querySelector("style").textContent.match(/\.usage-config-submit\s*\{([^}]*)\}/)[1];
+  assert.match(submitStyle, /color:\s*white;/);
+  assert.match(submitStyle, /background:\s*#147f69;/);
   host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
   let accountForm = host.shadowRoot.querySelector('[data-config-source="api-account"]');
   assert.ok(accountForm);
@@ -606,7 +610,8 @@ try {
   assert.match(accountForm.querySelector('[data-config-field="token"]').closest(".usage-config-field").querySelector(".usage-config-hint").textContent, /不显示已保存的凭据/);
   assert.equal(accountForm.querySelector('[data-config-field="initialTokens"]').value, "123456");
   assert.match(accountForm.querySelector('[data-config-field="initialTokens"]').closest(".usage-config-field").querySelector(".usage-config-hint").textContent, /完整整数/);
-  accountForm.requestSubmit();
+  accountForm.querySelector(".usage-config-submit").click();
+  assert.equal(host.shadowRoot.querySelector(".usage-config-submit:disabled").textContent, "正在验证并保存…");
   assert.equal(configurationPayloads.length, 1);
   assert.equal(configurationPayloads[0].type, "api-account");
   assert.equal(configurationPayloads[0].token, "");
@@ -616,6 +621,7 @@ try {
     configuration: window.__CODEX_USAGE_MONITOR_CONFIGURATION__,
   }), true);
   assert.match(host.shadowRoot.querySelector(".usage-config-status").textContent, /安全保存/);
+  assert.equal(host.shadowRoot.querySelector(".usage-config-submit:enabled").textContent, "保存配置");
   host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
   host.shadowRoot.querySelector('[data-configure-source="acme"]').click();
   const configuredProviderForm = host.shadowRoot.querySelector('[data-config-source="acme"]');
@@ -624,7 +630,7 @@ try {
   assert.equal(configuredProviderForm.querySelector(".usage-config-disclosure > summary").textContent, "连接设置");
   assert.equal(configuredProviderForm.querySelector(".usage-config-disclosure").open, false);
   assert.doesNotMatch(configuredProviderForm.textContent, /CCTQ/);
-  configuredProviderForm.requestSubmit();
+  configuredProviderForm.querySelector(".usage-config-submit").click();
   assert.equal(configurationPayloads.length, 2);
   assert.equal(configurationPayloads[1].type, "api-key");
   assert.equal(configurationPayloads[1].preset, undefined);
@@ -1469,8 +1475,8 @@ try {
   assert.equal(persistedPayloads.at(-1).showUsageDashboard, true, "older settings default to the dashboard being visible");
   const preview = window.__CODEX_USAGE_MONITOR_STATE__;
   const mockCredits = structuredClone(withAgents);
-  mockCredits.sources.official.metrics.push({ id: "creditsBalance", value: "12,345.6" }, { id: "todayCredits", value: "0" });
-  mockCredits.sources.session = toSessionUsageSource({ ...agentView, sessionCredits: "0.25" });
+  mockCredits.sources.official = toOfficialUsageSource({ creditsBalance: "12345.604", dailyNet: "0.257" });
+  mockCredits.sources.session = toSessionUsageSource({ ...agentView, sessionCredits: "0.008" });
   const summaryPin = id => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
   preview.updateUsage(mockCredits);
   for (const minimalMode of [false, true]) {
@@ -1485,14 +1491,18 @@ try {
       agentInput(id).click();
       assert.equal(summaryPin(id), null, id);
     }
-    for (const [id, expected] of [["creditsBalance", "12,345.6"], ["todayCredits", "0"], ["sessionCredits", "0.25"]]) {
+    for (const [id, expected, raw] of [["creditsBalance", "12,345.60", "12345.604"],
+      ["todayCredits", minimalMode ? "估0.26" : "估 0.26", "0.257"], ["sessionCredits", "<0.01", "0.008"]]) {
       const pin = host.shadowRoot.querySelector(`input[data-metric="${id}"]`);
-      assert.ok(pin.getAttribute("aria-description").length > 12);
+      assert.ok(pin.getAttribute("aria-description").includes(raw));
+      assert.equal(pin.closest(".usage-detail-row").querySelector(".usage-detail-value").textContent,
+        id === "todayCredits" ? "估 0.26" : expected);
       pin.click();
       assert.ok(summaryPin(id).textContent.endsWith(expected));
       if (minimalMode) assert.equal(summaryPin(id).textContent, expected);
-      assert.ok(summaryPin(id).title.includes("Credits"));
+      assert.ok(summaryPin(id).title.includes(raw + " Credits"));
     }
+    assert.match(summaryPin("todayCredits").title, /缺少今天首次用量前的余额/);
     agentInput("mainThreadTokens").click();
     agentInput("currentTaskTokens").click();
     assert.ok(summaryPin("mainThreadTokens") && summaryPin("currentTaskTokens"));
@@ -1503,6 +1513,17 @@ try {
     preview.updateUsage(mockCredits);
     assert.ok(!agentInput("currentTaskTokens").checked && !agentInput("mainThreadTokens").checked);
   }
+  preview.applySettings({ unifiedMetricsVersion: 2, englishUi: true, minimalMode: true, metrics: { session: [], official: ["todayCredits"] } });
+  assert.equal(summaryPin("todayCredits").textContent, "Est.0.26");
+  assert.match(summaryPin("todayCredits").title, /No reading preceded the first usage/);
+  mockCredits.sources.official = toOfficialUsageSource({ todayCredits: "0.26" });
+  preview.updateUsage(mockCredits);
+  assert.equal(summaryPin("todayCredits").textContent, "0.26");
+  assert.doesNotMatch(summaryPin("todayCredits").title, /No reading preceded/);
+  mockCredits.sources.official = toOfficialUsageSource({});
+  preview.updateUsage(mockCredits);
+  assert.equal(summaryPin("todayCredits").textContent, "--");
+  assert.doesNotMatch(summaryPin("todayCredits").title, /Unrounded/);
   preview.updateUsage(usage);
   const previousTotals = { metrics: { session: ["taskTotalTokens", "lastTurnTokens"], official: ["primaryRemaining"] },
     metricOrder: ["official:primaryRemaining", "session:taskTotalTokens", "session:lastTurnTokens"], unifiedMetricsVersion: 2 };

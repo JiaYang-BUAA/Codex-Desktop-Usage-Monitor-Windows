@@ -32,6 +32,8 @@
       back: "返回",
       saveConfiguration: "保存配置",
       savingConfiguration: "正在验证并保存…",
+      estimatedCredits: "估 {value}",
+      rawCredits: "未舍入数值 · {value} Credits",
       configurationSaved: "配置已安全保存，监视器正在重新加载…",
       configurationUnavailable: "配置服务暂不可用，请重新启动监视器后再试。",
       configurationFailed: "配置保存失败。",
@@ -141,9 +143,10 @@
         subagentLastTurnCacheHitRate: "上轮已完成回答中子 Agent 的缓存命中率。",
         combinedTurnOutputSpeed: "主会话和子 Agent 可归属的输出 Token（含推理）合计除以整轮用时。",
         subagentTurnOutputSpeed: "子 Agent 的输出 Token（含推理）合计除以主会话整轮用时，含等待时间。",
-        creditsBalance: "官方主额度池返回的可用 Credits 余额。余额为零显示 0，未取得有效读数时显示 --。",
-        todayCredits: "按本地时间估算今日首次用量前至最近一次的余额降幅。缺少基线、余额增加或读数冲突时显示 --。",
-        sessionCredits: "根据本机余额快照估算。仅当首次用量前 5 分钟内有基线、末次有余额且扣减与本会话吻合时显示。跨日、并发或归属不清显示 --。其他设备的活动可能影响估算。",
+        creditsBalance: "官方主额度池返回的可用 Credits 余额。余额为零显示 0.00，未取得有效读数时显示 --。",
+        todayCredits: "用今天首次用量前的余额减去最新余额，可能包含其他设备的消耗。读数不足、余额回升、读数冲突或末次用量缺少余额时显示 --。",
+        partialCredits: "估 · 缺少今天首次用量前的余额。用今天首个可见余额减去最新余额，可能漏计首笔消耗或包含其他设备的消耗。",
+        sessionCredits: "用本会话首次用量前 5 分钟内的余额减去末次用量时的余额。跨日、并发或扣减归属不清时显示 --。其他设备的活动可能影响估算。",
         partialTokens: "+ 表示仅合计已确认的用量，-- 表示暂无记录。",
         lastTurnTokens: "最近一次已完成回答的用量。只计入能确认属于该轮的子 Agent 用量。",
         cacheHitRate: "主会话累计缓存命中率，不含子 Agent。",
@@ -246,6 +249,8 @@
       back: "Back",
       saveConfiguration: "Save configuration",
       savingConfiguration: "Validating and saving…",
+      estimatedCredits: "Est. {value}",
+      rawCredits: "Unrounded value · {value} Credits",
       configurationSaved: "Saved securely. Reloading the monitor…",
       configurationUnavailable: "Configuration service is unavailable. Restart the monitor and try again.",
       configurationFailed: "Could not save the configuration.",
@@ -360,7 +365,8 @@
         combinedTurnOutputSpeed: "All attributed output tokens including reasoning divided by the full turn duration.",
         subagentTurnOutputSpeed: "Subagent output tokens including reasoning divided by the full main turn duration, including waits.",
         creditsBalance: "Available Credits in the official primary pool. Zero is a valid reading. Missing balances show --.",
-        todayCredits: "Estimated drop in the account balance since before the first usage today, in local time. Missing baselines, top-ups and conflicting readings show --.",
+        todayCredits: "Balance before today's first usage minus the latest balance, including other devices. Missing or conflicting readings, a balance increase, or usage after the last reading show --.",
+        partialCredits: "Estimated from today's first observed balance minus the latest balance. No reading preceded the first usage, so this may miss initial spending or include other devices.",
         sessionCredits: "Estimated from a balance within five minutes before first usage and a final reading. Each drop must match this chat. Overlaps, missing data or chats spanning days show --. Other devices may affect estimates.",
         cacheFormula: "The combined rate divides cached input tokens by all input tokens across the main chat and its subagents.",
         cacheMissing: "Some cache or turn records are missing. Unavailable rates appear as --.",
@@ -440,6 +446,10 @@
     t.comparison = dictionary.comparison;
     t.compareLabels = dictionary.compareLabels;
     t.metricHint = (id, accountType, metric = {}, speeds) => {
+      if (["creditsBalance", "todayCredits", "sessionCredits"].includes(id) && metric.exactCredits != null) {
+        const key = id === "todayCredits" && metric.estimated ? "partialCredits" : id;
+        return dictionary.metricHints[key] + "\n" + t("rawCredits", { value: metric.exactCredits });
+      }
       if (accountType === "session") {
         if (speeds && metric.speedBreakdown) {
           const { agentCount, peakConcurrency } = metric.speedBreakdown;

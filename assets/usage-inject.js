@@ -139,6 +139,8 @@
       estimated: item.estimated === true,
       incomplete: item.incomplete === true,
       exactTokens: tokenCount(item.exactTokens),
+      exactCredits: typeof item.exactCredits === "string" && /^\d{1,36}(?:\.\d{1,24})?$/.test(item.exactCredits)
+        ? item.exactCredits : null,
       mainTokens: tokenCount(item.mainTokens),
       subagentTokens: tokenCount(item.subagentTokens),
       speedBreakdown: id === "turnOutputSpeed" && item.speedBreakdown ? {
@@ -780,8 +782,7 @@
     }
     .usage-config-trigger:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
     .usage-config-trigger:focus-visible,
-    .usage-config-control:focus-visible,
-    .usage-config-submit:focus-visible { outline: 2px solid color-mix(in srgb, currentColor 42%, transparent); outline-offset: 1px; }
+    .usage-config-control:focus-visible { outline: 2px solid color-mix(in srgb, currentColor 42%, transparent); outline-offset: 1px; }
     .usage-config-form { display: grid; gap: 8px; padding: 3px 0 5px; }
     .usage-config-field { display: grid; gap: 3px; min-width: 0; }
     .usage-config-label { font-size: 10px; font-weight: 650; line-height: 1.25; }
@@ -842,16 +843,24 @@
     .usage-config-submit {
       min-height: 32px;
       padding: 5px 10px;
-      border: 1px solid color-mix(in srgb, currentColor 36%, transparent);
+      border: 1px solid transparent;
       border-radius: 5px;
-      color: Canvas;
-      background: color-mix(in srgb, currentColor 88%, Canvas);
+      color: white;
+      background: #147f69;
       font: inherit;
       font-weight: 700;
       cursor: pointer;
     }
-    .usage-config-submit:disabled { cursor: wait; opacity: .55; }
-    .usage-config-trigger:active, .usage-config-reveal:active, .usage-config-submit:active { opacity: .72; }
+    .usage-config-submit:enabled:hover { background: #106c59; }
+    .usage-config-submit:enabled:active { background: #0c5848; }
+    .usage-config-submit:focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
+    .usage-config-submit:disabled { cursor: wait; background: #586664; }
+    @media (forced-colors: active) {
+      .usage-config-submit { border-color: ButtonText; }
+      .usage-config-submit:disabled { border-color: GrayText; }
+      .usage-config-submit:enabled:hover { text-decoration: underline; }
+    }
+    .usage-config-trigger:active, .usage-config-reveal:active { opacity: .72; }
     .usage-status { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #a1a1aa; }
     .usage-column[data-status="ready"] > .usage-column-title .usage-status { background: #22c55e; }
     .usage-column[data-status="loading"] > .usage-column-title .usage-status { background: #facc15; }
@@ -1684,6 +1693,8 @@
             : metric.id === "autoResume" ? resume.value
             : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t, now)
             : metric.id === "requestStatus" ? localizedStatus
+            : metric.id === "todayCredits" && metric.estimated && metric.exactCredits != null
+              ? t("estimatedCredits", { value: metric.value })
             : ["freeResetCount", "currentStreakDays", "longestStreakDays"].includes(metric.id) ? t.subscriptionCount(metric.id, metric.value)
             : metric.exactTokens != null ? formatLocalizedTokenUnit(metric.exactTokens, t.language) + (metric.incomplete ? "+" : "")
             : metric.id.endsWith("Tokens") ? formatLocalizedTokenUnit(metric.value, t.language)
