@@ -599,7 +599,17 @@
         rows(true);
       };
     }
-    const combinedSpeed=()=>state()?.combinedOutputSpeed?.()??"--";
+    function refreshSpeed(){
+      const node=query(".current > :last-child strong");
+      const speed=state()?.combinedOutputSpeed?.();
+      const text=speed?.value??"--";
+      if(node.textContent!==text)node.textContent=text;
+      const hint=speed?.previous?speed.hint:"";
+      if(node.title!==hint){
+        node.title=hint;
+        node.style.color=hint?"var(--muted)":"";
+      }
+    }
     function live(u){
       const official=u.sources?.official;
       const session=id=>metric(u,"session",id);
@@ -614,7 +624,8 @@
       };
       query(".quota").innerHTML=quotaBar("5 小时剩余","primaryRemaining")+quotaBar("7 天剩余","secondaryRemaining");
       query(".quota").closest(".panel").querySelector(".muted").textContent=official?.status==="ready"?"实时状态":"等待读取或上次数据";
-      query(".current").innerHTML=card("累计 Token",tokenMetric(u.sources?.session,"currentTaskTokens"),"当前会话")+card("上次回答",tokenMetric(u.sources?.session,"lastTurnTokens"),"Token")+card("执行总耗时",session("executionTime"),"本会话")+card("综合输出速度",combinedSpeed(),"主 Agent + 子 Agent");
+      query(".current").innerHTML=card("累计 Token",tokenMetric(u.sources?.session,"currentTaskTokens"),"当前会话")+card("上次回答",tokenMetric(u.sources?.session,"lastTurnTokens"),"Token")+card("执行总耗时",session("executionTime"),"本会话")+card("综合输出速度","--","主 Agent + 子 Agent");
+      refreshSpeed();
     }
     function render(){
       if(!host)return;
@@ -623,10 +634,7 @@
       const today=day(Date.now());
       if(summary && summary.stats===stats && summary.range===range && lastDay===today){
         if(lastUsage!==u)live(u??{});
-        else {
-          const node=query(".current > :last-child strong"), speed=combinedSpeed();
-          if(node.textContent!==speed)node.textContent=speed;
-        }
+        else refreshSpeed();
         lastUsage=u;
         return;
       }

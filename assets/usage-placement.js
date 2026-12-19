@@ -226,8 +226,7 @@
     host.style.setProperty("--usage-max-width", `${available}px`);
     const apiColumnsVisible = host.dataset.apiColumns !== "false";
     const forecastWidth = 160;
-    const comparison = host.dataset.agentComparison === "true";
-    const columnWidths = [comparison ? 264 : 240, 240, forecastWidth];
+    const columnWidths = [264, 240, forecastWidth];
     if (apiColumnsVisible) columnWidths.push(230, 170);
     const columnCount = Math.max(columnWidths.length, Number.parseInt(host.dataset.columnCount, 10) || 0);
     while (columnWidths.length < columnCount) columnWidths.push(230);
@@ -243,7 +242,7 @@
     const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
     const minColumnWidth = 155;
     const comparisonMinimum = 252;
-    const comparisonExtra = comparison && !historyOpen ? comparisonMinimum - minColumnWidth : 0;
+    const comparisonExtra = historyOpen ? 0 : comparisonMinimum - minColumnWidth;
     const popover = host.shadowRoot?.querySelector(".usage-popover");
     const post = !historyOpen && !popover?.hidden && popover?.querySelector(".usage-tibo-activity");
     const body = post && post.querySelector(".usage-tibo-activity-text");

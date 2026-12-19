@@ -974,10 +974,12 @@ function peakAgentConcurrency(scope, turns) {
   return peak || null;
 }
 
+function addOutputTokens(total, tokens) {
+  return total != null && tokens != null && Number.isSafeInteger(total + tokens) ? total + tokens : null;
+}
+
 function liveTurnSpeeds(active, sample, now) {
   const durationMs = now - active.startAt;
-  const last = sample?.lastUsage;
-  const intervalMs = last ? last.timestamp - (sample.previousUsageAt ?? active.startAt) : 0;
   const outputTokens = Number.isSafeInteger(sample?.output) && sample.output > 0 ? sample.output : null;
   // Usage is emitted in batches, not per streamed token. A usage timestamp
   // without a preceding assistant message only bounds the first-token time.
@@ -986,9 +988,7 @@ function liveTurnSpeeds(active, sample, now) {
   const firstAt = upperBound ? sample.firstUsageAt : messageAt;
   const firstTokenLatencyMs = firstAt >= active.startAt && firstAt <= now ? firstAt - active.startAt : null;
   return {
-    lastOutputSpeed: intervalMs >= MIN_ANSWER_SAMPLE_MS && last.timestamp <= now
-      && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens
-      ? (last.outputTokens - last.reasoningOutputTokens) * 1000 / intervalMs : null,
+    lastOutputSpeed: sample?.lastUsageAt <= now ? sample.lastOutputSpeed : null,
     firstTokenLatencyMs,
     turnOutputSpeed: outputTokens && durationMs > 0 ? outputTokens * 1000 / durationMs : null,
     liveSpeed: { durationMs, outputTokens, upperBound, waiting: firstTokenLatencyMs === null },
@@ -1330,7 +1330,30 @@ export class LocalCodexTokenTracker {
     const tokens = this.taskTokenView(threadId, active);
     const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     const mainOutput = active ? (tokens.live?.sampled ? tokens.live.output : null) : tokens.completedOutputTokens;
-    const { cache, lastCache, ...agents } = this.agentUsage(threadId, active, now, mainOutput);
+    const { cache, lastCache, lastAgentOutput, pendingAgentAt, ...agents } = this.agentUsage(threadId, active, now, mainOutput);
+    // Restore display-only readings from this thread's completed turn, even
+    // after a window switch. Never use them in the running turn's counters.
+    const last = this.turnCacheStats.get(threadId)?.lastCompletion;
+    if (active && last && !last.failed && last.turnId !== active.id && last.timestamp <= active.startAt) {
+      const live = speeds.liveSpeed;
+      if (!tokens.live?.hasTextSample && tokens.lastOutputSpeed > 0) live.previousTextSpeed = tokens.lastOutputSpeed;
+      if (last.durationMs > 0 && tokens.live?.output !== null) {
+        const first = tokens.live?.firstUsageAt;
+        const parts = agents.speedBreakdown;
+        // A child launched after the first main sample must not bring back
+        // a previous combined rate once the live rate has already appeared.
+        const waitingForChild = pendingAgentAt != null && pendingAgentAt <= (first ?? now);
+        const waitingForMain = first == null && (!parts || parts.subagentOutputTokens != null);
+        if (first == null && tokens.turnOutputSpeed > 0) live.previousSpeed = tokens.turnOutputSpeed;
+        const combined = addOutputTokens(tokens.completedOutputTokens, lastAgentOutput);
+        if (combined > 0 && parts?.combinedOutputTokens == null && (waitingForMain || waitingForChild)) {
+          live.previousCombinedSpeed = combined * 1000 / last.durationMs;
+        }
+        if (lastAgentOutput > 0 && ((!parts && first == null) || waitingForChild)) {
+          live.previousSubagentSpeed = lastAgentOutput * 1000 / last.durationMs;
+        }
+      }
+    }
     return {
       currentThreadId: threadId,
       sessionCredits: this.credits.session(threadId, this.officialModelProviders, this.threadExecutions),
@@ -1354,7 +1377,7 @@ export class LocalCodexTokenTracker {
 
   agentUsage(threadId, active, now, mainOutput) {
     const result = { subagents: [], lastTurnSubagents: [], lastTurnIncomplete: false,
-      cache: emptyCacheUsage(), lastCache: emptyCacheUsage(), speedBreakdown: null };
+      cache: emptyCacheUsage(), lastCache: emptyCacheUsage(), lastAgentOutput: 0, speedBreakdown: null };
     if (!threadId || !this.sessionDiscovery?.children.has(threadId)) return result;
     const last = this.turnCacheStats.get(threadId)?.lastCompletion;
     const turn = last && this.threadExecutions.get(threadId)?.get(last.turnId);
@@ -1364,6 +1387,7 @@ export class LocalCodexTokenTracker {
     const speed = active ? { id: active.id, start: active.startAt, end: now, live: true, linked: new Set([active.id]) } : previous;
     const intervals = [];
     let agentCount = 0, output = 0;
+    let firstChildAt = Infinity, awaitingFirstSample = true;
     // Parents precede descendants, so parent-only attribution also works for
     // a nested agent, or when the user opens a child in its own window.
     for (const { id, name } of descendants(this.sessionDiscovery.children, [threadId])) {
@@ -1382,17 +1406,20 @@ export class LocalCodexTokenTracker {
         if (inSpeed) {
           participating = true;
           intervals.push([id, childTurn]);
+          firstChildAt = Math.min(firstChildAt, childTurn.startAt ?? childTurn.contextAt ?? Infinity);
+          if (childTurn.ended) awaitingFirstSample = false;
         }
         let sampledLast = false, sampledSpeed = false;
         for (const event of events) {
           if (inLast && event.timestamp <= previous.end) {
             sum = (sum ?? 0) + event.tokens;
+            if (active) result.lastAgentOutput = addOutputTokens(result.lastAgentOutput, event.outputTokens);
             addCacheUsage(result.lastCache, event);
             sampledLast = true;
           }
           if (inSpeed && event.timestamp <= speed.end) {
-            if (event.outputTokens == null || !Number.isSafeInteger(output + event.outputTokens)) output = null;
-            else if (output !== null) output += event.outputTokens;
+            awaitingFirstSample = false;
+            output = addOutputTokens(output, event.outputTokens);
             sampledSpeed = true;
           }
         }
@@ -1403,14 +1430,17 @@ export class LocalCodexTokenTracker {
       if (participating) agentCount++;
     }
     if (previous?.unattributed) result.lastTurnIncomplete = true;
-    if (result.lastTurnIncomplete) result.lastCache.incomplete = true;
+    if (result.lastTurnIncomplete) {
+      result.lastCache.incomplete = true;
+      result.lastAgentOutput = null;
+    }
     if (agentCount || speed?.unattributed) {
+      if (active && !speed.unattributed && awaitingFirstSample) result.pendingAgentAt = firstChildAt;
       const duration = active ? now - active.startAt : last.durationMs;
       const durationMs = duration > 0 ? duration : null;
       const peakConcurrency = speed.unattributed ? null : peakAgentConcurrency(speed, intervals);
       const subagentOutputTokens = speed.unattributed ? null : output;
-      const combinedOutputTokens = subagentOutputTokens != null && mainOutput != null
-        && Number.isSafeInteger(mainOutput + subagentOutputTokens) ? mainOutput + subagentOutputTokens : null;
+      const combinedOutputTokens = addOutputTokens(mainOutput, subagentOutputTokens);
       result.speedBreakdown = { durationMs, subagentOutputTokens, combinedOutputTokens,
         agentCount: speed.unattributed ? null : agentCount, peakConcurrency,
         incomplete: combinedOutputTokens == null || peakConcurrency == null || durationMs == null };
@@ -1628,8 +1658,13 @@ export class LocalCodexTokenTracker {
         if (event.outputTokens === null) live.output = null;
         else if (event.outputTokens > 0) {
           live.firstUsageAt ??= event.timestamp;
-          live.previousUsageAt = live.lastUsage?.timestamp;
-          live.lastUsage = event;
+          const intervalMs = event.timestamp - (live.lastUsageAt ?? active.startAt);
+          live.lastUsageAt = event.timestamp;
+          live.lastOutputSpeed = intervalMs >= MIN_ANSWER_SAMPLE_MS && Number.isSafeInteger(event.reasoningOutputTokens)
+            && event.outputTokens > event.reasoningOutputTokens
+            ? (event.outputTokens - event.reasoningOutputTokens) * 1000 / intervalMs : null;
+          // A later short or reasoning-only sample cannot revive the old turn.
+          live.hasTextSample ||= live.lastOutputSpeed != null;
           if (live.output !== null) live.output += event.outputTokens;
         }
       }
@@ -2359,6 +2394,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       {
         id: "lastOutputSpeed",
         ...timing,
+        ...(live?.previousTextSpeed > 0 && { previousSpeed: live.previousTextSpeed }),
         label: "正文输出速度",
         value: outputSpeed,
         display: `正文 ${outputSpeed}`,
@@ -2377,6 +2413,9 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       {
         id: "turnOutputSpeed",
         ...timing,
+        ...(live?.previousSpeed > 0 && { previousSpeed: live.previousSpeed }),
+        ...(live?.previousCombinedSpeed > 0 && { previousCombinedSpeed: live.previousCombinedSpeed }),
+        ...(live?.previousSubagentSpeed > 0 && { previousSubagentSpeed: live.previousSubagentSpeed }),
         speedBreakdown: ready ? view.speedBreakdown ?? null : null,
         outputTokens: live?.outputTokens ?? null,
         label: "输出速度",
@@ -3437,7 +3476,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.2" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.3" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

@@ -295,12 +295,13 @@ try {
   const columns = [...host.shadowRoot.querySelectorAll(".usage-column")];
   assert.equal(columns.length, 5);
   assert.equal(host.dataset.columnCount, "5");
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "repeat(5, minmax(0, 1fr))");
+  const wrappedFiveColumns = "minmax(252px, 1fr) repeat(4, minmax(0, 1fr))";
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), wrappedFiveColumns);
   assert.equal(host.style.getPropertyValue("--usage-popover-width"), "1000px");
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-222px");
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
-  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [10, 10, 4, 8, 4]);
+  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [22, 10, 4, 8, 4]);
   const resumeSection = () => host.shadowRoot.querySelector(".usage-auto-resume-section");
   const resumePinSelector = 'input[data-source="session"][data-metric="autoResume"]';
   const resumeSummary = () => host.shadowRoot.querySelector('.usage-summary-item[data-source="session"][data-metric="autoResume"]');
@@ -343,7 +344,7 @@ try {
       const hint = row.title;
       assert.ok(hint.length > 12, `${key} has an explanation even without a reading`);
       assert.equal(/\p{Script=Han}/u.test(hint), language === "zh", key);
-      assert.equal(row.querySelector(".usage-detail-label").closest("[title]").title, hint);
+      assert.equal(row.querySelector(".usage-detail-select").closest("[title]").title, hint);
       assert.equal(input.getAttribute("aria-description"), hint);
       if (metric === "autoResume") {
         assert.match(hint, language === "en" ? /without turning on/i : /不会开启/);
@@ -353,7 +354,7 @@ try {
       if (source === "reset-forecast") assert.ok(hint.includes(metric.match(/\d+/)[0]));
       hints.set(key, hint);
     }
-    assert.equal(hints.size, 36);
+    assert.equal(hints.size, 48);
     assert.notEqual(hints.get("official:todayTokens"), hints.get("api-account:todayTokens"));
     assert.match(hints.get("api-account:todayTokens"), /API/);
     for (const item of host.shadowRoot.querySelectorAll(".usage-summary-item[data-metric]")) {
@@ -444,7 +445,20 @@ try {
   assert.equal(host.shadowRoot.querySelectorAll(".usage-tibo-activity").length, 1);
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-source="reset-forecast"] .usage-tibo-activity-text').textContent, "Short update");
   window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
-  assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric), ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", ...speedMetrics.map(({ id }) => id), "contextCompactions", "executionTime", "autoResume"]);
+  const agentInput = id => host.shadowRoot.querySelector('input[data-source="session"][data-metric="' + id + '"]');
+  const agentRow = id => agentInput(id).closest(".usage-detail-row");
+  const comparison = () => host.shadowRoot.querySelector('.usage-column[data-source="session"] .usage-comparison');
+  const scopeLabels = () => [...comparison().querySelectorAll("thead th")].slice(1).map(th => th.textContent);
+  const compareValues = id => [...comparison().querySelectorAll(`[data-metric-id="${id}"] .usage-detail-value`)].map(el => el.textContent.trim());
+  const tablePins = [
+    ["currentTaskTokens", "mainThreadTokens", "subagentTokens"],
+    ["lastTurnTokens", "mainLastTurnTokens", "subagentLastTurnTokens"],
+    ["combinedCacheHitRate", "cacheHitRate", "subagentCacheHitRate"],
+    ["combinedLastTurnCacheHitRate", "lastTurnCacheHitRate", "subagentLastTurnCacheHitRate"],
+    ["combinedTurnOutputSpeed", "turnOutputSpeed", "subagentTurnOutputSpeed"],
+  ];
+  assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric),
+    [...tablePins.flat(), "subagentCount", "sessionCredits", "lastOutputSpeed", "firstTokenLatency", "contextCompactions", "executionTime", "autoResume"]);
   for (const { id } of speedMetrics) {
     const input = columns[0].querySelector(`input[data-metric="${id}"]`);
     assert.equal(input.checked, false);
@@ -453,13 +467,14 @@ try {
   assert.equal(columns[0].querySelector('[data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "执行总耗时");
   assert.equal(columns[0].querySelector('[data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "11分31秒");
   assert.equal(host.shadowRoot.querySelector('[data-metric="currentStatus"]'), null);
-  assert.equal(columns[0].querySelector('[data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "当前会话累计 Token");
-  assert.equal(columns[0].querySelector('[data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "3822万");
-  assert.equal(columns[0].querySelector('[data-metric="lastTurnTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "上次回答消耗 Token");
-  assert.equal(columns[0].querySelector('[data-metric="lastTurnTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "8万");
-  assert.equal(columns[0].querySelector('[data-metric="cacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "总缓存命中率");
-  assert.equal(columns[0].querySelector('[data-metric="cacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "95.3%");
-  assert.equal(columns[0].querySelector('[data-metric="lastTurnCacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "上次回答缓存命中率");
+  assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
+  assert.equal(agentInput("currentTaskTokens").getAttribute("aria-label"), "当前会话累计 Token");
+  assert.equal(agentInput("lastTurnTokens").getAttribute("aria-label"), "上次回答消耗 Token");
+  assert.equal(agentInput("cacheHitRate").getAttribute("aria-label"), "总缓存命中率");
+  assert.equal(agentInput("lastTurnCacheHitRate").getAttribute("aria-label"), "上次回答缓存命中率");
+  assert.deepEqual(compareValues("currentTaskTokens"), ["3822万", "3822万", "—"]);
+  assert.deepEqual(compareValues("lastTurnTokens"), ["8万", "8万", "—"]);
+  assert.deepEqual(compareValues("cacheHitRate"), ["95.3%", "95.3%", "—"]);
   const previousVersionUsage = structuredClone(usage);
   previousVersionUsage.sources["quota-token"] = {
     id: "quota-token", accountType: "quota-token", status: "ready",
@@ -501,7 +516,11 @@ try {
   const unavailableSessionColumn = host.shadowRoot.querySelector('.usage-column[data-status="unavailable"]');
   assert.ok(unavailableSessionColumn);
   assert.equal(unavailableSessionColumn.querySelector(".usage-status").getAttribute("aria-label"), "暂无数据");
-  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), Array(9).fill("--"));
+  assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
+  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), Array(21).fill("--"));
+  usageWithoutTaskMetrics.sources.session = toSessionUsageSource({ currentThreadId: null });
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usageWithoutTaskMetrics);
+  assert.deepEqual(compareValues("lastTurnTokens"), ["--", "--", "--"], "an unrecognized session has no confirmed subagent subtotal");
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-status").getAttribute("aria-label")), ["正常", "正常", "正常", "请求中", "请求失败"]);
   const limitedUsage = structuredClone(usage);
@@ -574,8 +593,8 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）"]);
   assert.equal(host.shadowRoot.querySelector(".usage-columns").style.getPropertyValue("--usage-column-count"), "3");
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px 160px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "680px");
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "264px 240px 160px");
+  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "704px");
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-176px");
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-status="ready"] + .usage-column .usage-column-footer') !== null, true);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, false);
@@ -587,7 +606,7 @@ try {
     ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, true);
   assert.equal(host.shadowRoot.querySelectorAll(".usage-column").length, 5);
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "repeat(5, minmax(0, 1fr))");
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), wrappedFiveColumns);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showResetForecast, undefined);
   assert.equal(checkResumeSection("off").checked, true, "changing the API columns keeps the bar selection");
   resumeSection().querySelector(resumePinSelector).click();
@@ -892,22 +911,10 @@ try {
     withAgents.sources.session = toSessionUsageSource(agentView);
     window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(withAgents);
   };
-  const agentInput = id => host.shadowRoot.querySelector('input[data-source="session"][data-metric="' + id + '"]');
-  const agentRow = id => agentInput(id).closest(".usage-detail-row");
   const barTotal = () => host.shadowRoot.querySelector('.usage-summary-item[data-source="session"]');
-  const comparison = () => host.shadowRoot.querySelector('.usage-column[data-source="session"] .usage-comparison');
-  const scopeLabels = () => [...comparison().querySelectorAll("thead th")].slice(1).map(th => th.textContent);
-  const compareValues = id => [...comparison().querySelectorAll(`[data-metric-id="${id}"] .usage-detail-value`)].map(el => el.textContent.trim());
   updateAgents();
   assert.equal(comparison().localName, "table");
   assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
-  const tablePins = [
-    ["currentTaskTokens", "mainThreadTokens", "subagentTokens"],
-    ["lastTurnTokens", "mainLastTurnTokens", "subagentLastTurnTokens"],
-    ["combinedCacheHitRate", "cacheHitRate", "subagentCacheHitRate"],
-    ["combinedLastTurnCacheHitRate", "lastTurnCacheHitRate", "subagentLastTurnCacheHitRate"],
-    ["combinedTurnOutputSpeed", "turnOutputSpeed", "subagentTurnOutputSpeed"],
-  ];
   assert.deepEqual([...comparison().querySelectorAll("tbody tr")].map(tr =>
     [...tr.querySelectorAll("td input")].map(el => el.dataset.metric)), tablePins);
   assert.deepEqual([...comparison().querySelectorAll("tbody th")].map(th => th.firstChild.textContent),
@@ -940,11 +947,14 @@ try {
   assert.equal(host.shadowRoot.querySelector(".usage-summary-item"), barTotal());
   const plainChat = { ...usage, currentThreadId: otherThreadId };
   window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(plainChat);
-  assert.equal(comparison(), null, "ordinary chats retain the single-value layout");
-  assert.equal(agentInput("subagentCount"), null);
-  assert.equal(agentInput("mainThreadTokens"), null);
-  assert.equal(agentInput("currentTaskTokens").checked, true);
-  assert.match(barTotal().title, /当前会话累计 Token.*3822万/);
+  assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
+  assert.deepEqual(compareValues("currentTaskTokens"), ["3822万", "3822万", "—"]);
+  assert.equal(agentRow("subagentCount").querySelector(".usage-detail-value").textContent, "0");
+  assert.equal(agentInput("mainThreadTokens").checked, true);
+  assert.equal(agentInput("currentTaskTokens").checked, false);
+  assert.equal(barTotal().dataset.metric, "mainThreadTokens");
+  assert.match(barTotal().title, /仅主会话 Token.*3822万/);
+  assert.doesNotMatch(agentRow("subagentTokens").title, /Alpha|Beta/);
   agentView.subagents[1].tokens = 52;
   updateAgents();
   assert.equal(agentInput("mainThreadTokens").checked, true);
@@ -1085,7 +1095,8 @@ try {
   assert.equal(officialText("freeResetExpiresAt"), "12-26 13:56");
   assert.equal(officialText("currentStreakDays"), "28 days");
   assert.equal(officialText("longestStreakDays"), "32 days");
-  assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Current session tokens");
+  assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
+  assert.equal(agentInput("currentTaskTokens").getAttribute("aria-label"), "Current session tokens");
   const speedBreakdown = { durationMs: 5000, subagentOutputTokens: 90, combinedOutputTokens: 240,
     agentCount: 2, peakConcurrency: 1, incomplete: false };
   Object.assign(agentView, { turnOutputSpeed: 30, speedBreakdown });
@@ -1111,8 +1122,8 @@ try {
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').closest(".usage-auto-resume-field").querySelector(".usage-auto-resume-label").textContent, "Resume message");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "38.22M");
-  assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="lastTurnTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Last answer tokens");
-  assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="cacheHitRate"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Total cache hit rate");
+  assert.equal(agentInput("lastTurnTokens").getAttribute("aria-label"), "Last answer tokens");
+  assert.equal(agentInput("cacheHitRate").getAttribute("aria-label"), "Total cache hit rate");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="last7DaysTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Tokens in last 7 days");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="last7DaysTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "2.4M");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="lastTurnTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "80K");
@@ -1507,11 +1518,15 @@ try {
     agentInput("currentTaskTokens").click();
     assert.ok(summaryPin("mainThreadTokens") && summaryPin("currentTaskTokens"));
     preview.updateUsage(plainChat);
-    assert.equal(summaryPin("mainThreadTokens"), null);
+    assert.deepEqual([...host.shadowRoot.querySelectorAll('.usage-summary-item[data-source="session"]')].map(item => item.dataset.metric),
+      ["sessionCredits", "mainThreadTokens", "currentTaskTokens"], "main and combined stay pinned in the selected order even when equal");
+    assert.ok(agentInput("mainThreadTokens").checked && agentInput("currentTaskTokens").checked);
     agentInput("currentTaskTokens").click();
     assert.equal(summaryPin("currentTaskTokens"), null);
+    assert.ok(summaryPin("mainThreadTokens"));
     preview.updateUsage(mockCredits);
-    assert.ok(!agentInput("currentTaskTokens").checked && !agentInput("mainThreadTokens").checked);
+    assert.ok(!agentInput("currentTaskTokens").checked && agentInput("mainThreadTokens").checked);
+    assert.match(summaryPin("mainThreadTokens").title, /2,614,206 Token/);
   }
   preview.applySettings({ unifiedMetricsVersion: 2, englishUi: true, minimalMode: true, metrics: { session: [], official: ["todayCredits"] } });
   assert.equal(summaryPin("todayCredits").textContent, "Est.0.26");
@@ -1541,13 +1556,20 @@ try {
   assert.match(agentRow("currentTaskTokens").title, /21,300 Token/);
   assert.match(agentRow("lastTurnTokens").title, /12,123 Token/);
   assert.doesNotMatch(agentRow("lastTurnTokens").title, /子 Agent 合计/);
-  assert.equal(agentInput("mainThreadTokens"), null);
+  assert.deepEqual(compareValues("currentTaskTokens"), ["2万", "2万", "—"]);
+  assert.deepEqual(compareValues("lastTurnTokens"), ["1万", "1万", "—"]);
+  assert.deepEqual(compareValues("cacheHitRate"), ["50%", "50%", "—"]);
+  assert.deepEqual(compareValues("lastTurnCacheHitRate"), ["0%", "0%", "—"]);
+  assert.equal(agentRow("subagentCount").querySelector(".usage-detail-value").textContent, "0");
+  assert.match(agentRow("mainThreadTokens").title, /21,300 Token/);
   const partialSession = { currentThreadId, currentTaskTokens: null, subagents: [{ name: "Zero", tokens: 0 }],
     lastTurnTokens: 55, lastTurnSubagents: [], lastTurnIncomplete: true };
   const updatePartial = () => window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({
     ...usage, sources: { ...usage.sources, session: toSessionUsageSource(partialSession) },
   });
   updatePartial();
+  assert.deepEqual(compareValues("currentTaskTokens"), ["0+", "--", "0"]);
+  assert.deepEqual(compareValues("lastTurnTokens"), ["55+", "55", "--"]);
   assert.match(agentRow("currentTaskTokens").title, /0\+ Token\n主会话 · --\n子 Agent 合计 · 0\n1\. Zero · 0/);
   assert.match(agentRow("lastTurnTokens").title, /55\+ Token\n主会话 · 55\n子 Agent 合计 · --/);
   assert.doesNotMatch(agentRow("lastTurnTokens").title, /Zero/);
@@ -1612,7 +1634,10 @@ try {
     assert.equal(durationDetail().textContent, "59分59秒", "completed execution remains frozen");
     const speedRow = (id) => host.shadowRoot.querySelector(`input[data-metric="${id}"]`).closest(".usage-detail-row");
     const speedSummary = (id) => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+    const compactSpeed = id => speedSummary(id).textContent.replaceAll(" ", "");
     const speedDetail = (id) => speedRow(id).querySelector(".usage-detail-value");
+    const speedLabel = id => id === "turnOutputSpeed" ? agentInput(id).getAttribute("aria-label")
+      : speedRow(id).querySelector(".usage-detail-label").textContent;
     const liveUsage = (durationMs, outputTokens, latency, upperBound = false) => {
       const snapshot = timedUsage();
       for (const metric of snapshot.sources.session.metrics) {
@@ -1630,8 +1655,8 @@ try {
       return snapshot;
     };
     for (const { id, value, label, short, hint } of speedMetrics) {
-      assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, label);
-      assert.equal(speedRow(id).querySelector(".usage-detail-value").textContent, value);
+      assert.equal(speedLabel(id), label);
+      assert.equal(speedDetail(id).textContent, id === "turnOutputSpeed" ? "26.1" : value);
       assert.match(speedRow(id).querySelector(".usage-detail-value").title, hint);
       if (id !== "firstTokenLatency") assert.match(speedRow(id).title, /主会话/);
       speedRow(id).querySelector("input").click();
@@ -1642,27 +1667,31 @@ try {
     }
     speedRow("firstTokenLatency").querySelector("input").click();
     speedRow("turnOutputSpeed").querySelector("input").click();
+    agentInput("combinedTurnOutputSpeed").click();
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出26.1tok/s");
     monitor.updateUsage(liveUsage(3000));
     const editor = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
     editor.focus();
     clockNow += 1000;
     tick();
     assert.equal(speedDetail("firstTokenLatency").textContent, "…4.0s");
-    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 …4.0s");
+    assert.equal(compactSpeed("firstTokenLatency"), "首字…4.0s");
     assert.match(speedSummary("firstTokenLatency").title, /…4\.0s[\s\S]*等待首条/);
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 --", "no fabricated speed before the first usage sample");
+    assert.equal(compactSpeed("turnOutputSpeed"), "输出--", "no fabricated speed before the first usage sample");
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出--");
     monitor.updateUsage(liveUsage(5000, 150, "=2.2s"));
     clockNow += 1000;
     tick();
-    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 2.2s", "first observed latency stops the running wait");
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 25.0 tok/s");
+    assert.equal(compactSpeed("firstTokenLatency"), "首字2.2s", "first observed latency stops the running wait");
+    assert.equal(compactSpeed("turnOutputSpeed"), "输出25.0tok/s");
     assert.match(speedSummary("turnOutputSpeed").title, /25\.0 tok\/s[\s\S]*按秒更新/);
-    assert.equal(speedDetail("turnOutputSpeed").textContent, "25.0 tok/s");
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["25.0", "25.0", "—"]);
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出25.0tok/s");
     assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest call rate holds between snapshots");
     assert.equal(host.shadowRoot.activeElement, editor, "updating metrics does not rebuild focused controls");
     clockNow += 86400000;
     tick();
-    assert.equal(speedDetail("turnOutputSpeed").textContent, "2.3 tok/s", "elapsed extrapolation is capped at 60 seconds");
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["2.3", "2.3", "—"], "elapsed extrapolation is capped at 60 seconds");
 
     // The three rates share a clock. Each rate can also be pinned independently.
     const updateAgentSpeed = breakdown => monitor.updateUsage({ ...usage, sources: { ...usage.sources,
@@ -1671,8 +1700,8 @@ try {
     } });
     updateAgentSpeed(speedBreakdown);
     assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "18.0"]);
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 30.0 tok/s");
-    agentInput("combinedTurnOutputSpeed").click();
+    assert.equal(compactSpeed("turnOutputSpeed"), "输出30.0tok/s");
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出48.0tok/s");
     agentInput("subagentTurnOutputSpeed").click();
     host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').focus();
     const hoveredRate = speedSummary("combinedTurnOutputSpeed");
@@ -1684,7 +1713,7 @@ try {
     assert.equal(hoveredRate.title, rateHint, "timer ticks leave the active tooltip intact");
     pointMetric(hoveredRate, "pointerout");
     for (const [id, expected] of [["combinedTurnOutputSpeed", "40.0"], ["turnOutputSpeed", "25.0"], ["subagentTurnOutputSpeed", "15.0"]]) {
-      assert.ok(speedSummary(id).textContent.replaceAll(" ", "").endsWith(expected + "tok/s"), id);
+      assert.ok(compactSpeed(id).endsWith(expected + "tok/s"), id);
       assert.ok(speedSummary(id).title.includes(expected + " tok/s"), id);
     }
     for (const target of [speedDetail("turnOutputSpeed"), speedSummary("turnOutputSpeed")]) {
@@ -1700,13 +1729,69 @@ try {
     assert.ok(speedSummary("combinedTurnOutputSpeed").textContent.endsWith("--"));
     assert.ok(speedSummary("subagentTurnOutputSpeed").textContent.endsWith("--"));
     assert.equal(host.shadowRoot.activeElement, host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'));
+
+    // Last turn's rates are independent placeholders. Matching live numbers must still clear the tint.
+    agentInput("lastOutputSpeed").click();
+    const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "48.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "18.0" };
+    const withPreviousRates = () => {
+      const snapshot = liveUsage(5000);
+      const metrics = Object.fromEntries(snapshot.sources.session.metrics.map(item => [item.id, item]));
+      metrics.lastOutputSpeed.previousSpeed = 31.24;
+      Object.assign(metrics.turnOutputSpeed, {
+        previousSpeed: 30, previousCombinedSpeed: 48, previousSubagentSpeed: 18,
+        speedBreakdown: { ...speedBreakdown, incomplete: true, combinedOutputTokens: null, subagentOutputTokens: null },
+      });
+      return { snapshot, metrics };
+    };
+    const checkRates = (live = []) => {
+      for (const [id, rate] of Object.entries(previousRates)) {
+        const previous = !live.includes(id);
+        assert.equal(speedDetail(id).textContent, id === "lastOutputSpeed" ? rate + " tok/s" : rate, id);
+        assert.ok(compactSpeed(id).endsWith(rate + "tok/s"), id);
+        for (const node of [speedDetail(id), speedSummary(id)]) {
+          assert.equal(node.hasAttribute("data-previous-speed"), previous, id);
+          if (previous) {
+            assert.match(node.title, /上一轮/, id);
+            assert.match(node.title, /等待/, id);
+          } else assert.doesNotMatch(node.title, /上一轮/, id);
+        }
+      }
+      assert.ok(!speedDetail("firstTokenLatency").hasAttribute("data-previous-speed"));
+      assert.ok(!speedSummary("firstTokenLatency").hasAttribute("data-previous-speed"));
+    };
+    const waiting = withPreviousRates();
+    monitor.updateUsage(waiting.snapshot);
+    checkRates();
+    clockNow += 2500;
+    tick();
+    checkRates();
+    assert.equal(speedDetail("firstTokenLatency").textContent, "…7.5s");
+    const firstSample = withPreviousRates();
+    Object.assign(firstSample.metrics.turnOutputSpeed, { value: "30.0 tok/s", outputTokens: 150 });
+    monitor.updateUsage(firstSample.snapshot);
+    checkRates(["turnOutputSpeed"]);
+    firstSample.metrics.lastOutputSpeed.value = "31.2 tok/s";
+    firstSample.metrics.turnOutputSpeed.speedBreakdown = speedBreakdown;
+    monitor.updateUsage(firstSample.snapshot);
+    checkRates(Object.keys(previousRates));
+    firstSample.metrics.turnOutputSpeed.speedBreakdown = null;
+    monitor.updateUsage(firstSample.snapshot);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"], "no child output is distinct from an unknown rate");
+    assert.equal(host.shadowRoot.querySelector("[data-previous-speed]"), null);
+    const stopped = withPreviousRates();
+    for (const metric of Object.values(stopped.metrics)) metric.running = false;
+    monitor.updateUsage(stopped.snapshot);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "--", "--"]);
+    assert.equal(speedDetail("lastOutputSpeed").textContent, "--");
+    assert.equal(host.shadowRoot.querySelector("[data-previous-speed]"), null);
+    agentInput("lastOutputSpeed").click();
     agentInput("combinedTurnOutputSpeed").click();
     agentInput("subagentTurnOutputSpeed").click();
     monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
-    assert.equal(comparison(), null);
+    assert.deepEqual(scopeLabels(), ["综合", "主 Agent", "子 Agent"]);
     clockNow += 2000;
     tick();
-    assert.equal(speedDetail("turnOutputSpeed").textContent, "26.1 tok/s");
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["26.1", "26.1", "—"]);
     assert.equal(speedSummary("turnOutputSpeed").textContent, "输出 26.1 tok/s");
     assert.match(speedRow("turnOutputSpeed").title, /上一轮/);
     editor.blur();
@@ -1716,7 +1801,7 @@ try {
     host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
     assert.equal(durationDetail().textContent, "59m59s");
     for (const { id, english } of speedMetrics) {
-      assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, english);
+      assert.equal(speedLabel(id), english);
       assert.match(speedRow(id).title, /previous turn/i);
       if (id !== "firstTokenLatency") assert.match(speedRow(id).title, /main chat/i);
     }
@@ -1737,6 +1822,12 @@ try {
     assert.equal(speedSummary("turnOutputSpeed").textContent, "24.0tok/s");
     assert.match(speedSummary("turnOutputSpeed").title, /24\.0 tok\/s[\s\S]*every second/);
     assert.match(speedRow("lastOutputSpeed").title, /latest call/);
+    monitor.updateUsage(withPreviousRates().snapshot);
+    for (const id of ["lastOutputSpeed", "turnOutputSpeed"]) {
+      assert.equal(speedSummary(id).textContent, previousRates[id] + "tok/s");
+      assert.match(speedSummary(id).title, /previous turn/i);
+      assert.ok(speedSummary(id).hasAttribute("data-previous-speed"));
+    }
     monitor.updateUsage({ ...usage, currentThreadId: otherThreadId, sources: { ...usage.sources,
       session: { ...usage.sources.session, status: "loading", metrics: [] },
     } });
@@ -1746,8 +1837,14 @@ try {
     assert.equal(speedSummary("firstTokenLatency").textContent, "--");
     assert.equal(durationDetail().textContent, "--", "thread switches cannot inherit prior execution time");
     assert.equal(durationSummary().textContent, "--");
+    assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
+    for (const id of ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", "turnOutputSpeed"]) {
+      assert.deepEqual(compareValues(id), ["--", "--", "--"], id);
+    }
+    assert.equal(agentRow("subagentCount").querySelector(".usage-detail-value").textContent, "--");
     for (const { id } of speedMetrics) assert.equal(speedRow(id).querySelector(".usage-detail-value").textContent, "--");
     assert.equal(speedSummary("lastOutputSpeed").textContent, "--", "thread switches clear previous speeds");
+    assert.equal(host.shadowRoot.querySelector("[data-previous-speed]"), null);
     const readyMetrics = monitor.usage.sources.official.metrics;
     assert.ok(readyMetrics.length);
     monitor.updateUsage({ ...usage, sources: { ...usage.sources,
@@ -1873,7 +1970,7 @@ try {
       monitor.ensure();
       const width = Number.parseFloat(host.style.getPropertyValue('--usage-popover-width'));
       const left = Number.parseFloat(host.style.getPropertyValue('--usage-left')) + Number.parseFloat(host.style.getPropertyValue('--usage-popover-shift'));
-      assert.equal(width, Math.min(680, viewport - 24));
+      assert.equal(width, Math.min(704, viewport - 24));
       assert.ok(left >= 12 && left + width <= viewport - 12, 'all columns remain reachable within the viewport');
     }
     assert.equal(host.style.getPropertyValue("--usage-column-widths"), "repeat(1, minmax(0, 1fr))");

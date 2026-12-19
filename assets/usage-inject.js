@@ -14,10 +14,10 @@
   const { findPlacement, configurePosition, clearPlacement } = modules.placement;
   const SESSION_METRIC_FALLBACKS = [
     { id: "currentTaskTokens", label: "当前会话累计 Token", display: "会话 --", value: "--", defaultVisible: true },
-    { id: "mainThreadTokens", optional: true },
-    { id: "subagentCount", optional: true },
-    { id: "subagentTokens", optional: true },
-    { id: "sessionCredits", optional: true },
+    { id: "mainThreadTokens", value: "--" },
+    { id: "subagentCount", value: "--" },
+    { id: "subagentTokens", value: "--" },
+    { id: "sessionCredits", value: "--" },
     { id: "lastTurnTokens", label: "上次回答消耗 Token", display: "上次回答 --", value: "--", defaultVisible: false },
     { id: "cacheHitRate", label: "总缓存命中率", display: "总缓存 --", value: "--", defaultVisible: false },
     { id: "lastTurnCacheHitRate", label: "上次回答缓存命中率", display: "上次缓存 --", value: "--", defaultVisible: false },
@@ -143,6 +143,9 @@
         ? item.exactCredits : null,
       mainTokens: tokenCount(item.mainTokens),
       subagentTokens: tokenCount(item.subagentTokens),
+      previousSpeed: item.previousSpeed,
+      previousCombinedSpeed: item.previousCombinedSpeed,
+      previousSubagentSpeed: item.previousSubagentSpeed,
       speedBreakdown: id === "turnOutputSpeed" && item.speedBreakdown ? {
         durationMs: tokenCount(item.speedBreakdown.durationMs),
         subagentOutputTokens: tokenCount(item.speedBreakdown.subagentOutputTokens),
@@ -438,11 +441,6 @@
   };
   const selectedMetrics = (source, settings) => {
     const available = new Map(source.metrics.map((item) => [item.id, item]));
-    // A chat with no children has the same total for either selection.
-    if (source.id === "session" && !available.has("mainThreadTokens") && available.has("currentTaskTokens")
-      && !settings.metrics.session?.includes("currentTaskTokens")) {
-      available.set("mainThreadTokens", { ...available.get("currentTaskTokens"), id: "mainThreadTokens" });
-    }
     const hasSavedSelection = Object.prototype.hasOwnProperty.call(settings.metrics, source.id);
     let ids = hasSavedSelection && Array.isArray(settings.metrics[source.id])
       ? settings.metrics[source.id].filter((id) => available.has(id))
@@ -581,15 +579,21 @@
   };
   const sessionMetrics = (source) => {
     const metricById = new Map(source.metrics.map((item) => [item.id, item]));
-    const metrics = SESSION_METRIC_FALLBACKS.map(fallback =>
-      metricById.get(fallback.id) || (fallback.optional ? null : fallback)).filter(Boolean);
-    if (!metricById.has("mainThreadTokens") || !metricById.has("subagentTokens")) return metrics;
+    // The tracker omits the agent split for a solo chat. Keep each pin independent.
+    const total = metricById.get("currentTaskTokens");
+    const solo = source.status === "ready" && total && !total.agents?.length && !metricById.has("subagentTokens");
+    if (solo) {
+      metricById.set("mainThreadTokens", { id: "mainThreadTokens", exactTokens: total.exactTokens, value: total.value ?? "--" });
+      metricById.set("subagentCount", { id: "subagentCount", value: "0" });
+      metricById.set("subagentTokens", { id: "subagentTokens", value: "—" });
+    }
+    const metrics = SESSION_METRIC_FALLBACKS.map(fallback => metricById.get(fallback.id) || fallback);
     const last = metricById.get("lastTurnTokens") || {};
-    const sub = last.subagentTokens;
-    const noChildren = !last.agents?.length && sub === 0 && !last.incomplete;
+    const sub = source.status === "ready" ? last.subagentTokens : null;
+    const noChildren = !last.agents?.length && !last.incomplete && (solo || sub === 0);
     const partial = last.incomplete && sub != null && (last.mainTokens != null || last.agents?.some(a => a.tokens == null));
     metrics.push(
-      { id: "mainLastTurnTokens", exactTokens: last.mainTokens, value: "--" },
+      { id: "mainLastTurnTokens", exactTokens: last.mainTokens, value: solo && !last.incomplete ? last.value ?? "--" : "--" },
       { id: "subagentLastTurnTokens", exactTokens: noChildren ? null : sub, value: noChildren ? "—" : "--",
         incomplete: partial, agents: last.agents },
     );
@@ -597,25 +601,24 @@
     for (const id of ["cacheHitRate", "lastTurnCacheHitRate"]) {
       const origin = metricById.get(id);
       const data = origin?.cacheBreakdown;
+      const noAgentUsage = data ? !data.hasSubagents && !data.incomplete : solo;
       metrics.push(
-        { id: comparisonRows[id][0], origin, value: rate(data?.combinedRate) },
-        { id: comparisonRows[id][2], origin, value: data && !data.hasSubagents && !data.incomplete ? "—" : rate(data?.subagentRate) },
+        { id: comparisonRows[id][0], origin, value: !data && solo ? origin?.value ?? "--" : rate(data?.combinedRate) },
+        { id: comparisonRows[id][2], origin, value: noAgentUsage ? "—" : rate(data?.subagentRate) },
       );
     }
     const origin = metricById.get("turnOutputSpeed") || { id: "turnOutputSpeed" };
-    metrics.push({ id: "combinedTurnOutputSpeed", origin, speedScope: "combined" },
-      { id: "subagentTurnOutputSpeed", origin, speedScope: "agents" });
+    metrics.push({ id: "combinedTurnOutputSpeed", origin }, { id: "subagentTurnOutputSpeed", origin });
     return metrics;
   };
   const otherTotal = id => id === "currentTaskTokens" ? "mainThreadTokens"
     : id === "mainThreadTokens" ? "currentTaskTokens" : null;
   const selectableSource = (source) => ({
     ...source,
-    metrics: source.accountType === "forecast" ? source.metrics
-      : source.accountType === "api-key"
-      ? apiKeyMetrics(source)
-      : source.accountType === "api-account" ? apiAccountMetrics(source)
-        : source.accountType === "session" ? sessionMetrics(source) : officialMetrics(source),
+    metrics: source.id === "session" ? sessionMetrics(source)
+      : source.accountType === "forecast" ? source.metrics
+      : source.accountType === "api-key" ? apiKeyMetrics(source)
+      : source.accountType === "api-account" ? apiAccountMetrics(source) : officialMetrics(source),
   });
   const markup = `
     <div class="usage-summary" role="button" tabindex="0" aria-label="Codex usage details" aria-expanded="false">
@@ -905,6 +908,8 @@
     .usage-detail-select:has(input:disabled) { opacity: .45; cursor: default; }
     .usage-detail-label { min-width: 0; color: inherit; font-weight: 650; }
     .usage-detail-value { max-width: 138px; overflow: hidden; color: inherit; font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    [data-previous-speed] { color: light-dark(#858990, #a0a5ad); }
+    @media (forced-colors: active) { [data-previous-speed] { color: GrayText; } }
     .usage-detail-reset { font-weight: 500; opacity: .58; }
     .usage-comparison {
       width: 100%;
@@ -1232,6 +1237,25 @@
   };
 
   const speedText = speed => speed === "--" || speed === "—" ? speed : `${speed} tok/s`;
+  // Apply the previous rate only to the display, never to the live token count or clock.
+  const timedReading = (id, metric, t, now) => {
+    let value = timedSessionValue(metric, t, now);
+    let speeds;
+    if (metric.id === "turnOutputSpeed") {
+      speeds = turnSpeeds(metric, value, now);
+      if (id === "combinedTurnOutputSpeed") value = speedText(speeds.combined);
+      if (id === "subagentTurnOutputSpeed") value = speedText(speeds.agents);
+    }
+    const prior = id === "combinedTurnOutputSpeed" ? metric.previousCombinedSpeed
+      : id === "subagentTurnOutputSpeed" ? metric.previousSubagentSpeed
+      : id === "turnOutputSpeed" || id === "lastOutputSpeed" ? metric.previousSpeed : null;
+    const previous = metric.running && value === "--" && Number.isFinite(prior) && prior > 0;
+    return {
+      value: previous ? speedText(prior.toFixed(1)) : value,
+      previous,
+      hint: previous ? t("previousSpeed") : t.metricHint(id, "session", metric, speeds),
+    };
+  };
   const setComparisonValue = (node, value) => {
     setText(node, value);
     node.toggleAttribute("data-long", value.length > 5);
@@ -1304,21 +1328,24 @@
       count: host.shadowRoot.querySelectorAll('.usage-summary-item[data-metric]').length,
     }));
     const editing = host.shadowRoot.activeElement?.closest(".usage-config-form,.usage-auto-resume-field");
-    const updateMetric = (id, text, hint, detailText = text) => {
+    const updateMetric = (id, metric) => {
+      const { value: text, hint, previous } = timedReading(id, metric, t, now);
       const selector = `[data-source="session"][data-metric="${id}"]`;
       const input = host.shadowRoot.querySelector(`input${selector}`);
       const row = input?.closest(".usage-detail-row");
       const detail = row?.querySelector(".usage-detail-value");
-      if (detail && detailText !== text) setComparisonValue(detail, detailText);
-      else setText(detail, detailText);
+      if (detail && metric.id === "turnOutputSpeed") setComparisonValue(detail, text.replace(/\s*tok\/s$/, ""));
+      else setText(detail, text);
       // While an editor has focus, render() keeps the existing rows mounted.
       if (row) {
+        detail.toggleAttribute("data-previous-speed", Boolean(previous));
         setMetricTitle(row, hint);
         setMetricTitle(detail, hint);
         if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
       }
       const summary = host.shadowRoot.querySelector(`.usage-summary-item${selector}`);
       if (summary) {
+        summary.toggleAttribute("data-previous-speed", Boolean(previous));
         const display = `${t.compact(id)} ${text}`;
         setText(summary, summaryDisplay({ id, value: text, display }, settings.minimalMode, host.dataset.density));
         const title = summaryTooltip(t("session"), t.metric(id), text, hint);
@@ -1328,14 +1355,8 @@
     for (const id of timedSessionIds) {
       const metric = usage.sources.session?.metrics.find((item) => item.id === id) || { id };
       if (!editing && !metric.running && id !== "executionTime") continue;
-      const text = timedSessionValue(metric, t, now);
-      const speeds = id === "turnOutputSpeed" ? turnSpeeds(metric, text, now) : null;
-      if (speeds && host.shadowRoot.querySelector(".usage-comparison")) {
-        comparisonRows.turnOutputSpeed.forEach((pin, index) => {
-          const speed = speeds[Object.keys(t.comparison)[index]];
-          updateMetric(pin, speedText(speed), t.metricHint(pin, "session", metric, speeds), speed);
-        });
-      } else updateMetric(id, text, t.metricHint(id, "session", metric, speeds));
+      if (id === "turnOutputSpeed") comparisonRows.turnOutputSpeed.forEach(pin => updateMetric(pin, metric));
+      else updateMetric(id, metric);
     }
     const remainingMs = finiteNumber(usage.nextRefreshAt)
       ? Math.max(0, Number(usage.nextRefreshAt) - now)
@@ -1630,6 +1651,7 @@
   function updateRow({ row, input, value }, metric, t) {
     const text = metric.value || "--";
     const hint = metric.hint || "";
+    value.toggleAttribute("data-previous-speed", Boolean(metric.previous));
     setMetricTitle(row, hint);
     if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
     if (["primaryRemaining", "secondaryRemaining"].includes(metric.id) && Number(metric.resetsAt) > 0) {
@@ -1688,10 +1710,9 @@
             : source.accountType === "api-key" ? t("apiKey") : source.label,
         metrics: source.metrics.map((metric) => {
           const origin = metric.origin || metric;
-          const speeds = origin.id === "turnOutputSpeed" ? turnSpeeds(origin, timedSessionValue(origin, t, now), now) : null;
-          const value = metric.speedScope ? speedText(speeds[metric.speedScope])
-            : metric.id === "autoResume" ? resume.value
-            : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t, now)
+          const timed = source.id === "session" && timedSessionIds.has(origin.id)
+            ? timedReading(metric.id, origin, t, now) : null;
+          const value = timed ? timed.value : metric.id === "autoResume" ? resume.value
             : metric.id === "requestStatus" ? localizedStatus
             : metric.id === "todayCredits" && metric.estimated && metric.exactCredits != null
               ? t("estimatedCredits", { value: metric.value })
@@ -1703,7 +1724,8 @@
             ...metric,
             value,
             label: t.metric(metric.id, metric.label),
-            hint: t.metricHint(metric.id, source.accountType, origin, speeds),
+            previous: timed?.previous,
+            hint: timed?.hint ?? t.metricHint(metric.id, source.accountType, origin),
             display: `${t.compact(metric.id, metric.label)} ${value || "--"}`,
           };
         }),
@@ -1766,6 +1788,7 @@
         summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
       const renderedItems = items.map(({ source, metric }, index) => {
         const item = reusable ? summaryRoot.children[index] : document.createElement("span");
+        item.toggleAttribute("data-previous-speed", Boolean(metric.previous));
         if (!reusable) item.className = "usage-summary-item";
         if (!reusable && metric.id === "autoResume") {
           item.classList.add("usage-summary-auto-resume");
@@ -1810,18 +1833,16 @@
         : sources.filter(source => !["api-account", "api-key"].includes(source.accountType));
       host.dataset.apiColumns = String(settings.showApiColumns);
       host.dataset.columnCount = String(visibleSources.length);
-      host.dataset.agentComparison = String(sources[0].metrics.some(m => m.id === "mainThreadTokens"));
       columns.style.setProperty("--usage-column-count", String(visibleSources.length));
       const selectedKeys = new Set(selected.map((item) => `${item.source.id}:${item.metric.id}`));
-      const createSelection = (sourceId, metric, selectionId = metric.id) => {
-        const checked = selectedKeys.has(metricSelectionKey(sourceId, selectionId));
+      const createSelection = (sourceId, metric) => {
+        const checked = selectedKeys.has(metricSelectionKey(sourceId, metric.id));
         const select = document.createElement("label");
         select.className = "usage-detail-select";
         const input = document.createElement("input");
         input.type = "checkbox";
         input.dataset.source = sourceId;
         input.dataset.metric = metric.id;
-        if (selectionId !== metric.id) input.dataset.selectionId = selectionId;
         if (metric.hint) input.setAttribute("aria-description", metric.hint);
         input.checked = checked;
         const canSwap = otherTotal(metric.id) && selectedKeys.has(metricSelectionKey(sourceId, otherTotal(metric.id)));
@@ -1899,12 +1920,9 @@
           rows.className = "usage-column-rows";
           const children = new Map();
           for (const metric of metrics) {
-            const fallbackTotal = metric.id === "currentTaskTokens" && selectedKeys.has("session:mainThreadTokens")
-              && !metrics.some(item => item.id === "mainThreadTokens");
-            const selectionId = fallbackTotal ? "mainThreadTokens" : metric.id;
             const row = document.createElement("div");
             row.className = "usage-detail-row";
-            const select = createSelection(source.id, metric, selectionId);
+            const select = createSelection(source.id, metric);
             const metricValueNode = document.createElement("span");
             metricValueNode.className = "usage-detail-value";
             if (metric.id === "executionTime") metricValueNode.dataset.durationValue = "true";
@@ -1914,9 +1932,7 @@
             snapshot.nodes.set(metric.id, nodes);
             children.set(metric.id, row);
           }
-          if (source.id === "session" && children.has("mainThreadTokens") && children.has("subagentTokens")) {
-            rows.append(createComparison(children, t));
-          }
+          if (source.id === "session") rows.append(createComparison(children, t));
           rows.append(...children.values());
           return rows;
         };
@@ -2318,7 +2334,7 @@
         if (!rawSource) return;
         const source = selectableSource(rawSource);
         const settings = loadSettings();
-        const metric = input.dataset.selectionId || input.dataset.metric;
+        const metric = input.dataset.metric;
         const current = settings.metrics[source.id] ?? selectedMetrics(source, settings).map((item) => item.id);
         const selectedCount = Object.values(usage.sources)
           .map(selectableSource)
@@ -2335,15 +2351,6 @@
         }
         if (full) {
           input.checked = false;
-          return;
-        }
-        if (!input.checked && metric === "currentTaskTokens" && current.includes("mainThreadTokens")
-          && !source.metrics.some(m => m.id === "mainThreadTokens")) {
-          const base = JSON.stringify([settings.metricOrder, settings.metrics, settings.minimalMode]);
-          settings.metrics.session = current.filter(id => !otherTotal(id));
-          settings.metricOrder = settings.metricOrder.filter(key => !["session:currentTaskTokens", "session:mainThreadTokens"].includes(key));
-          saveSettings(settings, { key: "layout", base });
-          render(host, usage);
           return;
         }
         const next = input.checked
@@ -2468,9 +2475,7 @@
     },
     combinedOutputSpeed() {
       const metric = this.usage.sources?.session?.metrics?.find(item => item.id === "turnOutputSpeed");
-      if (!metric) return "--";
-      const now = Date.now();
-      return speedText(turnSpeeds(metric, timedSessionValue(metric, null, now), now).combined);
+      return metric && timedReading("combinedTurnOutputSpeed", metric, createTranslator("zh"), Date.now());
     },
     configuration: {
       summary: normalizeConfigurationSummary(window[CONFIGURATION_KEY]),

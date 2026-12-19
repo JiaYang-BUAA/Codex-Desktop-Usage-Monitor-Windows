@@ -1514,6 +1514,11 @@ try {
   const metrics = (view) => toSessionUsageSource(mergeOfficialLocalUsage(null, view)).metrics
     .filter(m => ["lastOutputSpeed", "firstTokenLatency", "turnOutputSpeed"].includes(m.id));
   const speeds = (view) => metrics(view).map(m => m.value);
+  const previous = (view) => {
+    const [text, , turn] = metrics(view);
+    return [text.previousSpeed, turn.previousSpeed, turn.previousCombinedSpeed, turn.previousSubagentSpeed];
+  };
+  const none = Array(4).fill(undefined);
   let clock = base + 239_120;
   const newTracker = () => new LocalCodexTokenTracker({ sessionRoot: speedRoot, counterPath: null, now: () => clock });
   const tracker = newTracker();
@@ -1552,12 +1557,21 @@ try {
   clock = base + 251_200;
   append(file, taskStarted(base + 250_000, next));
   const waiting = await tracker.refresh();
-  assert.deepEqual(speeds(waiting), ["--", "…1.2s", "--"], "clear previous speeds as soon as a new task starts");
+  assert.deepEqual(speeds(waiting), ["--", "…1.2s", "--"], "previous readings never enter the live counters");
+  const previousSolo = [completed.lastOutputSpeed, completed.turnOutputSpeed, completed.turnOutputSpeed, undefined];
+  assert.deepEqual(previous(waiting), previousSolo);
+  assert.deepEqual(previous(completed), none);
+  assert.deepEqual(previous(tracker.getThreadView(other)), none, "other windows cannot inherit these values");
+  const restart = newTracker();
+  restart.setCurrentThreadId(thread);
+  assert.deepEqual(previous(await restart.refresh()), previousSolo, "restore the same completed turn from rotated logs");
+  await restart.stop();
   assert.equal(metrics(waiting)[1].waiting, true);
   assert.equal(waiting.lastTurnTokens, completed.lastTurnTokens);
   clock = base + 255_000;
   append(file, usage(base + 254_000, 22_000, 180, 20), usage(base + 254_100, 22_000, 180, 20));
   const bounded = await tracker.refresh();
+  assert.deepEqual(previous(bounded), none);
   assert.deepEqual(speeds(bounded), ["40.0 tok/s", "4.0s", "36.0 tok/s"]);
   assert.equal(metrics(bounded)[1].upperBound, true);
   clock += 1000;
@@ -1567,10 +1581,19 @@ try {
   clock = base + 259_000;
   assert.deepEqual(speeds(await tracker.refresh()), ["25.0 tok/s", "4.0s", "30.0 tok/s"],
     "a late progress message cannot become the first token of an earlier tool call");
+  append(file, usage(base + 257_500, 24_500, 20, 0));
+  assert.deepEqual(previous(await tracker.refresh()), none, "a short batch after a real sample must not revive older readings");
   assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
   assert.deepEqual(speeds(tracker.getThreadView(thread, clock + 301_000)), expected, "a stale task stops ticking");
   append(file, turnAborted(base + 259_000, next));
   assert.deepEqual(speeds(await tracker.refresh()), expected, "interruption does not replace a completed answer");
+  const reasoning = uuidAt(base + 260_000, 505);
+  append(file, taskStarted(base + 260_000, reasoning), usage(base + 262_000, 25_000, 50, 50));
+  clock = base + 263_000;
+  const thinking = await tracker.refresh();
+  assert.deepEqual(previous(thinking), [completed.lastOutputSpeed, undefined, undefined, undefined]);
+  assert.equal(thinking.turnOutputSpeed, 50 / 3, "a reasoning-only batch replaces throughput first");
+  append(file, turnAborted(clock, reasoning));
   clock = base + 500_000;
   const verify = async (n, records, expected) => {
     const start = base + 260_000 + n * 10_000, turn = uuidAt(start, n);
@@ -2035,11 +2058,24 @@ try {
   assert.deepEqual(last.agents.map(a => a.tokens).sort((a, b) => a - b), [11, 12, 13, 14, 15]);
   assert.equal(last.value, "165", "late child usage belongs only to the cumulative total");
 
-  append(root, taskStarted(t + 10000, second), tokenCountWithCache(t + 10400, 2_614_356, 50, 2105, 540, 25, 0));
-  append(child, tag(taskStarted(t + 10100, uuidAt(t + 10100, 27)), { turn_attribution: { root_turn_id: second } }),
-    tokenCountWithCache(t + 10500, 522_760, 5, 314, 110, 4, 0));
+  append(root, taskStarted(t + 10000, second));
+  const prior = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.deepEqual([prior.previousSpeed, prior.previousCombinedSpeed, prior.previousSubagentSpeed], [4, 11, 7],
+    "use the same deduplicated output and elapsed time as the completed turn, excluding late events");
+  append(child, tag(taskStarted(t + 10100, uuidAt(t + 10100, 27)), { turn_attribution: { root_turn_id: second } }));
+  const pendingChild = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.deepEqual([pendingChild.previousSpeed, pendingChild.previousCombinedSpeed, pendingChild.previousSubagentSpeed], [4, 11, 7]);
+  append(root, tokenCountWithCache(t + 10400, 2_614_356, 50, 2105, 540, 25, 0, 25));
+  const mainOnly = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.deepEqual([mainOnly.previousSpeed, mainOnly.previousCombinedSpeed, mainOnly.previousSubagentSpeed], [undefined, 11, 7]);
+  append(child, tokenCountWithCache(t + 10500, 522_760, 5, 314, 110, 4, 0, 1));
+  const allReady = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.equal(allReady.speedBreakdown.combinedOutputTokens, 26);
+  assert.equal(allReady.previousCombinedSpeed, undefined);
+  assert.equal(allReady.previousSubagentSpeed, undefined);
   append(sibling, turnContext(t + 10200, uuidAt(t + 10200, 28)), tokenCountWithCache(t + 10600, 40, 7, 20, 6, 5, 5));
   const running = metrics(await tracker.refresh());
+  assert.equal(running.turnOutputSpeed.previousCombinedSpeed, undefined, "later attribution gaps must not revive a previous reading");
   assert.equal(running.lastTurnTokens.value, "165", "new activity preserves the last completed answer");
   assert.deepEqual(running.lastTurnCacheHitRate, answerCache);
   append(root, taskComplete(t + 11000, second, null, 1000));
@@ -2073,6 +2109,8 @@ try {
   append(child, tag(taskStarted(liveAt + 100, a), { root_turn_id: liveId }), output(liveAt + 300, 522_770, 4));
   append(sibling, tag(taskStarted(liveAt + 200, b), { root_turn_id: liveId }), output(liveAt + 400, 50, 5));
   const waiting = await restored.refresh();
+  assert.equal(metrics(waiting).turnOutputSpeed.previousCombinedSpeed, undefined, "incomplete attribution cannot fall back to the main rate");
+  assert.equal(metrics(waiting).turnOutputSpeed.previousSubagentSpeed, undefined);
   assert.deepEqual(waiting.speedBreakdown, { durationMs: 20000, subagentOutputTokens: 9,
     combinedOutputTokens: null, agentCount: 2, peakConcurrency: 2, incomplete: true });
   assert.equal(metrics(waiting).lastTurnTokens.value, "55+");
@@ -2088,12 +2126,19 @@ try {
 
   // Two reused agents whose turns meet at one boundary run serially.
   const at = liveAt + 3000, serial = uuidAt(at, 33);
-  append(root, taskStarted(at, serial), output(at + 50, 2_614_376, 5), taskComplete(at + 3000, serial, null, 3000));
+  append(root, taskStarted(at, serial), output(at + 50, 2_614_376, 5));
+  const solo = metrics(await restored.refresh()).turnOutputSpeed;
+  assert.equal(solo.previousSubagentSpeed, undefined, "a sampled solo turn does not show an older subagent's speed");
+  assert.equal(solo.previousCombinedSpeed, undefined);
   for (const [id, offset, total, tokens] of [[child, 100, 522_780, 4], [sibling, 1100, 60, undefined]]) {
     const turn = uuidAt(at + offset, 34);
-    append(id, tag(taskStarted(at + offset, turn), { root_turn_id: serial }),
-      output(at + offset + 100, total, tokens), taskComplete(at + offset + 1000, turn));
+    append(id, tag(taskStarted(at + offset, turn), { root_turn_id: serial }));
+    const late = metrics(await restored.refresh()).turnOutputSpeed;
+    assert.equal(late.previousCombinedSpeed, undefined, "a late subagent cannot undo a live measurement");
+    assert.equal(late.previousSubagentSpeed, undefined);
+    append(id, output(at + offset + 100, total, tokens), taskComplete(at + offset + 1000, turn));
   }
+  append(root, taskComplete(at + 3000, serial, null, 3000));
   assert.deepEqual((await restored.refresh()).speedBreakdown, { durationMs: 3000, subagentOutputTokens: null,
     combinedOutputTokens: null, agentCount: 2, peakConcurrency: 1, incomplete: true });
   await restored.stop();

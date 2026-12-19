@@ -287,6 +287,16 @@ try {
   turn.speedBreakdown.combinedOutputTokens=null;
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"--","missing combined counts must not show the main rate");
+  Object.assign(turn,{running:true,previousCombinedSpeed:45});
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"45.0 tok/s");
+  assert.match(speedCard().querySelector("strong").title,/等待.*上一轮/);
+  assert.equal(speedCard().querySelector("strong").style.color,"var(--muted)");
+  turn.speedBreakdown.combinedOutputTokens=225;
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"45.0 tok/s");
+  assert.equal(speedCard().querySelector("strong").title,"");
+  assert.equal(speedCard().querySelector("strong").style.color,"");
   nav().click();
   expectOpen(false);
   assert.ok(!state.analytics.dashboardStats);
