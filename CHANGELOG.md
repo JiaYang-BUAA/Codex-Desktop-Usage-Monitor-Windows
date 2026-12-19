@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.5.1 - 2026-12-19
+
+- 首次安装默认开启极简模式、30 秒刷新、自动更新、用量图表和用量统计面板，默认关闭倒计时可视化、English UI 和 API 栏。
+- 升级或重装保留已有设置，不会替用户重新打开已关闭的选项。额度恢复续跑仍需在对应会话内手动开启。
+
 ## 3.5.0 - 2026-12-19
 
 - 新增侧边栏「用量统计」，支持今天、近 7、14、30、90、180、365 天和全部历史。按需读取本机会话及归档日志，展示 Token 趋势、热力图、项目和模型排行、会话明细。入口默认开启，可在监视条设置中关闭。感谢 [@jhaoclass](https://github.com/jhaoclass) 的 [#19](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/19) 和 [#20](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/20)。

@@ -361,11 +361,13 @@
         apiKeyMetricsVersion: Number(value?.apiKeyMetricsVersion) || 0,
         officialMetricsVersion: Number(value?.officialMetricsVersion) || 0,
         unifiedMetricsVersion: Number(value?.unifiedMetricsVersion) || 0,
-        minimalMode: Boolean(value?.minimalMode),
+        // Apply new-install defaults only when neither the settings file
+        // nor a renderer's previous settings are available for migration.
+        minimalMode: !hasSettings || Boolean(value.minimalMode),
         countdownVisualization: Boolean(value?.countdownVisualization),
-        refreshEvery30Seconds: Boolean(value?.refreshEvery30Seconds),
+        refreshEvery30Seconds: !hasSettings || Boolean(value.refreshEvery30Seconds),
         englishUi: Boolean(value?.englishUi),
-        updateNotifications: Boolean(value?.updateNotifications),
+        updateNotifications: !hasSettings || Boolean(value.updateNotifications),
         autoResume: Boolean(value?.autoResume),
         autoResumeThreads: normalizeAutoResumeThreads(value?.autoResumeThreads),
         showApiColumns: hasSettings

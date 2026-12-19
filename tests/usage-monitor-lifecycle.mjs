@@ -171,6 +171,8 @@ window.localStorage.setItem("codex-usage-monitor-settings-v1", JSON.stringify({
   },
   minimalMode: false,
   countdownVisualization: false,
+  refreshEvery30Seconds: false,
+  updateNotifications: false,
   autoResume: false,
   unifiedMetricsVersion: 1,
   showQuotaToken: true,
@@ -199,6 +201,9 @@ try {
   assert.equal(result.installed, true);
   assert.equal(window.localStorage.getItem("codex-usage-monitor-settings-v1"), null);
   const migratedSettings = JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2"));
+  for (const key of ["minimalMode", "refreshEvery30Seconds", "updateNotifications"]) {
+    assert.equal(migratedSettings[key], false, `migration preserves an explicit opt-out for ${key}`);
+  }
   assert.equal(migratedSettings.showQuotaToken, undefined);
   assert.equal(migratedSettings.metrics["quota-token"], undefined);
   assert.equal(migratedSettings.metricOrder.some(key => key.startsWith("quota-token:")), false);
@@ -1382,8 +1387,19 @@ try {
   host.shadowRoot.querySelector(".usage-summary").click();
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）"]);
   host.shadowRoot.querySelector("[data-toggle-settings]").click();
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').checked, false);
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="showUsageDashboard"]').checked, true);
+  const freshDefaults = {
+    minimalMode: true, countdownVisualization: false,
+    refreshEvery30Seconds: true, englishUi: false,
+    updateNotifications: true, showApiColumns: false,
+    showHourlyActivity: true, showUsageDashboard: true,
+  };
+  const freshSettings = window.__CODEX_USAGE_MONITOR_STATE__.getSettings();
+  assert.equal(host.dataset.minimal, "true");
+  for (const [key, enabled] of Object.entries(freshDefaults)) {
+    assert.equal(freshSettings[key], enabled, `new installation defaults to ${key}=${enabled}`);
+    assert.equal(host.shadowRoot.querySelector(`input[data-setting="${key}"]`).checked, enabled, key);
+  }
+  assert.equal(freshSettings.autoResume, false);
   assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
   checkResumeSection("off");
   host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').click();
@@ -1416,6 +1432,9 @@ try {
   assert.equal(host.shadowRoot.querySelectorAll('input[data-source="api-account"]:checked, input[data-source="acme"]:checked').length, 0);
   assert.ok(persistedPayloads.length >= 1);
   assert.deepEqual(persistedPayloads.at(-1).metrics, {});
+  for (const key of ["minimalMode", "refreshEvery30Seconds", "updateNotifications"]) {
+    assert.equal(persistedPayloads.at(-1)[key], true, `editing API visibility preserves the new default for ${key}`);
+  }
 
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.cleanup(), true);
   window.localStorage.clear();
@@ -1440,6 +1459,8 @@ try {
     ["currentTaskTokens", "lifetimeTokens"],
   );
   assert.equal(host.dataset.minimal, "true");
+  assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.getSettings().updateNotifications, false,
+    "an existing installation keeps automatic updates disabled when requested");
   checkResumeSection("off");
   assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
   host.shadowRoot.querySelector('input[data-source="official"][data-metric="secondaryRemaining"]').click();
@@ -1983,6 +2004,7 @@ try {
   });
   try {
     const [first, second] = instances;
+    assert.equal(first.monitor.getSettings().minimalMode, true);
     first.host.shadowRoot.querySelector('input[data-setting="minimalMode"]').click();
     const shared = first.saves.at(-1);
     const sourceInput = first.host.shadowRoot.querySelector('input[data-setting="minimalMode"]');
@@ -1991,8 +2013,8 @@ try {
     assert.equal(first.host.shadowRoot.querySelector('input[data-setting="minimalMode"]'), sourceInput,
       "the sender's unchanged settings echo preserves its input nodes");
     for (const [index, item] of instances.entries()) {
-      assert.equal(item.monitor.getSettings().minimalMode, true);
-      assert.equal(item.host.dataset.minimal, "true");
+      assert.equal(item.monitor.getSettings().minimalMode, false);
+      assert.equal(item.host.dataset.minimal, "false");
       assert.equal(item.target.document.getElementById("codex-usage-monitor"), item.host);
       assert.equal(item.saves.length, counts[index], "settings broadcasts do not echo through the save binding");
     }
