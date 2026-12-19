@@ -16,7 +16,7 @@
       metricHeading: "指标",
       comparison: { combined: "综合", main: "主 Agent", agents: "子 Agent" },
       compareLabels: { currentTaskTokens: "累计 Token", lastTurnTokens: "上轮 Token", cacheHitRate: "总命中率", lastTurnCacheHitRate: "上轮命中率", turnOutputSpeed: "输出速度" },
-      speedScopes: "三组均按主会话整轮用时计算。会话综合计入所有可归属的输出，重叠时段只计一次。",
+      speedScopes: "仅按有计时记录的片段估算。含推理和工具调用指令，排除首字等待、工具执行和其他等待时间。",
       previousSpeed: "正在等待本轮用量数据，暂时显示本会话上一轮的速度。",
       concurrency: "参与子 Agent · {count}　并发峰值 · {peak}",
       resetMethod: "预告方式：{value}",
@@ -122,10 +122,10 @@
       refreshHint: "距离下次刷新官方订阅和 API 用量的时间。本会话数据随本机日志更新。",
       probabilityHint: "社区估算的未来 {hours} 小时内发生额外额度重置的概率。与个人额度的定期重置分开计算，不触发续跑。",
       runningHints: Object.freeze({
-        lastOutputSpeed: "主会话最近一次调用的非推理输出 Token 除以本次记录间隔，含等待时间。每次写入新用量时更新，结束后改用最终回答的正文速度。",
+        lastOutputSpeed: "主会话最近一条可计时消息的正文 Token 除以正文生成时间。生成不足 1 秒时不估算，等待期间保留最近读数。",
         firstTokenLatency: "… 表示正在等待首条输出记录。收到后按首条助手消息的开始时间估算，本轮结束后用 Codex 记录校准。",
         latencyUpperBound: "当前数值是根据首次用量记录推算的首字延迟上限，实际等待时间可能更短。本轮结束后用 Codex 记录校准。",
-        turnOutputSpeed: "主会话本轮已记录的输出 Token（含推理）除以已用时间，计入等待工具和子 Agent 的时间。输出速度按秒更新，本轮结束后校准。",
+        turnOutputSpeed: "主会话本轮输出 Token 除以主会话生成时间。等待期间保留最近读数。",
       }),
       maximum: "最多显示 {count} 项",
       minimalMaximum: "极简最多 {count} 项",
@@ -142,8 +142,8 @@
         subagentCacheHitRate: "所有子 Agent 的缓存输入 Token 除以其输入 Token 总数。",
         combinedLastTurnCacheHitRate: "主会话和子 Agent 在上轮已完成回答中的缓存命中率。",
         subagentLastTurnCacheHitRate: "上轮已完成回答中子 Agent 的缓存命中率。",
-        combinedTurnOutputSpeed: "主会话和子 Agent 可归属的输出 Token（含推理）合计除以整轮用时。",
-        subagentTurnOutputSpeed: "子 Agent 的输出 Token（含推理）合计除以主会话整轮用时，含等待时间。",
+        combinedTurnOutputSpeed: "主会话与子 Agent 的输出 Token 合计除以生成时间，并行生成的重叠时段只计一次。",
+        subagentTurnOutputSpeed: "子 Agent 的输出 Token 合计除以子 Agent 的生成时间，重叠时段只计一次。",
         creditsBalance: "官方主额度池返回的可用 Credits 余额。余额为零显示 0.00，未取得有效读数时显示 --。",
         todayCredits: "用今天首次用量前的余额减去最新余额，可能包含其他设备的消耗。读数不足、余额回升、读数冲突或末次用量缺少余额时显示 --。",
         partialCredits: "估 · 缺少今天首次用量前的余额。用今天首个可见余额减去最新余额，可能漏计首笔消耗或包含其他设备的消耗。",
@@ -154,9 +154,9 @@
         lastTurnCacheHitRate: "主会话上次已完成回答的缓存命中率，不含子 Agent。",
         cacheFormula: "综合命中率按主会话和子 Agent 的缓存输入 Token 总数除以输入 Token 总数计算。",
         cacheMissing: "缓存或回合记录缺失，无法核实的命中率显示为 --。",
-        lastOutputSpeed: "主会话上一轮最后一次模型调用的输出 Token 扣除推理 Token，再除以最终回答的输出用时。输出不足 1 秒时不估算。",
+        lastOutputSpeed: "主会话上一轮最后一条可计时消息的正文 Token 除以正文生成时间。旧日志可用最终回答扣除推理后的输出 Token 估算。生成不足 1 秒时不估算。",
         firstTokenLatency: "Codex 记录的上一轮首个 Token 等待时间。如果先有进度消息，首个 Token 可能早于最终回答。",
-        turnOutputSpeed: "主会话上一轮全部输出 Token（含推理）除以整轮用时。计入等待工具和子 Agent 的时间，不含子 Agent 的输出。",
+        turnOutputSpeed: "主会话上一轮输出 Token 除以主会话生成时间，不含子 Agent 的输出。",
         contextCompactions: "Codex 为腾出上下文空间而自动压缩本对话历史的次数，按本机日志中的窗口编号统计。",
         executionTime: "本会话各轮执行耗时之和，包含工具等待，不计两次提问之间的空闲时间。+ 表示记录不完整。",
         estimatedDuration: "当前耗时含估算值。",
@@ -234,7 +234,7 @@
       metricHeading: "Metric",
       comparison: { combined: "Combined", main: "Main agent", agents: "Subagents" },
       compareLabels: { currentTaskTokens: "All tokens", lastTurnTokens: "Last tokens", cacheHitRate: "Cache hit", lastTurnCacheHitRate: "Last hit rate", turnOutputSpeed: "Output" },
-      speedScopes: "All groups use the same elapsed time. Combined throughput includes all attributed output and counts overlapping time once.",
+      speedScopes: "Estimates use timed generation samples, including reasoning and tool requests. They exclude first-token delays, tool execution and other waits.",
       previousSpeed: "Waiting for this turn’s usage data. Showing the speed from the previous turn in this chat.",
       concurrency: "Participating agents · {count}   Peak concurrency · {peak}",
       resetMethod: "Announced type: {value}",
@@ -340,10 +340,10 @@
       refreshHint: "Time until the next subscription and API usage refresh. Session data updates from local logs.",
       probabilityHint: "Community estimate of an extra quota reset in the next {hours} hours. This is separate from your scheduled reset and cannot trigger auto-resume.",
       runningHints: Object.freeze({
-        lastOutputSpeed: "Non-reasoning output tokens from the main chat’s latest call divided by the time since the preceding usage sample, including waits. Updates with each sample, then switches to the final answer’s speed.",
+        lastOutputSpeed: "Text tokens in the main chat’s latest timed message divided by text generation time. Samples under 1 second are skipped. The rate holds during waits.",
         firstTokenLatency: "… counts the wait for the first output record. The first assistant message’s start time gives an estimate until Codex confirms the timing at the end of the turn.",
         latencyUpperBound: "The first usage sample gives an upper bound. The actual wait may be shorter. Codex confirms the timing when the turn ends.",
-        turnOutputSpeed: "Main chat output tokens so far, including reasoning, divided by elapsed time including waits for tools and subagents. The average updates every second until the final measurement.",
+        turnOutputSpeed: "Main chat output tokens this turn divided by the main chat’s generation time. The rate holds during waits.",
       }),
       maximum: "Up to {count} items",
       minimalMaximum: "Minimal up to {count}",
@@ -364,17 +364,17 @@
         subagentCacheHitRate: "Cached input tokens divided by total input tokens across all subagents.",
         combinedLastTurnCacheHitRate: "Combined cache hit rate for the last completed turn.",
         subagentLastTurnCacheHitRate: "Subagent cache hit rate for the last completed turn.",
-        combinedTurnOutputSpeed: "All attributed output tokens including reasoning divided by the full turn duration.",
-        subagentTurnOutputSpeed: "Subagent output tokens including reasoning divided by the full main turn duration, including waits.",
+        combinedTurnOutputSpeed: "Output tokens from the main chat and subagents divided by their generation time. Overlapping intervals count once.",
+        subagentTurnOutputSpeed: "Subagent output tokens divided by subagent generation time. Overlapping intervals count once.",
         creditsBalance: "Available Credits in the official primary pool. Zero is a valid reading. Missing balances show --.",
         todayCredits: "Balance before today's first usage minus the latest balance, including other devices. Missing or conflicting readings, a balance increase, or usage after the last reading show --.",
         partialCredits: "Estimated from today's first observed balance minus the latest balance. No reading preceded the first usage, so this may miss initial spending or include other devices.",
         sessionCredits: "Estimated from a balance within five minutes before first usage and a final reading. Each drop must match this chat. Overlaps, missing data or chats spanning days show --. Other devices may affect estimates.",
         cacheFormula: "The combined rate divides cached input tokens by all input tokens across the main chat and its subagents.",
         cacheMissing: "Some cache or turn records are missing. Unavailable rates appear as --.",
-        lastOutputSpeed: "Output tokens from the main chat’s last call of the previous turn, excluding reasoning, divided by the final answer’s output time. No estimate below 1 second.",
+        lastOutputSpeed: "Text tokens in the main chat’s last timed message of the previous turn divided by text generation time. Older logs may use non-reasoning output tokens from the final answer. No estimate below 1 second.",
         firstTokenLatency: "Time to the first token recorded by Codex for the previous turn. A progress update may arrive before the final answer.",
-        turnOutputSpeed: "Main chat output tokens in the previous turn, including reasoning, divided by the full turn duration. Includes time waiting for tools and subagents. Excludes subagent output.",
+        turnOutputSpeed: "Main chat output tokens in the previous turn divided by the main chat’s generation time. Excludes subagent output.",
         contextCompactions: "How often Codex automatically condensed the chat history to free context space, based on the window number in local logs.",
         executionTime: "Time spent running turns in this chat, including tool waits. Idle gaps between turns are excluded. + indicates incomplete records.",
         estimatedDuration: "This duration includes estimates.",
@@ -453,11 +453,13 @@
         return dictionary.metricHints[key] + "\n" + t("rawCredits", { value: metric.exactCredits });
       }
       if (accountType === "session") {
-        if (speeds && metric.speedBreakdown) {
+        if (speeds) {
+          const hint = (metric.running && dictionary.runningHints[id]) || dictionary.metricHints[id];
+          const lines = [hint, t("speedScopes")];
+          if (!metric.speedBreakdown) return lines.join("\n");
           const { agentCount, peakConcurrency } = metric.speedBreakdown;
           return [
-            (metric.running && dictionary.runningHints[id]) || dictionary.metricHints[id],
-            t("speedScopes"),
+            ...lines,
             ...Object.entries(t.comparison).map(([scope, name]) => name + " · " + speeds[scope] + (speeds[scope] === "--" ? "" : " tok/s")),
             t("concurrency", { count: agentCount ?? "--", peak: peakConcurrency ?? "--" }),
           ].join("\n");

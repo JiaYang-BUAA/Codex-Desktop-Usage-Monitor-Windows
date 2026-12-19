@@ -148,6 +148,7 @@
       previousSubagentSpeed: item.previousSubagentSpeed,
       speedBreakdown: id === "turnOutputSpeed" && item.speedBreakdown ? {
         durationMs: tokenCount(item.speedBreakdown.durationMs),
+        subagentDurationMs: tokenCount(item.speedBreakdown.subagentDurationMs),
         subagentOutputTokens: tokenCount(item.speedBreakdown.subagentOutputTokens),
         combinedOutputTokens: tokenCount(item.speedBreakdown.combinedOutputTokens),
         agentCount: tokenCount(item.speedBreakdown.agentCount),
@@ -167,7 +168,6 @@
       running: item.running === true,
       waiting: item.waiting === true,
       upperBound: item.upperBound === true || String(item.value).startsWith("≤"),
-      outputTokens: Number.isSafeInteger(item.outputTokens) && item.outputTokens > 0 ? item.outputTokens : null,
       sampledAt: typeof item.sampledAt === "string" && Number.isFinite(Date.parse(item.sampledAt)) ? item.sampledAt : null,
       resetsAt: finiteNumber(item.resetsAt) && Number(item.resetsAt) > 0 ? Number(item.resetsAt) : null,
       defaultVisible: Boolean(item.defaultVisible),
@@ -1202,20 +1202,19 @@
     : density === "normal" ? metric?.display : compactSummaryDisplay(metric);
   const timedSessionIds = new Set(["executionTime", "firstTokenLatency", "turnOutputSpeed", "lastOutputSpeed"]);
   const sinceSample = (metric, now) => metric.running && metric.sampledAt ? Math.max(0, now - Date.parse(metric.sampledAt)) : 0;
-  const turnSpeeds = (metric, value, now) => {
+  const turnSpeeds = (metric, value) => {
     const main = value.replace(/\s*tok\/s$/, "");
     const parts = metric.speedBreakdown;
     if (!parts) return { combined: main, main, agents: main === "--" ? "--" : "—" };
-    const ms = parts.durationMs > 0 ? parts.durationMs + Math.min(sinceSample(metric, now), 60000) : 0;
-    const rate = tokens => ms && tokens != null ? (tokens * 1000 / ms).toFixed(1) : "--";
-    return { combined: rate(parts.combinedOutputTokens), main, agents: rate(parts.subagentOutputTokens) };
+    const rate = (tokens, ms) => ms > 0 && tokens != null ? (tokens * 1000 / ms).toFixed(1) : "--";
+    return { combined: rate(parts.combinedOutputTokens, parts.durationMs), main,
+      agents: rate(parts.subagentOutputTokens, parts.subagentDurationMs) };
   };
   const timedSessionValue = (metric, t, now = Date.now()) => {
-    // Only the wait clock and turn average can change between usage snapshots.
-    // Never extrapolate the token count or the most recent model call's speed.
+    // Only execution time and first-token wait advance between samples.
+    // The wall clock cannot tell whether the model is generating or waiting.
     const waiting = metric.id === "firstTokenLatency" && metric.waiting;
-    const averaging = metric.id === "turnOutputSpeed" && metric.outputTokens !== null;
-    if (metric.id !== "executionTime" && !(metric.running && (waiting || averaging))) {
+    if (metric.id !== "executionTime" && !(metric.running && waiting)) {
       return String(metric.value || "--").replace(/^[≈=≤]\s*/, "");
     }
     if (!finiteNumber(metric.durationMs)) return "--";
@@ -1224,7 +1223,6 @@
     // reconciles this estimate; never turn a disconnected monitor into a clock.
     const elapsedMs = Number(metric.durationMs) + Math.min(elapsed, 60000);
     if (waiting) return `…${(elapsedMs / 1000).toFixed(1)}s`;
-    if (averaging) return elapsedMs > 0 ? `${(metric.outputTokens * 1000 / elapsedMs).toFixed(1)} tok/s` : "--";
     const seconds = Math.floor(elapsedMs / 1000);
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor(seconds / 60) % 60;
@@ -1242,7 +1240,7 @@
     let value = timedSessionValue(metric, t, now);
     let speeds;
     if (metric.id === "turnOutputSpeed") {
-      speeds = turnSpeeds(metric, value, now);
+      speeds = turnSpeeds(metric, value);
       if (id === "combinedTurnOutputSpeed") value = speedText(speeds.combined);
       if (id === "subagentTurnOutputSpeed") value = speedText(speeds.agents);
     }

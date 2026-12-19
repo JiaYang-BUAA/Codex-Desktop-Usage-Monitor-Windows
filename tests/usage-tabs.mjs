@@ -303,13 +303,17 @@ try {
   assert.match(speedCard().textContent,/综合输出速度/);
   const displaySpeed=()=>speedCard().querySelector("strong").textContent;
   assert.equal(displaySpeed(),"--");
-  const turn={id:"turnOutputSpeed",value:"30.0 tok/s"};
+  const turn={id:"turnOutputSpeed",value:"30.0 tok/s",running:true,durationMs:15000,outputTokens:150,
+    sampledAt:new Date(window.Date.now()-25000).toISOString()};
   state.usage.sources.session.metrics.push({id:"lastOutputSpeed",value:"24.0 tok/s"},turn);
   window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.equal(displaySpeed(),"30.0 tok/s","single agent uses the full turn, not the last text sample");
-  turn.speedBreakdown={durationMs:5000,combinedOutputTokens:225,subagentOutputTokens:75};
+  assert.equal(displaySpeed(),"30.0 tok/s","a solo turn keeps its measured generation rate during waits");
+  turn.speedBreakdown={durationMs:5000,subagentDurationMs:3000,combinedOutputTokens:225,subagentOutputTokens:75};
   window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.equal(displaySpeed(),"45.0 tok/s","combined tokens divided by shared turn duration");
+  assert.equal(displaySpeed(),"45.0 tok/s","combined tokens divided by the union of generation intervals");
+  turn.sampledAt=new Date(window.Date.now()-90000).toISOString();
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"45.0 tok/s","the dashboard holds the same rate during extended tool waits");
   turn.speedBreakdown.combinedOutputTokens=null;
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"--","missing combined counts must not show the main rate");

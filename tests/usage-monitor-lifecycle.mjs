@@ -82,7 +82,7 @@ const otherThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f4";
 const speedMetrics = [
   { id: "lastOutputSpeed", value: "39.9 tok/s", label: "正文输出速度", short: "正文", english: "Answer text speed", hint: /扣除推理.*不足 1 秒/ },
   { id: "firstTokenLatency", value: "55.4s", label: "首字延迟", short: "首字", english: "Time to first token", hint: /首个 Token/ },
-  { id: "turnOutputSpeed", value: "26.1 tok/s", label: "输出速度", short: "输出", english: "Output speed", hint: /等待工具/ },
+  { id: "turnOutputSpeed", value: "26.1 tok/s", label: "输出速度", short: "输出", english: "Output speed", hint: /排除首字等待、工具执行/ },
 ];
 const primaryResetsAt = new Date(2026, 6, 24, 12, 0).getTime() / 1000;
 const secondaryResetsAt = new Date(2026, 6, 30, 7, 0).getTime() / 1000;
@@ -1097,7 +1097,7 @@ try {
   assert.equal(officialText("longestStreakDays"), "32 days");
   assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
   assert.equal(agentInput("currentTaskTokens").getAttribute("aria-label"), "Current session tokens");
-  const speedBreakdown = { durationMs: 5000, subagentOutputTokens: 90, combinedOutputTokens: 240,
+  const speedBreakdown = { durationMs: 5000, subagentDurationMs: 2000, subagentOutputTokens: 90, combinedOutputTokens: 240,
     agentCount: 2, peakConcurrency: 1, incomplete: false };
   Object.assign(agentView, { turnOutputSpeed: 30, speedBreakdown });
   updateAgents();
@@ -1105,8 +1105,10 @@ try {
   assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
   assert.deepEqual(compareValues("lastTurnCacheHitRate"), ["48.2%", "35.2%", "74.6%"]);
   assert.equal(compareValues("currentTaskTokens")[0], "3.14M");
-  assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "18.0"]);
+  assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"]);
   assert.match(agentRow("turnOutputSpeed").title, /combined.*48\.0/i);
+  assert.match(agentRow("combinedTurnOutputSpeed").title, /Overlapping intervals count once/);
+  assert.match(agentRow("subagentTurnOutputSpeed").title, /subagent generation time/);
   assert.match(agentRow("turnOutputSpeed").title, /peak.*1/i);
   assert.equal(agentRow("currentTaskTokens").querySelector(".usage-detail-value").textContent, "3.14M");
   assert.match(agentRow("currentTaskTokens").title, /3,137,001 tokens\nMain chat · 2,614,206\nSubagents · 522,795/);
@@ -1649,7 +1651,7 @@ try {
           metric.value = latency || `…${(durationMs / 1000).toFixed(1)}s`;
         } else if (metric.id === "turnOutputSpeed") {
           metric.outputTokens = outputTokens;
-          metric.value = outputTokens ? `${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s` : "--";
+          metric.value = outputTokens ? "30.0 tok/s" : "--";
         } else metric.value = outputTokens ? "≈31.2 tok/s" : "--";
       }
       return snapshot;
@@ -1679,27 +1681,27 @@ try {
     assert.match(speedSummary("firstTokenLatency").title, /…4\.0s[\s\S]*等待首条/);
     assert.equal(compactSpeed("turnOutputSpeed"), "输出--", "no fabricated speed before the first usage sample");
     assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出--");
-    monitor.updateUsage(liveUsage(5000, 150, "=2.2s"));
+    monitor.updateUsage(liveUsage(15000, 150, "=2.2s"));
     clockNow += 1000;
     tick();
     assert.equal(compactSpeed("firstTokenLatency"), "首字2.2s", "first observed latency stops the running wait");
-    assert.equal(compactSpeed("turnOutputSpeed"), "输出25.0tok/s");
-    assert.match(speedSummary("turnOutputSpeed").title, /25\.0 tok\/s[\s\S]*按秒更新/);
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["25.0", "25.0", "—"]);
-    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出25.0tok/s");
-    assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest call rate holds between snapshots");
+    assert.equal(compactSpeed("turnOutputSpeed"), "输出30.0tok/s", "use the measured rate, not tokens divided by elapsed time");
+    assert.match(speedSummary("turnOutputSpeed").title, /30\.0 tok\/s[\s\S]*生成时间/);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"]);
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出30.0tok/s");
+    assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest text rate holds between snapshots");
     assert.equal(host.shadowRoot.activeElement, editor, "updating metrics does not rebuild focused controls");
     clockNow += 86400000;
     tick();
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["2.3", "2.3", "—"], "elapsed extrapolation is capped at 60 seconds");
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"], "a long pause cannot dilute measured generation speed");
 
-    // The three rates share a clock. Each rate can also be pinned independently.
+    // The subagents generated for only two of the five active seconds.
     const updateAgentSpeed = breakdown => monitor.updateUsage({ ...usage, sources: { ...usage.sources,
       session: toSessionUsageSource({ ...agentView, executionTimeRunning: true,
-        liveSpeed: { durationMs: 5000, outputTokens: 150 }, turnOutputSpeed: 30, speedBreakdown: breakdown }, clockNow),
+        liveSpeed: { durationMs: 18000, outputTokens: 150 }, turnOutputSpeed: 30, speedBreakdown: breakdown }, clockNow),
     } });
     updateAgentSpeed(speedBreakdown);
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "18.0"]);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"]);
     assert.equal(compactSpeed("turnOutputSpeed"), "输出30.0tok/s");
     assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出48.0tok/s");
     agentInput("subagentTurnOutputSpeed").click();
@@ -1707,38 +1709,42 @@ try {
     const hoveredRate = speedSummary("combinedTurnOutputSpeed");
     const rateHint = hoveredRate.title;
     pointMetric(hoveredRate, "pointerover");
-    clockNow += 1000;
+    clockNow += 45000;
     tick();
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["40.0", "25.0", "15.0"]);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"], "waiting for tools leaves all measured rates unchanged");
     assert.equal(hoveredRate.title, rateHint, "timer ticks leave the active tooltip intact");
     pointMetric(hoveredRate, "pointerout");
-    for (const [id, expected] of [["combinedTurnOutputSpeed", "40.0"], ["turnOutputSpeed", "25.0"], ["subagentTurnOutputSpeed", "15.0"]]) {
+    for (const [id, expected] of [["combinedTurnOutputSpeed", "48.0"], ["turnOutputSpeed", "30.0"], ["subagentTurnOutputSpeed", "45.0"]]) {
       assert.ok(compactSpeed(id).endsWith(expected + "tok/s"), id);
       assert.ok(speedSummary(id).title.includes(expected + " tok/s"), id);
     }
     for (const target of [speedDetail("turnOutputSpeed"), speedSummary("turnOutputSpeed")]) {
-      assert.match(target.title, /主 Agent.*25\.0/);
-      assert.match(target.title, /子 Agent.*15\.0/);
-      assert.match(target.title, /综合.*40\.0/);
+      assert.match(target.title, /主 Agent.*30\.0/);
+      assert.match(target.title, /子 Agent.*45\.0/);
+      assert.match(target.title, /综合.*48\.0/);
       assert.match(target.title, /参与.*2/);
       assert.match(target.title, /并发.*1/);
     }
+    updateAgentSpeed({ ...speedBreakdown, subagentDurationMs: null });
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "--"], "missing child duration cannot borrow the combined clock");
+    updateAgentSpeed({ ...speedBreakdown, durationMs: 0 });
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "45.0"], "missing combined duration cannot borrow the child clock");
     updateAgentSpeed({ ...speedBreakdown, incomplete: true, subagentOutputTokens: null, combinedOutputTokens: null });
     assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "--"]);
-    assert.doesNotMatch(speedSummary("turnOutputSpeed").title, /15\.0|40\.0/);
+    assert.doesNotMatch(speedSummary("turnOutputSpeed").title, /45\.0|48\.0/);
     assert.ok(speedSummary("combinedTurnOutputSpeed").textContent.endsWith("--"));
     assert.ok(speedSummary("subagentTurnOutputSpeed").textContent.endsWith("--"));
     assert.equal(host.shadowRoot.activeElement, host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'));
 
     // Last turn's rates are independent placeholders. Matching live numbers must still clear the tint.
     agentInput("lastOutputSpeed").click();
-    const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "48.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "18.0" };
+    const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "48.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "45.0" };
     const withPreviousRates = () => {
       const snapshot = liveUsage(5000);
       const metrics = Object.fromEntries(snapshot.sources.session.metrics.map(item => [item.id, item]));
       metrics.lastOutputSpeed.previousSpeed = 31.24;
       Object.assign(metrics.turnOutputSpeed, {
-        previousSpeed: 30, previousCombinedSpeed: 48, previousSubagentSpeed: 18,
+        previousSpeed: 30, previousCombinedSpeed: 48, previousSubagentSpeed: 45,
         speedBreakdown: { ...speedBreakdown, incomplete: true, combinedOutputTokens: null, subagentOutputTokens: null },
       });
       return { snapshot, metrics };
@@ -1819,9 +1825,9 @@ try {
     assert.equal(speedSummary("firstTokenLatency").textContent, "3.7s");
     assert.equal(speedDetail("firstTokenLatency").textContent, "3.7s");
     assert.match(speedSummary("firstTokenLatency").title, /upper bound/);
-    assert.equal(speedSummary("turnOutputSpeed").textContent, "24.0tok/s");
-    assert.match(speedSummary("turnOutputSpeed").title, /24\.0 tok\/s[\s\S]*every second/);
-    assert.match(speedRow("lastOutputSpeed").title, /latest call/);
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "30.0tok/s");
+    assert.match(speedSummary("turnOutputSpeed").title, /30\.0 tok\/s[\s\S]*exclude first-token delays/);
+    assert.match(speedRow("lastOutputSpeed").title, /latest timed message/);
     monitor.updateUsage(withPreviousRates().snapshot);
     for (const id of ["lastOutputSpeed", "turnOutputSpeed"]) {
       assert.equal(speedSummary(id).textContent, previousRates[id] + "tok/s");
