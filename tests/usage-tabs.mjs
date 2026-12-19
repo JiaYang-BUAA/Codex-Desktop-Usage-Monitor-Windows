@@ -122,6 +122,7 @@ try {
   const total=()=>root.querySelector(".cards strong").textContent;
   assert.equal(total(),"13万");
   assert.equal(root.querySelector("tbody td:nth-child(3)").textContent,"13万");
+  assert.equal(root.querySelector("tbody td:nth-child(3)").title,"125,000 Token");
   assert.equal(root.querySelector(".rankitem span").textContent,"13万");
   assert.equal(root.querySelector(".hole b").textContent,"13万");
   assert.equal(root.querySelector(".year-map button[data-spot]"),null,
@@ -138,6 +139,31 @@ try {
     assert.equal(dayCell(29).disabled,true);
 
     const lab={id:other,project:"lab",days:[{...row(5,80000),models:{Astra:60000,Sol:20000}}]};
+    const title='<i data-untrusted>Monitor & "明细"</i>'+"长标题".repeat(20);
+    const named={id:thread,project:"demo",title,days:[{...row(0,15000),agentTokens:5200},{...row(13,110000),agentTokens:9000}]};
+    supply({sessions:[named,lab]});
+    const search=term=>{
+      const field=root.querySelector("input.search");
+      field.value=term;
+      field.dispatchEvent(new window.Event("input",{bubbles:true}));
+    };
+    search("monitor &");
+    assert.deepEqual(sessions().map(r=>r[0]),["demo"]);
+    assert.equal(root.querySelector(".session-title").textContent,title);
+    assert.equal(root.querySelector(".session-title").title,title);
+    assert.equal(root.querySelector(".session-title + .muted").textContent,thread.slice(-12));
+    assert.equal(root.querySelector("tbody td:nth-child(2)").title,thread);
+    assert.equal(root.querySelector("[data-untrusted]"),null);
+    assert.equal(root.querySelector("tbody td:nth-child(3)").title,"综合 125,000 Token\n主 Agent 110,800 Token\n子 Agent 14,200 Token");
+    dayCell(0).click();
+    assert.equal(root.querySelector(".session-title").textContent,title);
+    assert.equal(root.querySelector("tbody td:nth-child(3)").title,"综合 15,000 Token\n主 Agent 9,800 Token\n子 Agent 5,200 Token");
+    root.querySelector(".sub [data-clear-scope]").click();
+    search(other);
+    assert.deepEqual(sessions().map(r=>r[1]),[other.slice(-12)],"unnamed sessions remain searchable by full ID");
+    search("DEMO");
+    assert.deepEqual(sessions().map(r=>r[0]),["demo"]);
+    search("");
     supply({sessions:[...recent.sessions,lab]});
     assert.ok(flows().some(label=>label.includes("lab")&&label.includes("Astra")&&label.includes("6万")));
     assert.ok(flows().some(label=>label.includes("lab")&&label.includes("Sol")&&label.includes("2万")));

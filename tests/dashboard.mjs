@@ -73,12 +73,18 @@ try {
   await fs.mkdir(outside);
   await fs.writeFile(path.join(outside, "unrelated.jsonl"), header(uuid(base + 5)) + snapshot(10, 9999, 9999));
   await fs.symlink(outside, path.join(log, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const index = path.join(home, "session_index.jsonl");
+  const title = (id, thread_name) => JSON.stringify({ id, thread_name, unrelated: "private-field" }) + "\n";
+  await fs.writeFile(index, title(parent, "旧名") + "invalid JSON\n" + title(parent.toUpperCase(), "  Monitor\n测试  ")
+    + title(uuid(base + 5), "private-outside") + title(child, "sk-invalidkey") + '{"id":');
   const query = (step = 0) => dashboardSnapshot({ home, now: base + 1000 + step * 46_000 });
   const [a, b] = await Promise.all([query(), query()]);
   assert.equal(a, b, "concurrent calls share one result");
   assert.equal(await query(), a, "repeated reads reuse the snapshot");
   assert.equal(a.skipped, 0);
   assert.equal(a.sessions.length, 2);
+  assert.equal(a.sessions.find(s => s.id === parent).title, "Monitor 测试");
+  assert.equal(a.sessions.find(s => s.id === child).title, undefined, "no secret-like or inherited title");
   assert.ok(!JSON.stringify(a).includes("private-"), "no path, bodies, arguments or inherited tool calls");
   const dayOf = (data, id) => data.sessions.find(s => s.id === id)?.days[0];
   const d = dayOf(a, parent);
@@ -90,15 +96,23 @@ try {
   assert.equal(dayOf(a, child).turns, 1);
   assert.equal(a.sessions[0].project, "alpha");
   const summary = summarize({ dashboardStats: a }, 1, a.at);
+  assert.equal(summary.sessions.find(s => s.id === parent).title, "Monitor 测试");
   assert.deepEqual([summary.total, summary.calls, summary.turns], [190, 3, 3]);
   assert.equal(summary.projects[0][1], 190);
   assert.equal(summary.models.reduce((sum, [, n]) => sum + n, 0), 190);
 
   const extra = snapshot(200, 15, 175);
+  await fs.appendFile(index, "\n" + title(child, "独立测试"));
   await fs.appendFile(restored, extra.slice(0, -8));
-  assert.equal(dayOf(await query(1), parent).tokens, 160, "an incomplete tail is not counted");
+  const renamed = await query(1);
+  assert.equal(renamed.sessions.find(s => s.id === child).title, "独立测试", "rename an unchanged log");
+  assert.equal(dayOf(renamed, parent).tokens, 160, "an incomplete tail is not counted");
+  await fs.unlink(index);
   await fs.appendFile(restored, extra.slice(-8));
-  assert.equal(dayOf(await query(2), parent).tokens, 175, "the completed tail is counted once");
+  const unnamed = await query(2);
+  assert.ok(unnamed.sessions.every(s => !s.title), "missing index leaves IDs without stale names");
+  assert.equal(unnamed.skipped, 0);
+  assert.equal(dayOf(unnamed, parent).tokens, 175, "the completed tail is counted once");
   await fs.appendFile(restored, snapshot(201, 15, 175));
   assert.equal(dayOf(await query(3), parent).tokens, 175, "repeated cumulative notifications do not add usage");
   await fs.writeFile(forked, header(child) + start(30, own) + ctx(31, own)
@@ -195,6 +209,46 @@ try {
   await fs.writeFile(file, past + record(offset + 6, oldId, oldTurn, "replacement", 12) + " ".repeat(1024) + "\n");
   assert.equal(totalFor(await refresh(3), oldId), 93);
   console.log("PASS: all-time archive coverage, concurrent range expansion and local midnight rollover");
+
+  // Rollouts with explicit agent links are one conversation; matching titles
+  // and ordinary user forks alone never establish an agent relationship.
+  const root = uuid(base + 1000), agent = uuid(base + 1100), nested = uuid(base + 1200);
+  const separate = uuid(base + 1300), cycle1 = uuid(base + 1400), cycle2 = uuid(base + 1500);
+  const spawn = id => ({ source: { subagent: { thread_spawn: { parent_thread_id: id } } } });
+  const agentTurn = uuid(base + 1800), nestedTurn = uuid(base + 1900);
+  const write = (id, extra, body) => fs.writeFile(path.join(log, id + ".jsonl"), header(id, extra) + body);
+  await write(root, {}, start(1600, uuid(base + 1600)) + snapshot(1650, 100, 100));
+  await write(agent, spawn(root), start(1800, agentTurn) + snapshot(1810, 20, 20)
+    + snapshot(1820, 30, 50) + call(1825, "child", "read"));
+  await fs.writeFile(path.join(archive, "replayed-agent.jsonl"), header(agent, spawn(root))
+    + start(1800, agentTurn) + snapshot(1830, 20, 20) + snapshot(1840, 30, 50));
+  await write(nested, spawn(agent), start(1900, nestedTurn) + snapshot(1910, 40, 40)
+    + record(1920, nested, nestedTurn, "nested", 40) + record(1930, nested, nestedTurn, "compact", 5)
+    + call(1940, "nested", "read"));
+  await write(separate, { forked_from_id: root }, start(2000, uuid(base + 2000)) + snapshot(2010, 10, 10));
+  await write(cycle1, spawn(cycle2), start(2100, uuid(base + 2100)) + snapshot(2110, 7, 7));
+  await write(cycle2, spawn(cycle1), start(2200, uuid(base + 2200)) + snapshot(2210, 9, 9));
+  await fs.writeFile(index, title(root, "同名") + title(separate, "同名") + title(agent, "private-agent"));
+  const grouped = await refresh(4);
+  const merged = dayOf(grouped, root);
+  assert.deepEqual([merged.tokens, merged.agentTokens, merged.turns, merged.tools.read], [195, 95, 3, 2]);
+  assert.deepEqual([merged.input, merged.cached, merged.output], [185, 180, 10]);
+  assert.equal(merged.hours.reduce((sum, n) => sum + n, 0), 195);
+  assert.equal(Object.values(merged.models).reduce((sum, n) => sum + n, 0), 195);
+  assert.equal(grouped.sessions.filter(s => s.title === "同名").length, 2);
+  assert.equal(dayOf(grouped, separate).tokens, 10);
+  assert.equal(dayOf(grouped, agent), undefined);
+  assert.equal(dayOf(grouped, nested), undefined);
+  assert.equal(dayOf(grouped, cycle1).tokens + dayOf(grouped, cycle2).tokens, 16);
+  assert.equal(dayOf(await refresh(5), root).tokens, 195, "refresh cannot compound cached totals");
+  await fs.appendFile(path.join(log, nested + ".jsonl"), record(next.getTime() - base + 1, nested, nestedTurn, "later", 25));
+  const later = await refresh(6);
+  const current = summarize({dashboardStats:later}, 1, later.at);
+  const currentRoot = current.sessions.find(s => s.id === root);
+  assert.deepEqual([currentRoot.tokens, currentRoot.agentTokens], [25,25], "agent-only day stays with the root");
+  assert.equal(current.total, current.sessions.reduce((n,s) => n + s.tokens,0));
+  assert.equal(totalFor(later, root), 220);
+  console.log("PASS: named conversations combine nested agents once, preserving per-day usage and separate forks");
 } finally {
   await disposeDashboard();
   await fs.rm(home, { recursive: true, force: true });

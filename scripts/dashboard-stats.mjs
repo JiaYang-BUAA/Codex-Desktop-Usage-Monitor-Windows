@@ -4,7 +4,7 @@ import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { parseLocalTokenUsageEvent, parseLocalTokenContextEvent } from "./usage-client.mjs";
+import { mergeTokenRecords, parseLocalTokenUsageEvent, parseLocalTokenContextEvent } from "./usage-client.mjs";
 
 const THREAD = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RELEVANT = /"(?:session_meta|turn_context|task_started|turn_started|token_usage_record|token_count|function_call|custom_tool_call)"/;
@@ -20,22 +20,6 @@ function uuidTime(id, fallback) {
   return THREAD.test(id) && id[14] === "7" ? Number.parseInt(id.slice(0, 13).replace("-", ""), 16) : fallback;
 }
 
-// Per-response records and legacy token_count usually describe the same calls.
-// First pair matching totals, then keep only unpaired legacy calls.
-function mergeTokenRecords(records, fallback) {
-  if (!records.length) return fallback;
-  if (records.length >= fallback.length) return records;
-  const outstanding = new Map();
-  for (const record of records) outstanding.set(record.total, (outstanding.get(record.total) || 0) + 1);
-  const rest = fallback.filter(record => {
-    const n = outstanding.get(record.total);
-    if (!n) return true;
-    outstanding.set(record.total, n - 1);
-    return false;
-  });
-  return [...records, ...rest.slice(records.length - fallback.length)];
-}
-
 function label(value, fallback) {
   if (typeof value !== "string" || !/^[\p{L}\p{N}_.:+-]{1,80}$/u.test(value) || /^sk-/i.test(value)
     || ["__proto__", "constructor", "prototype"].includes(value)) return fallback;
@@ -46,6 +30,30 @@ function projectName(cwd) {
   if (typeof cwd !== "string" || !path.win32.isAbsolute(cwd)) return null;
   const last = path.win32.basename(cwd);
   return !last || /[\x00-\x1f]/.test(last) || /^sk-/i.test(last) ? null : last.slice(0, 100);
+}
+
+// Codex appends renames to its local index. Read it once per snapshot so
+// unchanged logs get new titles without ever falling back to message text.
+async function sessionTitles(home, sessions) {
+  const titles = new Map();
+  if (!sessions.size) return titles;
+  const file = path.join(home, "session_index.jsonl");
+  try {
+    if (!(await lstat(file)).isFile()) return titles;
+    const handle = await open(file, "r");
+    try {
+      for await (const line of handle.readLines()) {
+        let item;
+        try { item = JSON.parse(line); } catch { continue; }
+        const id = typeof item?.id === "string" && item.id.toLowerCase();
+        if (!sessions.has(id) || typeof item.thread_name !== "string") continue;
+        const name = item.thread_name.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+        if (name && !/\bsk-[a-z0-9_-]{8,}/i.test(name)) titles.set(id, name.slice(0, 240));
+        else titles.delete(id);
+      }
+    } finally { await handle.close(); }
+  } catch { /* The optional index may be missing or locked. Keep the IDs. */ }
+  return titles;
 }
 
 // Keep the directory listing until its contents change. A resumed session can
@@ -79,6 +87,7 @@ function consume(state, line, item) {
     const ctx = parseLocalTokenContextEvent(line);
     if (!THREAD.test(ctx?.sessionId)) return;
     state.id = ctx.sessionId;
+    if (THREAD.test(ctx.agentParent) && ctx.agentParent !== state.id) state.agentParent = ctx.agentParent;
     state.project = projectName(p.cwd);
     state.forkAt = ctx.forked ? uuidTime(state.id, ctx.timestamp ?? Infinity) : null;
     state.active = !ctx.forked;
@@ -94,7 +103,10 @@ function consume(state, line, item) {
   // A fork can open with its parent's last cumulative reading. Capture this
   // baseline even if the owner or the original turn belongs to the parent.
   const previous = state.previous;
-  if (e?.totalTokens != null) state.previous = e.totalTokens;
+  if (e?.totalTokens != null) {
+    if (e.totalTokens < previous) state.epoch = (state.epoch ?? 0) + 1;
+    state.previous = e.totalTokens;
+  }
   if (owner && String(owner).toLowerCase() !== state.id) return;
   if (state.forkAt !== null && turn && uuidTime(turn, at) < state.forkAt) return;
   if (!state.active) {
@@ -108,7 +120,10 @@ function consume(state, line, item) {
   }
   if (e) {
     if (e.totalTokens !== null && e.totalTokens === previous) return;
-    state.events.push({ kind: "snapshot", key: e.identity, at, turn: turn || state.turn,
+    const ownTurn = turn || state.turn;
+    const key = state.agentParent && ownTurn !== "unknown" && e.totalTokens !== null
+      ? `${ownTurn}:${state.epoch ?? 0}:${e.totalTokens}` : e.identity;
+    state.events.push({ kind: "snapshot", key, at, turn: ownTurn,
       model: state.model, cumulative: e.totalTokens, total: e.tokens,
       input: e.inputTokens, cached: e.cachedInputTokens, output: e.outputTokens });
     return;
@@ -200,6 +215,11 @@ async function scan(file, cutoff) {
   return state;
 }
 
+function emptyDay(date) {
+  return { date, tokens: 0, input: 0, cached: 0, output: 0,
+    partsKnown: true, hours: Array(24).fill(0), turns: 0, tools: Object.create(null), models: Object.create(null) };
+}
+
 function summarize(id, files, cutoff, now) {
   // Most sessions only have one log. Reuse their aggregated days until the
   // next append, local midnight or the next previously future-dated record.
@@ -210,8 +230,7 @@ function summarize(id, files, cutoff, now) {
   function day(at) {
     const d = new Date(at);
     const key = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
-    if (!rows.has(key)) rows.set(key, { date: key, tokens: 0, input: 0, cached: 0, output: 0,
-      partsKnown: true, hours: Array(24).fill(0), turns: 0, tools: Object.create(null), models: Object.create(null) });
+    if (!rows.has(key)) rows.set(key, emptyDay(key));
     return rows.get(key);
   }
   // Resume and archive files can contain both overlapping and disjoint history.
@@ -258,6 +277,49 @@ function summarize(id, files, cutoff, now) {
   return value;
 }
 
+// Only explicit thread_spawn links identify agents. Ordinary forks and
+// conversations sharing a title stay independent, even in restored logs.
+function conversations(bySession) {
+  const parents = new Map(), groups = new Map();
+  for (const [id, files] of bySession) {
+    const links = new Set(files.map(f => f.agentParent).filter(Boolean));
+    if (links.size === 1) parents.set(id, links.values().next().value);
+  }
+  for (const id of bySession.keys()) {
+    let root = id;
+    const seen = new Set();
+    while (bySession.has(parents.get(root))) {
+      if (seen.has(root)) { root = id; break; }
+      seen.add(root);
+      root = parents.get(root);
+    }
+    if (!groups.has(root)) groups.set(root, []);
+    if (root !== id) groups.get(root).push(id);
+  }
+  return groups;
+}
+
+// Merge after de-duplication, preserving individual counters and original
+// dates. Never mutate the per-thread day objects cached by summarize().
+function conversationDays(main, agents) {
+  if (!agents.length) return main.days;
+  const days = new Map();
+  for (const session of [main, ...agents]) {
+    for (const d of session.days) {
+      if (!days.has(d.date)) days.set(d.date, { ...emptyDay(d.date), agentTokens: 0 });
+      const row = days.get(d.date);
+      if (session !== main) row.agentTokens += d.tokens;
+      for (const key of ["tokens", "input", "cached", "output", "turns"]) row[key] += d[key];
+      row.partsKnown &&= d.partsKnown;
+      for (let h = 0; h < 24; h++) row.hours[h] += d.hours[h];
+      for (const key of ["tools", "models"]) {
+        for (const [name, n] of Object.entries(d[key])) row[key][name] = (row[key][name] || 0) + n;
+      }
+    }
+  }
+  return [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
 async function collect(home, now, allTime) {
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
@@ -289,9 +351,12 @@ async function collect(home, now, allTime) {
     }
   }
   await Promise.all([next(), next(), next()]);
-  for (const [id, entries] of bySession) {
-    const session = summarize(id, entries, cutoff, now);
-    if (session.days.length) result.sessions.push(session);
+  const titles = await sessionTitles(home, bySession);
+  const thread = id => summarize(id, bySession.get(id), cutoff, now);
+  for (const [id, children] of conversations(bySession)) {
+    const main = thread(id);
+    const days = conversationDays(main, children.map(thread));
+    if (days.length) result.sessions.push({ id, project: main.project, title: titles.get(id), days });
   }
   result.sessions.sort((a, b) => a.id.localeCompare(b.id));
   return result;

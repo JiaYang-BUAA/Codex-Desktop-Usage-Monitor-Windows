@@ -18,8 +18,8 @@ $mock = [pscustomobject]@{Id=43; StartTime=$start; HasExited=$false; Path=$exe; 
 $mock | Add-Member ScriptMethod Refresh {}
 $mock | Add-Member ScriptMethod WaitForExit {
   param($timeout)
-  $script:waitMs=$timeout
-  $this.HasExited=$script:exits
+  $this.HasExited=$script:exits -or ($timeout -le 250 -and $script:manualExit)
+  if ($this.HasExited -and $script:busyOnExit) { $script:idle=$false }
   return $this.HasExited
 }
 # Compile the real native helper. An invalid handle must fail closed without
@@ -27,6 +27,21 @@ $mock | Add-Member ScriptMethod WaitForExit {
 Initialize-RecoveryQuit
 if ([CodexUsageMonitorRecovery.Quit]::Blocker([IntPtr]::Zero,43) -ne 'window') { throw 'Missing window accepted' }
 if ((Request-RecoveryQuit $mock ([IntPtr]456)) -ne 'window-changed') { throw 'Window change not detected' }
+# Exercise the real dispatcher without showing a window or touching an app.
+Add-Type -AssemblyName WindowsBase
+$manualExit=$false
+$cancelNotice=$false
+$busyOnExit=$false
+$manualNotices=0
+$dismissals=0
+function New-RecoveryNotice($Seconds) {
+  $script:manualNotices++
+  $script:noticeSeconds=$Seconds
+  $hint=[pscustomobject]@{ IsVisible=$false; Dispatcher=[Windows.Threading.Dispatcher]::CurrentDispatcher }
+  $hint | Add-Member ScriptMethod Show { $this.IsVisible=!$script:cancelNotice }
+  $hint | Add-Member ScriptMethod Close { $script:dismissals++ }
+  return $hint
+}
 $quitBlocker=$null
 $focusPending=$false
 $notices=0
@@ -152,14 +167,34 @@ Check-Recovery 'busy-or-unknown'
 $becomesBusy=$false
 Check-Recovery 'busy-or-unknown'
 $idle=$true
+$cancelNotice=$true
 foreach ($quitBlocker in @('not-foreground','keyboard-busy','dialog-or-hidden','input-failed')) {
-  Check-Recovery "quit-skipped reason=$quitBlocker"
+  Check-Recovery 'cancelled'
+  if ($recoveryEvents[-2] -ne "quit-skipped reason=$quitBlocker") { throw 'Missing input blocker diagnostic.' }
 }
+$cancelNotice=$false
+$quitBlocker='window-changed'
+Check-Recovery 'quit-skipped reason=window-changed'
+$quitBlocker='not-foreground'
+Check-Recovery 'launched' 0 1 9337
+$ready=0
 $quitBlocker=$null
 $exits=$false
-Check-Recovery 'quit-timeout' 1
-if ($waitMs -le 20000 -or $waitMs -gt 90000) { throw 'Confirmation wait outside safe bounds.' }
-if ($recoveryEvents[-1] -notlike 'quit-requested pid=43 *') { throw 'Missing quit request log.' }
+$cancelNotice=$true
+Check-Recovery 'cancelled' 1
+if ($noticeSeconds -lt 20 -or $noticeSeconds -gt 90) { throw 'Confirmation wait outside safe bounds.' }
+if ($recoveryEvents[-2] -notlike 'quit-requested pid=43 *' -or $recoveryEvents[-1] -notlike 'manual-quit-notice *') { throw 'Missing exit notice.' }
+$cancelNotice=$false
+if ((Wait-RecoveryQuit $mock 10 -Manual) -ne 'quit-timeout') { throw 'A live desktop must time out without a second request.' }
+$manualExit=$true
+Check-Recovery 'launched' 1 1 9337
+$ready=0
+$busyOnExit=$true
+Check-Recovery 'busy-or-unknown' 1
+if ($manualNotices -ne 9 -or $dismissals -ne $manualNotices) { throw 'Manual recovery notice leaked or was repeated.' }
+$busyOnExit=$false
+$manualExit=$false
+$idle=$true
 $exits=$true
 Check-Recovery 'launched' 1 1 9337
 if ($recoveryEvents[-1] -ne 'quit-completed pid=43') { throw 'Missing quit completion log.' }
@@ -172,7 +207,9 @@ $notices=0
 $absentProbes=2
 $window.CommandLine='"'+$exe+'" '+$switch
 Check-Recovery 'launched' 1 1 9337
-if ($waits -ne 3 -or $notices -or $waitMs -lt 20000) { throw 'Delayed update failed to wait for its own process or lost its confirmation budget.' }
+if ($waits -ne 3 -or $notices -or $recoveryEvents[-2] -notmatch 'waitMs=(\d+)' -or [int]$Matches[1] -lt 20000) {
+  throw 'Delayed update failed to wait for its own process or lost its confirmation budget.'
+}
 $ready=0
 $window.CommandLine=$exe
 Check-Recovery 'unconfirmed reason=missing-attempt'

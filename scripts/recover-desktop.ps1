@@ -60,6 +60,67 @@ function Confirm-DesktopReopen {
   return ($choice -in @(-1, 1))
 }
 
+# This window must not take focus from a quit confirmation or accept it.
+function New-RecoveryNotice([int]$Seconds) {
+  Add-Type -AssemblyName PresentationFramework
+  $notice = New-Object System.Windows.Window
+  $notice.Title = 'Codex 用量监视器 · 关闭提示可取消重开'
+  $notice.WindowStyle = 'ToolWindow'
+  $notice.ResizeMode = 'NoResize'
+  $notice.ShowInTaskbar = $false
+  $notice.ShowActivated = $false
+  $notice.Topmost = $true
+  $notice.SizeToContent = 'Height'
+  $area = [System.Windows.SystemParameters]::WorkArea
+  $notice.Width = [Math]::Min(368.0, $area.Width - 24)
+  $notice.Left = $area.Right - $notice.Width - 12
+  $notice.Top = [Math]::Max($area.Top, $area.Bottom - 184)
+  $body = New-Object System.Windows.Controls.TextBlock
+  $body.Margin = '16'
+  $body.TextWrapping = 'Wrap'
+  $body.FontSize = 14
+  $body.Text = "Codex 更新后尚未连接监视栏。请在 $Seconds 秒内从 Codex 菜单或托盘选择「退出」，监视器会自动重开 Codex。如有退出确认，请自行处理。`n`n超时后可用桌面 Codex Usage Monitor 启动。"
+  $notice.Content = $body
+  return $notice
+}
+
+function Wait-RecoveryQuit($Process, [int]$TimeoutMs, [switch]$Manual) {
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  if (!$Manual -and $Process.WaitForExit(5000)) { return 'exited' }
+  if (!(Test-RecoveryOwner)) { return 'superseded' }
+  if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
+  if ($Process.HasExited) { return 'exited' }
+  $notice = $null
+  try {
+    try {
+      $seconds = [int][Math]::Floor(($TimeoutMs - $timer.ElapsedMilliseconds) / 1000)
+      $notice = New-RecoveryNotice $seconds
+      $notice.Show()
+      Write-RecoveryLog "manual-quit-notice pid=$($Process.Id) seconds=$seconds"
+    } catch {
+      Write-RecoveryLog 'manual-quit-notice-unavailable'
+      if ($Manual) { return 'quit-skipped' }
+      $notice = $null
+    }
+    $nextCheck = $timer.ElapsedMilliseconds + 5000
+    while (($remaining = $TimeoutMs - $timer.ElapsedMilliseconds) -gt 0) {
+      if ($notice) {
+        $notice.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background)
+        if (!$notice.IsVisible) { return 'cancelled' }
+      }
+      if ($Process.WaitForExit([int][Math]::Min(250L, $remaining))) { return 'exited' }
+      if ($timer.ElapsedMilliseconds -ge $nextCheck) {
+        if (!(Test-RecoveryOwner)) { return 'superseded' }
+        if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
+        $nextCheck = $timer.ElapsedMilliseconds + 5000
+      }
+    }
+    return 'quit-timeout'
+  } finally {
+    if ($notice) { $notice.Close() }
+  }
+}
+
 # Closing the last window can leave the Windows tray app running. Use the
 # application's Quit accelerator once. Never focus a window or accept a dialog.
 function Initialize-RecoveryQuit {
@@ -76,6 +137,9 @@ namespace CodexUsageMonitorRecovery {
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyEx(uint vk, uint mapType, IntPtr layout);
+    [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr window);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
     [StructLayout(LayoutKind.Sequential)]
     struct INPUT {
@@ -89,21 +153,24 @@ namespace CodexUsageMonitorRecovery {
       public UIntPtr extra;
       public uint pad1, pad2; // INPUT union extends to the size of MOUSEINPUT.
     }
-    static INPUT Key(ushort vk, bool up) {
-      return new INPUT { type=1, key=new KEYBDINPUT { vk=vk, flags=up ? 2u : 0u } };
+    static INPUT Key(ushort vk, bool up, IntPtr layout) {
+      return new INPUT { type=1, key=new KEYBDINPUT { vk=vk, scan=(ushort)MapVirtualKeyEx(vk,0,layout), flags=up ? 2u : 0u } };
     }
     public static string Blocker(IntPtr window, uint pid) {
       uint owner;
       if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out owner) == 0 || owner != pid) return "window";
       var name = new StringBuilder(64);
       GetClassName(window, name, name.Capacity);
-      if (name.ToString() != "Chrome_WidgetWin_1" || !IsWindowEnabled(window) || IsIconic(window)) return "dialog-or-hidden";
+      if (name.ToString() != "Chrome_WidgetWin_1" || !IsWindowEnabled(window) || IsIconic(window)
+          || GetLastActivePopup(window) != window) return "dialog-or-hidden";
       foreach (int vk in new int[] { 0x10, 0x11, 0x12, 0x51, 0x5b, 0x5c })
         if (GetAsyncKeyState(vk) < 0) return "keyboard-busy";
       return GetForegroundWindow() == window ? null : "not-foreground";
     }
     public static string Request(IntPtr window, uint pid) {
-      var keys = new INPUT[] { Key(0x11,false), Key(0x51,false), Key(0x51,true), Key(0x11,true) };
+      uint owner;
+      var layout = GetKeyboardLayout(GetWindowThreadProcessId(window, out owner));
+      var keys = new INPUT[] { Key(0x11,false,layout), Key(0x51,false,layout), Key(0x51,true,layout), Key(0x11,true,layout) };
       int size = Marshal.SizeOf(typeof(INPUT));
       string reason = Blocker(window, pid);
       if (reason != null) return reason;
@@ -254,9 +321,16 @@ function Invoke-DesktopRecovery {
             Start-Sleep -Milliseconds 250
             continue
           }
-          if ($blocked) { return "quit-skipped reason=$blocked" }
-          Write-RecoveryLog "quit-requested pid=$candidateId waitMs=$waitMs immediate=$immediate"
-          if (!$process.WaitForExit($waitMs)) { return 'quit-timeout' }
+          if ($blocked) {
+            if ($blocked -notin @('not-foreground','keyboard-busy','dialog-or-hidden','input-failed')) { return "quit-skipped reason=$blocked" }
+            Write-RecoveryLog "quit-skipped reason=$blocked"
+          } else {
+            Write-RecoveryLog "quit-requested pid=$candidateId waitMs=$waitMs immediate=$immediate"
+          }
+          $outcome = Wait-RecoveryQuit $process $waitMs -Manual:([bool]$blocked)
+          if ($outcome -ne 'exited') { return $outcome }
+          if (!(Test-RecoveryOwner)) { return 'superseded' }
+          if (!(Test-RecoveryIdle)) { return 'busy-or-unknown' }
           Write-RecoveryLog "quit-completed pid=$candidateId"
           $reopened = $true
           $activated = $false

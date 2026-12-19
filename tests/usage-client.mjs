@@ -885,6 +885,57 @@ try {
   assert.equal((await tracker.refresh()).currentTaskTokens, 25);
 } finally { rmSync(chunkRoot, { recursive: true, force: true }); }
 
+const recordsRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-responses-"));
+try {
+  const now = localNoonTimestamp(), at = now - 10_000;
+  const root = uuidAt(at), turn = uuidAt(at + 100), child = uuidAt(at + 200), own = uuidAt(at + 300);
+  const append = (id, ...rows) => appendFileSync(path.join(recordsRoot, `rollout-${id}.jsonl`), [...rows, ""].join("\n"));
+  const record = (ms, response_id, total_tokens, thread_id = root, turn_id = turn) =>
+    JSON.stringify({ timestamp: new Date(at + ms).toISOString(), type: "token_usage_record",
+      payload: { thread_id, turn_id, response_id, usage: { total_tokens } } });
+  const header = sessionMeta(at, root, "openai");
+  const history = new UsageHistory({ now: () => now });
+  const options = { sessionRoot: recordsRoot, counterPath: null, now: () => now, officialModelProviders: ["openai"] };
+  const tracker = new LocalCodexTokenTracker({ ...options, history });
+  append(root, header, taskStarted(at + 100, turn), turnContext(at + 100, turn),
+    tokenCountWithCache(at + 500, 20, 20, 15, 5, 15, 5, 5),
+    tokenCountWithCache(at + 600, 32, 12, 25, 10, 10, 5, 2),
+    contextCompacted(at + 700, 1), taskComplete(at + 1100, turn, null, 1000));
+  tracker.setCurrentThreadId(root);
+  const base = await tracker.refresh();
+  assert.equal(base.currentTaskTokens, 32);
+  append(root, record(510, "one", 20));
+  assert.equal((await tracker.refresh()).currentTaskTokens, 32, "retain the unmatched legacy snapshot");
+  append(root, record(610, undefined, 12), record(610, undefined, 12),
+    record(710, "compact", 50), record(711, "compact", 50), record(712, "foreign", 500, child),
+    record(713, "invalid", -2));
+  const updated = await tracker.refresh();
+  assert.equal(updated.currentTaskTokens, 82, "response-only compaction and ID-less records count once");
+  assert.deepEqual(updated, { ...base, currentTaskTokens: 82 },
+    "cumulative corrections do not affect last turn, timing, cache rates or subscription counters");
+  const childHeader = sessionMeta(at + 200, child, "openai", {
+    source: { subagent: { thread_spawn: { parent_thread_id: root, agent_nickname: "Alpha" } } },
+  });
+  append(child, childHeader, header, record(800, "copied", 50), record(801, "inherited", 60, child),
+    turnContext(at + 900, own), record(901, "one", 8, child, own));
+  const pending = await tracker.refresh();
+  assert.equal(pending.subagents[0].tokens, 8, "response preceding its snapshot belongs only to this child");
+  assert.equal(pending.todayTokens, 32);
+  append(child, tokenCount(at + 902, 8), record(903, "two", 8, child, own));
+  append(uuidAt(at + 905), childHeader, turnContext(at + 906, own), record(907, "one", 8, child, own));
+  append(uuidAt(at + 910), header, turnContext(at + 911, turn), record(912, "compact", 50));
+  const combined = view => toSessionUsageSource(view).metrics.find(m => m.id === "currentTaskTokens").exactTokens;
+  const view = await tracker.refresh();
+  assert.equal(combined(view), 98, "same-sized calls with distinct IDs survive, rotated responses deduplicate");
+  assert.equal(view.todayTokens, 40);
+  assert.equal(history.snapshot().tokenBuckets.reduce((n, b) => n + b.totalTokens, 0), 40);
+  await tracker.stop();
+  const restart = new LocalCodexTokenTracker(options);
+  restart.setCurrentThreadId(root);
+  assert.equal(combined(await restart.refresh()), 98);
+  await restart.stop();
+} finally { rmSync(recordsRoot, { recursive: true, force: true }); }
+
 const durationTrackerRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-duration-test-"));
 try {
   let clock = localNoonTimestamp();

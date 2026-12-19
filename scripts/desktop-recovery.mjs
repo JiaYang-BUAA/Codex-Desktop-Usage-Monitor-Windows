@@ -83,7 +83,10 @@ export async function recentHandoff(local, desktop, lostAt) {
 
 export function createDesktopRecovery(port, { local = process.env.LOCALAPPDATA, now = Date.now,
   spawnImpl = spawn, probe = recentHandoff } = {}) {
-  const delays = [3000, 8000, 16000, 30000];
+  // A Store restart can win the race in under a second. Probe immediately
+  // after both the endpoint and its last socket disappear, then retry if
+  // the old process hasn't flushed its update log yet.
+  const delays = [0, 3000, 8000, 16000, 30000];
   let connected = false, reconnecting = false, loss = null, attempts = 0, pending = false, lastHandoff = 0;
   const log = (status) => fs.appendFile(path.join(local, "CodexUsageMonitor", "desktop-recovery.log"),
     `${new Date().toISOString()} monitor=${process.pid} port=${port} ${status}\n`).catch(() => {});

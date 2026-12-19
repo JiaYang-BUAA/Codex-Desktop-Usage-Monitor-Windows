@@ -81,9 +81,21 @@ const now = Date.now();
     await recovery.observe(now,0);
     await recovery.observe(null,1);
     await recovery.observe(now,1);
-    await recovery.observe(now+4000,0);
-    assert.equal(launches.length,0,"no recovery on cold start, a live socket or brief disconnect");
+    assert.equal(launches.length,0,"no recovery on cold start or a live socket");
+    clock=now;
     await recovery.observe(now,0);
+    assert.equal(launches.length,1,"a confirmed handoff can start recovery at first loss");
+    const probes=[];
+    const waiting=createDesktopRecovery(9335,{local,now:()=>clock,
+      probe:async()=>{ probes.push(clock-now); return null; },
+      spawnImpl:()=>assert.fail("no handoff must not start a worker")});
+    await waiting.observe(null,1);
+    for(const ms of [0,100,2900,3000,7999,8000,16000,30000,31000]){
+      clock=now+ms;
+      await waiting.observe(now,0);
+    }
+    assert.deepEqual(probes,[0,3000,8000,16000,30000]);
+    clock=now+5000;
     clock += 10000;
     await recovery.observe(now,0);
     await recovery.observe(null,1);

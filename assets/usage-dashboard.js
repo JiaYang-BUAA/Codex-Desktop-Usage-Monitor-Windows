@@ -49,14 +49,14 @@
     const byProject=new Map();
     let turns=0,calls=0;
     for(const session of stats?.sessions??[]){
-      let tokens=0,count=0,sessionTools=0,lastDate="";
+      let tokens=0,agentTokens=0,count=0,sessionTools=0,lastDate="";
       for(const d of session.days??[]){
         if (!daily.has(d.date) || !(d.tokens || d.turns || Object.keys(d.tools ?? {}).length)) continue;
         const bucket=daily.get(d.date);
         if(d.tokens>0){bucket.known=true;bucket.total+=d.tokens;totals.total+=d.tokens;totals.known++;
           for(let h=0;h<24;h++)bucket.hours[h]+=d.hours?.[h]||0;
           if(d.partsKnown&&[d.input,d.cached,d.output].every(Number.isFinite)){totals.input+=d.input;totals.cached+=d.cached;totals.output+=d.output;}else totals.partsKnown=false;}
-        tokens+=d.tokens||0;count+=d.turns||0;lastDate=d.date>lastDate?d.date:lastDate;
+        tokens+=d.tokens||0;agentTokens+=d.agentTokens||0;count+=d.turns||0;lastDate=d.date>lastDate?d.date:lastDate;
         if(d.tokens>0){
           if(!byProject.has(session.project))byProject.set(session.project,new Map());
           const breakdown=byProject.get(session.project);
@@ -72,7 +72,7 @@
         for(const [name,n] of Object.entries(d.tools??{})){tools.set(name,(tools.get(name)||0)+n);sessionTools+=n;}
       }
       if(!tokens&&!count&&!sessionTools)continue;
-      sessions.push({id:session.id,project:session.project,tokens,turns:count,tools:sessionTools,date:lastDate});
+      sessions.push({id:session.id,title:session.title,project:session.project,tokens,agentTokens,turns:count,tools:sessionTools,date:lastDate});
       if (tokens) projects.set(session.project,(projects.get(session.project)||0)+tokens);
       turns+=count;calls+=sessionTools;
     }
@@ -352,6 +352,9 @@
     .card:first-child strong{color:var(--accent)}
     .panelhead{border:0;padding-bottom:0}
     .panel h2{font-size:15px;letter-spacing:.1px}
+    .table .session-title{display:block;max-width:clamp(110px,28cqi,420px);overflow:hidden;text-overflow:ellipsis;font-weight:500}
+    .session-title+.muted{font-size:11px}
+    @container (max-width:900px){.table td:first-child{max-width:clamp(84px,20cqi,180px)}.table th,.table td{padding:8px}}
     .plot{background:repeating-linear-gradient(to bottom,transparent 0,transparent 39px,var(--line) 39px,var(--line) 40px);background-size:100% 160px;background-repeat:no-repeat}
     .bar:not(.unknown){background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 76%,var(--panel)),var(--accent));border-radius:4px 4px 1px 1px}
     .barcol:hover .bar:not(.unknown){background:var(--violet)}
@@ -489,18 +492,25 @@
       if(scope?.project)return summary.sessions.filter(x=>scope.project.names.has(x.project));
       if(!scope?.date)return summary.sessions;
       const result=[];
-      for(const {project,id,days=[]} of summary.stats.sessions){
+      for(const {project,id,title,days=[]} of summary.stats.sessions){
         const d=days.find(d=>d.date===scope.date);
         if(!d)continue;
         const tools=Object.values(d.tools??{}).reduce((a,b)=>a+b,0);
-        if(d.tokens||d.turns||tools)result.push({id,project,date:d.date,tokens:d.tokens||0,turns:d.turns||0,tools});
+        if(d.tokens||d.turns||tools)result.push({id,title,project,date:d.date,tokens:d.tokens||0,agentTokens:d.agentTokens||0,turns:d.turns||0,tools});
       }
       return result;
+    }
+    function sessionRow({project,id,title,tokens,agentTokens,turns,tools,date}){
+      const suffix=esc(id.slice(-12));
+      const name=title?'<span class="session-title" dir="auto" title="'+esc(title)+'">'+esc(title)+'</span> <span class="muted">'+suffix+'</span>':suffix;
+      const exact=agentTokens>0?'综合 '+full(tokens)+' Token\n主 Agent '+full(tokens-agentTokens)+' Token\n子 Agent '+full(agentTokens)+' Token':full(tokens)+' Token';
+      return '<tr><td title="'+esc(project)+'">'+esc(project)+'</td><td title="'+esc(id)+'">'+name+'</td>'+
+        '<td title="'+esc(exact)+'">'+fmt(tokens)+'</td><td>'+full(turns)+'</td><td>'+full(tools)+'</td><td>'+esc(date)+'</td></tr>';
     }
     function rows(reset=false){
       if(reset)page=0;
       const term=filter.trim().toLowerCase();
-      const found=scopedSessions().filter(x=>!term||(x.project+" "+x.id).toLowerCase().includes(term))
+      const found=scopedSessions().filter(x=>!term||(x.project+" "+x.id+" "+(x.title||"")).toLowerCase().includes(term))
         .sort((a,b)=>order==="date"?b.date.localeCompare(a.date):b[order]-a[order]);
       query(".sub h2 span").textContent=found.length+" 个";
       query(".scope").hidden=!scope;
@@ -513,7 +523,7 @@
       page=Math.max(0,Math.min(page,pages-1));
       const table=query(".tablewrap"), start=page*pageSize;
       const scroll=reset?0:table.scrollTop;
-      query("tbody").innerHTML=found.length?found.slice(start,start+pageSize).map(x=>'<tr><td title="'+esc(x.project)+'">'+esc(x.project)+'</td><td title="'+esc(x.id)+'">'+esc(x.id.slice(-12))+'</td><td>'+fmt(x.tokens)+'</td><td>'+full(x.turns)+'</td><td>'+full(x.tools)+'</td><td>'+esc(x.date)+'</td></tr>').join(""):'<tr><td colspan="6" class="empty">暂无匹配会话</td></tr>';
+      query("tbody").innerHTML=found.length?found.slice(start,start+pageSize).map(sessionRow).join(""):'<tr><td colspan="6" class="empty">暂无匹配会话</td></tr>';
       table.scrollTop=scroll;
       query(".pager").hidden=pages<=1;
       query(".pager span").textContent=(page+1)+" / "+pages;
@@ -641,7 +651,7 @@
       if(!query(".report")){
         host.shadowRoot.innerHTML='<style>'+css+'</style><main class="wrap"><header class="header"><div><h1>用量统计</h1><div class="muted"></div></div><div class="controls"><div class="seg" role="group" aria-label="时间范围">'+ranges.map(([n,t])=>'<button data-range="'+n+'" aria-pressed="'+(range===n)+'">'+t+'</button>').join("")+'</div></div></header>'+
           '<div class="report"></div>'+
-        '<section class="panel sub"><div class="panelhead"><h2>会话明细 <span class="muted"></span></h2><div class="controls"><input class="search" placeholder="搜索项目或会话 ID" value="'+esc(filter)+'" aria-label="搜索会话"><select class="search" aria-label="排序">'+[["tokens","Token 用量"],["date","最近活跃"],["tools","工具调用"],["turns","轮次"]].map(([v,t])=>'<option value="'+v+'" '+(order===v?"selected":"")+'>'+t+'</option>').join("")+'</select></div></div><div class="tablewrap"><table class="table"><thead><tr><th>项目</th><th>会话 ID（尾部）</th><th>Token</th><th>轮次</th><th>工具调用</th><th>最近活跃</th></tr></thead><tbody></tbody></table></div><div class="pager" hidden><button class="prev">上一页</button><span></span><button class="next">下一页</button></div></section>'+
+        '<section class="panel sub"><div class="panelhead"><h2>会话明细 <span class="muted"></span></h2><div class="controls"><input class="search" placeholder="搜索名称、项目或 ID" value="'+esc(filter)+'" aria-label="搜索名称、项目或会话 ID"><select class="search" aria-label="排序">'+[["tokens","Token 用量"],["date","最近活跃"],["tools","工具调用"],["turns","轮次"]].map(([v,t])=>'<option value="'+v+'" '+(order===v?"selected":"")+'>'+t+'</option>').join("")+'</select></div></div><div class="tablewrap"><table class="table"><thead><tr><th>项目</th><th>会话名称 / ID</th><th>Token</th><th>轮次</th><th>工具调用</th><th>最近活跃</th></tr></thead><tbody></tbody></table></div><div class="pager" hidden><button class="prev">上一页</button><span></span><button class="next">下一页</button></div></section>'+
           '<div class="year-slot" hidden></div><footer class="foot"></footer></main>';
         query("h1").insertAdjacentHTML("afterbegin",glyph("用量统计"));
         query(".tablewrap").insertAdjacentHTML("beforebegin",'<div class="scope" hidden><span></span><button data-clear-scope>取消筛选 ×</button></div>');

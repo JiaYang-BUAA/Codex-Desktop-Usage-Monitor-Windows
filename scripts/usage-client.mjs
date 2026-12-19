@@ -28,6 +28,7 @@ const LOCAL_TOKEN_COUNTER_SCHEMA_VERSION = 8;
 const MAX_UNCLASSIFIED_EVENTS = 32768;
 const LOCAL_TOKEN_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"', "utf8");
+const TOKEN_RECORD_MARKER = Buffer.from('"token_usage_record"', "utf8");
 const TURN_CONTEXT_MARKER = Buffer.from('"turn_context"', "utf8");
 const THREAD_SETTINGS_MARKER = Buffer.from('"thread_settings_applied"', "utf8");
 const SESSION_META_MARKER = Buffer.from('"session_meta"', "utf8");
@@ -539,6 +540,35 @@ export function parseLocalTokenUsageEvent(line, expectedDate = null, observeCred
   };
 }
 
+// Per-response records and legacy token_count usually describe the same calls.
+// First pair matching totals, then keep only unpaired legacy calls.
+export function mergeTokenRecords(records, fallback, field = "total") {
+  if (!records.length) return fallback;
+  if (records.length >= fallback.length) return records;
+  const outstanding = new Map();
+  for (const record of records) outstanding.set(record[field], (outstanding.get(record[field]) || 0) + 1);
+  const rest = fallback.filter(record => {
+    const n = outstanding.get(record[field]);
+    if (!n) return true;
+    outstanding.set(record[field], n - 1);
+    return false;
+  });
+  return [...records, ...rest.slice(records.length - fallback.length)];
+}
+
+function parseResponseUsage(line) {
+  let item;
+  try { item = JSON.parse(line); } catch { return null; }
+  if (item?.type !== "token_usage_record") return null;
+  const p = item.payload;
+  const timestamp = Date.parse(item.timestamp);
+  const total = p?.usage?.total_tokens ?? p?.usage?.totalTokens;
+  if (!Number.isFinite(timestamp) || !Number.isSafeInteger(total) || total < 0) return null;
+  const turnId = normalizeLocalId(p.turn_id ?? p.turnId);
+  return { timestamp, turnId, threadId: normalizeLocalId(p.thread_id ?? p.threadId), total,
+    key: String(p.response_id || p.responseId || `${turnId}:${timestamp}:${total}`) };
+}
+
 function resolveCodexHome() {
   return process.env.CODEX_HOME
     ? path.resolve(process.env.CODEX_HOME)
@@ -878,6 +908,7 @@ function readAppendedUsageLines(filePath, fileState, onLine) {
         if (line.at(-1) === 0x0D) line = line.subarray(0, -1);
         if (line.indexOf(RESPONSE_ITEM_MARKER) >= 0
           || line.indexOf(TOKEN_COUNT_MARKER) >= 0
+          || line.indexOf(TOKEN_RECORD_MARKER) >= 0
           || line.indexOf(TURN_CONTEXT_MARKER) >= 0
           || line.indexOf(THREAD_SETTINGS_MARKER) >= 0
           || line.indexOf(SESSION_META_MARKER) >= 0
@@ -1619,6 +1650,14 @@ export class LocalCodexTokenTracker {
       messages.firstAt = Math.min(messages.firstAt, event.start);
       if (event.final && (!messages.answer || event.timestamp >= messages.answer.timestamp)) messages.answer = event;
       stats.messages.set(turnId, messages);
+    } else if (kind === "record") {
+      // Response IDs survive rollout rotation. Keep just the keys and totals.
+      stats.responseIds ??= new Set();
+      if (stats.responseIds.has(event.key)) return;
+      stats.responseIds.add(event.key);
+      stats.records ??= new Map();
+      if (!stats.records.has(turnId)) stats.records.set(turnId, []);
+      stats.records.get(turnId).push({ tokens: event.total });
     } else {
       // A rotated child rollout can replay a whole sequence with new outer
       // timestamps. Match snapshots by the child's own turn and counter epoch.
@@ -1641,13 +1680,13 @@ export class LocalCodexTokenTracker {
     let previousTotal = null, tokens = 0;
     const cache = emptyCacheUsage(), lastCache = emptyCacheUsage();
     const last = stats.lastCompletion;
-    const usageByTurn = stats.agent ? new Map() : null;
+    const usageByTurn = stats.agent || stats.records ? new Map() : null;
     const live = active ? { output: 0, firstMessageAt: stats.messages.get(active.id)?.firstAt } : null;
     const turn = { tokens: 0, output: 0, lastUsage: null, previousUsageAt: 0 };
     for (const event of [...stats.events.values()].sort((a, b) => a.timestamp - b.timestamp)) {
       if (event.totalTokens !== null && event.totalTokens === previousTotal) continue;
       if (event.totalTokens !== null) previousTotal = event.totalTokens;
-      tokens += event.tokens;
+      if (!stats.records?.has(event.turnId)) tokens += event.tokens;
       if (usageByTurn) {
         if (!usageByTurn.has(event.turnId)) usageByTurn.set(event.turnId, []);
         usageByTurn.get(event.turnId).push(event);
@@ -1675,9 +1714,14 @@ export class LocalCodexTokenTracker {
       turn.output = turn.output !== null && event.outputTokens !== null ? turn.output + event.outputTokens : null;
       addCacheUsage(lastCache, event);
     }
-    stats.view = { tokens: stats.events.size && Number.isSafeInteger(tokens) ? tokens : null,
+    // Compaction can consume tokens without a new snapshot. Reconcile only
+    // cumulative usage, leaving timing, per-turn and provider counters alone.
+    for (const [id, records] of stats.records || []) {
+      for (const row of mergeTokenRecords(records, usageByTurn.get(id) || [], "tokens")) tokens += row.tokens;
+    }
+    stats.view = { tokens: (stats.events.size || stats.records?.size) && Number.isSafeInteger(tokens) ? tokens : null,
       cache: stats.events.size ? cache : null,
-      usageByTurn,
+      usageByTurn: stats.agent ? usageByTurn : null,
       lastTokens: turn.lastUsage ? turn.tokens : null,
       lastCache: turn.lastUsage ? lastCache : null,
       live, ...completedTurnSpeeds(last, stats.messages.get(last?.turnId)?.answer, turn) };
@@ -1740,6 +1784,15 @@ export class LocalCodexTokenTracker {
         };
         try {
           const appendedBytes = readAppendedUsageLines(filePath, state, (line) => {
+            if (line.includes('"token_usage_record"')) {
+              const record = parseResponseUsage(line);
+              if (record) {
+                if (record.timestamp <= now && (!state.forked || state.forkReady || record.turnId)) {
+                  this.observeTurnStats(state, record, "record");
+                }
+                return;
+              }
+            }
             const context = parseLocalTokenContextEvent(line);
             if (context) {
               if (context.kind === "session") {
@@ -3476,7 +3529,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.3" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.4" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
