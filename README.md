@@ -136,8 +136,8 @@
         <img src="https://avatars.githubusercontent.com/u/111098017?s=128" width="64" height="64" alt="Cheap-Cheer"><br>
         <strong>@Cheap-Cheer</strong>
       </a><br>
-      修复 Dot 输入框遮挡<br>并补充回归测试<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a>
+      修复 Dot 输入框遮挡<br>改进 Credits 显示与估算<br>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/22">PR #22</a>
     </td>
     <td align="center" valign="top" width="25%">
       <a href="https://github.com/Peytonlukm">
