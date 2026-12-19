@@ -3,6 +3,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
+import { dashboardSnapshot, disposeDashboard } from "./dashboard-stats.mjs";
+import { sessionContextSnapshot } from "./session-context.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
@@ -17,6 +19,8 @@ const usageAssets = [
   "usage-i18n.js",
   "usage-placement.js",
   "usage-history.js",
+  "usage-dashboard.js",
+  "usage-context.js",
   "usage-inject.js",
 ].map((name) => path.join(root, "assets", name));
 const HOST_ID = "codex-usage-monitor";
@@ -222,8 +226,11 @@ export function backendHeartbeatExpression(pid, now = Date.now()) {
     const entries = window.__CODEX_USAGE_MONITOR_BACKENDS__ ||= {};
     const previous = entries[${JSON.stringify(String(pid))}];
     for (const [key, value] of Object.entries(entries)) if (!value || ${now} - value.at > 60000) delete entries[key];
-    const rendererReady = typeof window[${JSON.stringify(STATE_KEY)}]?.updateUsage === "function";
+    const state = window[${JSON.stringify(STATE_KEY)}];
+    const rendererReady = typeof state?.updateUsage === "function";
     const value = { pid: ${pid}, at: ${now}, rendererReady, phase: document.getElementById(${JSON.stringify(HOST_ID)}) ? "connected" : "waiting-composer" };
+    value.analyticsView = state?.analyticsView?.() || null;
+    value.analyticsReady = Boolean(state?.analytics?.[value.analyticsView]);
     entries[${JSON.stringify(String(pid))}] = value;
     window.__CODEX_USAGE_MONITOR_BACKEND__ = value;
     if (rendererReady && previous && (${now} < previous.at || ${now} - previous.at >= ${POLL_GAP_MS})) {
@@ -231,6 +238,51 @@ export function backendHeartbeatExpression(pid, now = Date.now()) {
     }
     return value;
   })()`;
+}
+
+// Only the window with an open view receives its snapshot. Reuse the monitor's
+// session index instead of walking the sessions tree on every heartbeat.
+async function readAnalytics(view, threadId, fileStates) {
+  if (view === "dashboardStats") return dashboardSnapshot();
+  const files = [];
+  for (const [file, state] of fileStates) if (state.threadId === threadId) files.push(file);
+  return sessionContextSnapshot(threadId, undefined, files);
+}
+
+export async function refreshAnalytics(entry, heartbeat, fileStates, isCurrent, read = readAnalytics) {
+  const view = heartbeat?.analyticsView;
+  const threadId = view === "sessionContext" ? entry.threadId : null;
+  if (view !== "dashboardStats" && !threadId) {
+    entry.analytics = null;
+    return;
+  }
+  if (entry.analytics?.view !== view || entry.analytics.threadId !== threadId) {
+    entry.analytics = { view, threadId };
+  }
+  const request = entry.analytics;
+  if (request.pending || request.next > Date.now()) return;
+  request.pending = true;
+  try {
+    const data = await read(view, threadId, fileStates).catch(() => threadId
+      ? { threadId, status: "unavailable", reason: "暂时无法读取会话日志" }
+      : { error: true, sessions: [] });
+    if (!isCurrent() || entry.analytics !== request || (threadId && (entry.threadId !== threadId || data?.threadId !== threadId))) return;
+    if (request.last === data && heartbeat.analyticsReady) return;
+    const accepted = await entry.session.evaluate(`(() => {
+      const state = window[${JSON.stringify(STATE_KEY)}];
+      if (state?.analyticsView?.() !== "${view}") return false;
+      ${threadId ? `if (state.usage.currentThreadId !== ${JSON.stringify(threadId)}) return false;` : ""}
+      state.analytics.${view} = ${JSON.stringify(data)};
+      window.${threadId ? "__CODEX_USAGE_CONTEXT_PANEL__" : "__CODEX_USAGE_DASHBOARD__"}?.sync?.();
+      return true;
+    })()`);
+    if (accepted) request.last = data;
+  } catch {
+    // A navigation may have detached this renderer. Retry on a later heartbeat.
+  } finally {
+    request.pending = false;
+    request.next = Date.now() + (threadId ? 2000 : 5000);
+  }
 }
 
 export function backendVerificationExpression(expectedPid = null, now = Date.now()) {
@@ -682,6 +734,8 @@ async function runWatch(options) {
     if (stopping || sessions.get(entry.target.id) !== entry) return;
     await promotePendingStartup();
     if (selection.changed) updateVisibleThreads();
+    void refreshAnalytics(entry, selection.heartbeat, usageClient.localOfficial.fileStates,
+      () => !stopping && sessions.get(entry.target.id) === entry);
     // A missing host is normal on Dot and documents. Only restore a missing
     // renderer script, including when a reload kept the same thread ID.
     if (selection.heartbeat?.rendererReady === false) {
@@ -754,6 +808,7 @@ async function runWatch(options) {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
+    disposeDashboard();
     await usageStartPromise.catch(() => {});
     autoUpdater.stop();
     await autoResumeController.stop().catch(() => {});

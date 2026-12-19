@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { createDesktopRecovery, desktopIdle, parseHandoff, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
-import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, pollWindowHealth, runOnce, sendUsage } from "../scripts/injector.mjs";
+import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, nextEndpointLoss, pollMonitorWindows, pollWindowHealth, refreshAnalytics, runOnce, sendUsage } from "../scripts/injector.mjs";
 import { syncWindowThread } from "../scripts/current-thread.mjs";
 
 const now = Date.now();
@@ -209,6 +209,137 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   tick();
   await new Promise(setImmediate);
   assert.deepEqual(calls.slice(3), ["slow", "fast"]);
+}
+
+{
+  // Exercise real heartbeat/delivery expressions in separate windows, without
+  // letting a fixture touch real Codex log files or a running desktop.
+  const firstId = "01a0f260-c8d0-7890-8c72-81e0efc8ace9";
+  const nextId = "01a0f260-c8d0-7890-8c72-81e0efc8ace0";
+  const files = new Map([["fixture", { threadId: firstId }]]);
+  function makeWindow(threadId = firstId) {
+    const state = {
+      view: null, analytics: {}, usage: { currentThreadId: threadId },
+      updateUsage() {}, analyticsView() { return this.view; },
+    };
+    const synced = [], commands = [];
+    const page = {
+      __CODEX_USAGE_MONITOR_STATE__: state,
+      __CODEX_USAGE_DASHBOARD__: { sync: () => synced.push("dashboardStats") },
+      __CODEX_USAGE_CONTEXT_PANEL__: { sync: () => synced.push("sessionContext") },
+    };
+    const renderer = vm.createContext({ window: page, document: {
+      getElementById: () => null,
+      querySelectorAll: () => state.usage.currentThreadId ? [{ getAttribute: () => state.usage.currentThreadId }] : [],
+    } });
+    const entry = { session: { evaluate(source) {
+      commands.push(source);
+      return vm.runInContext(source, renderer);
+    } } };
+    return {
+      state, entry, synced, commands,
+      async poll() { return (await pollWindowHealth(entry, now)).heartbeat; },
+      send(heartbeat, read, current = () => true) {
+        return refreshAnalytics(entry, heartbeat, files, current, read);
+      },
+    };
+  }
+  const main = makeWindow(), other = makeWindow(nextId), blank = makeWindow(null);
+  const reads = [];
+  const dashboard = { at: now, sessions: [{ id: firstId, days: [] }] };
+  const read = async (view, threadId, index) => {
+    reads.push([view, threadId, index]);
+    return view === "dashboardStats" ? dashboard : { threadId, status: "ready" };
+  };
+  const closed = await main.poll();
+  assert.equal(closed.analyticsView, null);
+  assert.equal(closed.analyticsReady, false);
+  await main.send(closed, read);
+  blank.state.view = "sessionContext";
+  await blank.send(await blank.poll(), read);
+  await other.send({ analyticsView: "unknown" }, read);
+  assert.equal(reads.length, 0, "closed tabs, unknown views and contexts without a thread never read logs");
+
+  main.state.view = "dashboardStats";
+  const opened = await main.poll();
+  assert.equal(opened.analyticsView, "dashboardStats");
+  assert.equal(opened.analyticsReady, false);
+  await main.send(opened, read);
+  await other.send(await other.poll(), read);
+  assert.deepEqual(reads, [["dashboardStats", null, files]]);
+  assert.deepEqual(main.synced, ["dashboardStats"]);
+  assert.equal(main.state.analytics.dashboardStats.at, now);
+  assert.deepEqual(other.state.analytics, {}, "another window does not receive dashboard data");
+  const ready = await main.poll();
+  assert.equal(ready.analyticsReady, true);
+  await main.send(ready, read);
+  assert.equal(reads.length, 1, "heartbeats within the refresh interval share the last read");
+  main.entry.analytics.next = 0;
+  const before = main.commands.length;
+  await main.send(ready, read);
+  assert.equal(reads.length, 2, "a later poll checks for fresh data");
+  assert.equal(main.commands.length, before, "an acknowledged snapshot object is not transmitted twice");
+  main.state.analytics = {};
+  main.entry.analytics.next = 0;
+  const reloaded = await main.poll();
+  assert.equal(reloaded.analyticsReady, false);
+  await main.send(reloaded, read);
+  assert.equal(main.synced.length, 2, "a reloaded renderer receives the same cached object again");
+
+  main.state.view = "sessionContext";
+  const contextBeat = await main.poll();
+  assert.equal(contextBeat.analyticsReady, false, "a dashboard snapshot does not mark the context tab ready");
+  const slow = Promise.withResolvers();
+  const old = main.send(contextBeat, async (view, id) => {
+    reads.push([view, id, files]);
+    return slow.promise;
+  });
+  await main.send(await main.poll(), read);
+  assert.equal(reads.length, 4, "a second heartbeat must not start a duplicate in-flight request");
+  main.state.usage.currentThreadId = nextId;
+  await main.send(await main.poll(), read);
+  assert.equal(main.state.analytics.sessionContext.threadId, nextId, "a new thread need not wait for the old request");
+  assert.deepEqual(reads.slice(-2), [["sessionContext", firstId, files], ["sessionContext", nextId, files]]);
+  slow.resolve({ threadId: firstId, status: "ready" });
+  await old;
+  assert.equal(main.state.analytics.sessionContext.threadId, nextId);
+  assert.deepEqual(main.synced, ["dashboardStats", "dashboardStats", "sessionContext"]);
+  assert.deepEqual(other.synced, []);
+
+  // Reject stale results even if the user navigates between a heartbeat and
+  // the renderer applying the result, before the backend sees another poll.
+  other.state.view = "sessionContext";
+  const beat = await other.poll();
+  await other.send(beat, async () => {
+    other.state.usage.currentThreadId = firstId;
+    return { threadId: nextId, status: "ready" };
+  });
+  assert.deepEqual(other.state.analytics, {});
+  other.state.usage.currentThreadId = nextId;
+  other.entry.analytics.next = 0;
+  await other.send(beat, async () => ({ threadId: firstId }));
+  assert.deepEqual(other.state.analytics, {}, "a snapshot belonging to another thread cannot be rendered");
+  other.entry.analytics.next = 0;
+  await other.send(beat, read, () => false);
+  assert.deepEqual(other.state.analytics, {}, "a replaced window cannot receive a late result");
+  other.state.view = "dashboardStats";
+  const delayed = Promise.withResolvers();
+  const pending = other.send(await other.poll(), () => delayed.promise);
+  other.state.view = null;
+  await other.send(await other.poll(), read);
+  assert.equal(other.entry.analytics, null);
+  delayed.resolve(dashboard);
+  await pending;
+  assert.deepEqual(other.synced, [], "closing a tab invalidates an in-flight request");
+  other.state.view = "sessionContext";
+  await other.send(await other.poll(), async () => { throw new Error("private-file-path"); });
+  assert.equal(other.state.analytics.sessionContext.status, "unavailable");
+  assert.ok(!JSON.stringify(other.state.analytics).includes("private-file-path"));
+  assert.equal(other.entry.analytics.pending, false, "failed reads can be retried");
+  other.entry.analytics.next = 0;
+  await other.send(await other.poll(), read);
+  assert.equal(other.state.analytics.sessionContext.status, "ready");
+  console.log("PASS: on-demand analytics, isolated windows, request coalescing, stale results and renderer reloads");
 }
 
 {

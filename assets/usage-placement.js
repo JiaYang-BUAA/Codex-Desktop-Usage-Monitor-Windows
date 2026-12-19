@@ -78,7 +78,8 @@
         const rect = box(editable);
         const y = rect.y + rect.height / 2;
         const exposed = [0.5, 0.2, 0.8].some((fraction) => {
-          const top = document.elementsFromPoint(rect.x + rect.width * fraction, y).find(node => node.id !== hostId);
+          const top = document.elementsFromPoint(rect.x + rect.width * fraction, y)
+            .find(node => node.id !== hostId && node.id !== "codex-context-page" && node.id !== "codex-usage-dashboard-page");
           return top && editable.contains(top);
         });
         if (!exposed) return null;

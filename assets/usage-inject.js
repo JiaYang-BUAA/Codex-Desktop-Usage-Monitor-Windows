@@ -528,6 +528,7 @@
     </div>`;
   const css = `
     .usage-backend-notice, .usage-settings-notice { margin-bottom: 10px; padding: 8px; border: 1px solid currentColor; border-radius: 6px; color: inherit; font-weight: 600; line-height: 1.5; }
+    :host([data-analytics-open="true"]) { visibility: hidden !important; pointer-events: none !important; }
     :host([data-backend="disconnected"]) .usage-summary-items { display: none; }
     :host([data-backend="disconnected"]) .usage-status { background: #9ca3af !important; }
     :host {
@@ -1984,6 +1985,9 @@
     host.dataset.apiColumns = String(currentSettings.showApiColumns);
     host.dataset.resetForecast = String(currentSettings.showResetForecast);
     host.dataset.columnCount = String(2 + (currentSettings.showApiColumns ? 2 : 0) + (currentSettings.showResetForecast ? 1 : 0));
+    const analyticsOpen = Boolean(state?.analyticsView?.());
+    if (analyticsOpen && host.dataset.open === "true") outsideHandler({ target: document.body });
+    host.dataset.analyticsOpen = String(analyticsOpen);
     const position = configurePosition(host, placement.composer, HOST_ID);
     host.dataset.placementStrategy = placement.strategy;
     host.dataset.status = position.ok ? "ready" : "degraded";
@@ -2078,6 +2082,12 @@
     host: null,
     health: { ok: false, reason: "initializing", strategy: "none", checkedAt: Date.now() },
     usage: normalizeUsage(previousUsage),
+    analytics: {},
+    analyticsView() {
+      if (window.__CODEX_USAGE_DASHBOARD__?.isOpen?.()) return "dashboardStats";
+      if (window.__CODEX_USAGE_CONTEXT_PANEL__?.isOpen?.()) return "sessionContext";
+      return null;
+    },
     configuration: {
       summary: normalizeConfigurationSummary(window[CONFIGURATION_KEY]),
       openSourceId: null,
@@ -2112,6 +2122,7 @@
       this.usage = usage;
       window[USAGE_KEY] = usage;
       const host = ensure();
+      window.__CODEX_USAGE_CONTEXT_PANEL__?.sync?.();
       if (host) render(host, usage, false, { refresh: true, threadChanged });
       return true;
     },
@@ -2140,6 +2151,8 @@
         if (draft && typeof draft === "object") { draft.token = ""; draft.apiKey = ""; }
       }
       observer.disconnect();
+      window.__CODEX_USAGE_CONTEXT_PANEL__?.dispose?.();
+      window.__CODEX_USAGE_DASHBOARD__?.dispose?.();
       clearInterval(timer);
       clearInterval(countdownTimer);
       if (scheduler.timeout) clearTimeout(scheduler.timeout);
@@ -2161,6 +2174,8 @@
   };
   window[USAGE_KEY] = window[STATE_KEY].usage;
   const host = ensure();
+  modules.dashboard?.mount();
+  modules.contextPanel?.mount();
   return {
     installed: Boolean(host),
     mode: "monitor-only",

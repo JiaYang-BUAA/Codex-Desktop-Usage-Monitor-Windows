@@ -14,6 +14,8 @@ const payload = (await Promise.all([
   "usage-i18n.js",
   "usage-placement.js",
   "usage-history.js",
+  "usage-dashboard.js",
+  "usage-context.js",
   "usage-inject.js",
 ].map((name) => fs.readFile(path.join(root, "assets", name), "utf8")))).join("\n");
 

@@ -32,6 +32,26 @@
 
 </details>
 
+## 看一次请求，或回顾近 30 天
+
+- **会话标题旁的「上下文」** 可以查看当前对话的 Token 构成、缓存、耗时、上下文占用和工具调用。切换「请求 / 轮次」，点击时间线上的柱子查看明细。按 Esc 或点「对话」回到原来的聊天。
+- **侧边栏的「用量统计」** 可以按日期查看 Token 趋势、活跃热力图、项目与模型排行、订阅额度和会话明细。入口在「插件」或「自动化」下方。再次点击或按 Esc 可关闭。
+
+输入框旁的监视条和设置入口保持不变。打开统计页时才汇总本机日志，首次加载时间取决于日志大小。只在本机处理，缺少日志的会话可能无法计入。上下文页只分析当前会话，最近一次请求的输入量用于估算上下文占用。
+
+<details>
+<summary>查看两个页面的演示图</summary>
+
+![会话标题旁的对话和上下文标签](docs/images/conversation-tabs.png)
+
+![会话上下文的请求时间线和轮次明细](docs/images/session-context.png)
+
+![用量统计的趋势、排行和会话明细](docs/images/usage-dashboard.png)
+
+*演示图来自 PR #20，使用虚构数据。入口位置和控件以实际版本为准。*
+
+</details>
+
 ## 1. 三步开始使用
 
 1. 把下面这句话发给已登录的 Windows 版 Codex。
@@ -90,7 +110,15 @@
 
 <table>
   <tr>
-    <td align="center" valign="top" width="33%">
+    <td align="center" valign="top" width="25%">
+      <a href="https://github.com/jhaoclass">
+        <img src="https://avatars.githubusercontent.com/u/127275417?s=128" width="64" height="64" alt="jhaoclass"><br>
+        <strong>@jhaoclass</strong>
+      </a><br>
+      会话上下文<br>与侧边栏用量统计<br>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/20">PR #20</a>
+    </td>
+    <td align="center" valign="top" width="25%">
       <a href="https://github.com/Cheap-Cheer">
         <img src="https://avatars.githubusercontent.com/u/111098017?s=128" width="64" height="64" alt="Cheap-Cheer"><br>
         <strong>@Cheap-Cheer</strong>
@@ -98,7 +126,7 @@
       修复 Dot 输入框遮挡<br>并补充回归测试<br>
       <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a>
     </td>
-    <td align="center" valign="top" width="33%">
+    <td align="center" valign="top" width="25%">
       <a href="https://github.com/Peytonlukm">
         <img src="https://avatars.githubusercontent.com/u/274372511?s=128" width="64" height="64" alt="Peytonlukm"><br>
         <strong>@Peytonlukm</strong>
@@ -106,7 +134,7 @@
       支持识别英文输入框<br>Work with ChatGPT<br>
       <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13">PR #13</a>
     </td>
-    <td align="center" valign="top" width="33%">
+    <td align="center" valign="top" width="25%">
       <a href="https://github.com/arccat-114">
         <img src="https://avatars.githubusercontent.com/u/214633032?s=128" width="64" height="64" alt="arccat-114"><br>
         <strong>@arccat-114</strong>
