@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +7,9 @@ import { mergeTokenRecords, parseLocalTokenUsageEvent, parseLocalTokenContextEve
 
 const THREAD = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RELEVANT = /"(?:session_meta|turn_context|task_started|turn_started|token_usage_record|token_count|function_call|custom_tool_call)"/;
+// Only the standard compact envelope identifies the event before decoding
+// its body. Older logs omit ordinal. Other layouts use the full parser.
+const EVENT_PREFIX = /^\{"timestamp":"[0-9T:.Z+-]+",(?:"ordinal":\d+,)?"type":"(?:(?:compacted|world_state)"|(?:response_item|event_msg)","payload":\{"type":"[a-z_]+")/;
 const WINDOW_DAYS = 30;
 const SNAPSHOT_MS = 45_000;
 const IDLE_MS = 75_000;
@@ -156,6 +158,12 @@ async function readLog(file, state, size) {
   let offset = start, lineStart = start, parts = [], oversized = false;
   const finishLine = partial => {
     if (oversized) return !partial;
+    // Ignore large tool results and images before joining split buffers.
+    // Always parse an unfinished tail and preserve fork baseline detection.
+    if (!partial && state.active && parts[0].length >= 256) {
+      const prefix = EVENT_PREFIX.exec(parts[0].toString("latin1", 0, 128));
+      if (prefix && !RELEVANT.test(prefix[0])) return true;
+    }
     const line = (parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8");
     const matches = RELEVANT.test(line);
     if (!partial && !matches) return true;
@@ -164,24 +172,34 @@ async function readLog(file, state, size) {
     if (row?.type && matches) consume(state, line, row);
     return true;
   };
-  const stream = createReadStream(file, { start, end: size - 1, highWaterMark: 128 * 1024 });
-  for await (const chunk of stream) {
-    let from = 0;
-    while (from < chunk.length) {
-      const newline = chunk.indexOf(10, from);
-      const end = newline < 0 ? chunk.length : newline;
-      if (offset + end - lineStart > 4 * 1024 * 1024) oversized = true;
-      if (!oversized) parts.push(chunk.subarray(from, end));
-      if (newline < 0) break;
-      finishLine(false);
-      from = newline + 1;
-      lineStart = offset + from;
-      oversized = false;
-      parts = [];
+  const buffer = Buffer.allocUnsafe(Math.min(size - start, 512 * 1024));
+  const fileHandle = await open(file, "r");
+  try {
+    while (offset < size) {
+      const { bytesRead } = await fileHandle.read(buffer, 0, Math.min(size - offset, buffer.length), offset);
+      if (!bytesRead) throw new Error("Log changed during read");
+      const chunk = buffer.subarray(0, bytesRead);
+      for (let from = 0; from < bytesRead;) {
+        const newline = chunk.indexOf(10, from);
+        const end = newline < 0 ? bytesRead : newline;
+        if (offset + end - lineStart > 4 * 1024 * 1024) oversized = true;
+        if (!oversized) {
+          const part = chunk.subarray(from, end);
+          // Only a split line must survive the next read into this buffer.
+          parts.push(newline < 0 && offset + end < size ? Buffer.from(part) : part);
+        }
+        if (newline < 0) break;
+        finishLine(false);
+        from = newline + 1;
+        lineStart = offset + from;
+        oversized = false;
+        parts.length = 0;
+      }
+      offset += bytesRead;
     }
-    offset += chunk.length;
+  } finally {
+    await fileHandle.close();
   }
-  if (offset !== size) throw new Error("Log changed during read");
   return lineStart === offset || finishLine(true) ? offset : lineStart;
 }
 

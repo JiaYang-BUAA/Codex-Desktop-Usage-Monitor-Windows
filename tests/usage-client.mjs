@@ -885,6 +885,47 @@ try {
   assert.equal((await tracker.refresh()).currentTaskTokens, 25);
 } finally { rmSync(chunkRoot, { recursive: true, force: true }); }
 
+const weeklyRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-weekly-agents-"));
+try {
+  let clock = new Date(2026, 11, 20, 12).getTime(), changed = 0;
+  const first = new Date(2026, 11, 14).getTime();
+  const v7 = at => uuidAt(at).replace("-0000-0000-", "-7000-8000-");
+  const root = v7(first - 2), child = v7(first), nested = v7(first + 1);
+  const spawned = parent => ({ source: { subagent: { thread_spawn: { parent_thread_id: parent } } } });
+  const write = (file, id, extra, at = clock) => writeFileSync(path.join(weeklyRoot, file + ".jsonl"),
+    sessionMeta(at, id, "openai", extra) + "\n");
+  write("main", root);
+  write("fork", v7(clock), { forked_from_id: root });
+  write("old", v7(first - 1), spawned(root));
+  write("self", v7(clock - 1), spawned(v7(clock - 1)));
+  const tracker = new LocalCodexTokenTracker({ sessionRoot: weeklyRoot, counterPath: null,
+    now: () => clock, onUpdate: () => { changed++; } });
+  assert.equal((await tracker.refresh()).weeklyAgents, null, "partial header discovery is not a zero count");
+  tracker.setCurrentThreadId(root);
+  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 0, days: 0, peak: 0 });
+  write("child", child, spawned(root));
+  write("rotated", child, spawned(root));
+  write("nested", nested, spawned(child));
+  write("other-project", uuidAt(first - 1000), spawned("another-parent"));
+  write("future", v7(clock + 1000), spawned(root));
+  const view = await tracker.refresh();
+  assert.deepEqual(view.weeklyAgents, { count: 3, days: 2, peak: 2 });
+  assert.equal((await tracker.refresh()).weeklyAgents, view.weeklyAgents, "reuse the discovery summary");
+  const history = { days: [] };
+  let published;
+  Object.assign(Object.create(CombinedUsageClient.prototype), { localOfficial: tracker, localOfficialView: view,
+    officialView: { status: "loading" }, apiView: { id: "fixture" }, refreshMs: 30000,
+    history: { snapshot: () => history }, onUpdate: result => { published = result; } }).emit();
+  assert.equal(published.usageHistory, history);
+  assert.deepEqual(published.weeklyAgents, view.weeklyAgents);
+  const before = changed;
+  clock += 1000;
+  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 4, days: 2, peak: 2 });
+  assert.equal(changed, before + 1, "agent-only changes reach open windows");
+  clock = new Date(2026, 11, 21).getTime();
+  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 2, days: 1, peak: 2 });
+} finally { rmSync(weeklyRoot, { recursive: true, force: true }); }
+
 const recordsRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-responses-"));
 try {
   const now = localNoonTimestamp(), at = now - 10_000;
@@ -1543,6 +1584,25 @@ function timedReasoning(turn, start, end) {
   return JSON.stringify({ type: "event_msg", timestamp: new Date(end).toISOString(),
     payload: { type: "item_completed", item: { type: "Reasoning" }, turn_id: turn,
       started_at_ms: start, completed_at_ms: end } });
+}
+
+// Reordered snapshots must retain chronological de-duplication, even when
+// a restored child replaces a previously observed timestamp in the same slot.
+{
+  const tracker = new LocalCodexTokenTracker({ sessionRoot: null, counterPath: null });
+  const state = { threadId: "child", agentParent: "root", totalEpoch: 0 };
+  const sample = (turnId, timestamp, totalTokens, tokens) => tracker.observeTurnStats(state,
+    { turnId, timestamp, totalTokens, tokens, inputTokens: tokens, cachedInputTokens: 0 }, "usage");
+  sample("a", 100, 10, 10);
+  sample("b", 300, 10, 10);
+  sample("a", 400, 20, 5);
+  assert.equal(tracker.taskTokenView("child").tokens, 15);
+  sample("a", 200, 20, 5);
+  const view = tracker.taskTokenView("child");
+  assert.equal(view.tokens, 25);
+  assert.deepEqual(view.usageByTurn.get("a").map(e => e.timestamp), [100, 200]);
+  sample("c", 150, 15, 5);
+  assert.equal(tracker.taskTokenView("child").tokens, 30);
 }
 
 const speedRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-speed-test-"));

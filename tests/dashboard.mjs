@@ -249,6 +249,39 @@ try {
   assert.equal(current.total, current.sessions.reduce((n,s) => n + s.tokens,0));
   assert.equal(totalFor(later, root), 220);
   console.log("PASS: named conversations combine nested agents once, preserving per-day usage and separate forks");
+  // Large tool results may contain nested event names. They must not
+  // produce calls or usage. A genuine marker can straddle chunk boundaries.
+  const streamed = uuid(base + 4000), streamTurn = uuid(base + 4010);
+  const streamFile = path.join(log, "chunked.jsonl");
+  const blob = (ordinal, type, body) => JSON.stringify({
+    timestamp: new Date(base + 4100).toISOString(), ...(ordinal && {ordinal}), type, payload: body,
+  }) + "\r\n";
+  const nestedCall = { type: "function_call", name: "ignored", call_id: "fake" };
+  const firstLines = header(streamed) + start(4010, streamTurn)
+    + blob(1, "response_item", { type: "function_call_output", output: "测".repeat(50000), nestedCall })
+    + blob(null, "event_msg", { type: "item_completed", text: "0".repeat(4096), nestedCall })
+    + blob(2, "compacted", { replacement_history: [nestedCall], text: "0".repeat(2048) });
+  const odd = { timestamp: new Date(base + 4200).toISOString(),
+    payload: { usage: usage(41), turn_id: streamTurn, response_id: "real", padding: "" }, type: "token_usage_record" };
+  const markerAt = JSON.stringify(odd).lastIndexOf('"token_usage_record"');
+  odd.payload.padding = "x".repeat(512 * 1024 - 5 - Buffer.byteLength(firstLines) - markerAt);
+  const tooBig = blob(3, "response_item", {type:"function_call", name:"over_limit", arguments:"x".repeat(4 * 1024 * 1024)});
+  const tailStart = '{"timestamp":"' + new Date(base + 4300).toISOString() + '","ordinal":4,';
+  await fs.writeFile(streamFile, firstLines + JSON.stringify(odd) + "\n" + tooBig
+    + call(4250, "real-call", "exec") + tailStart);
+  await disposeDashboard();
+  const checkStream = async (step, expected) => {
+    const snapshot = await refresh(step);
+    assert.equal(snapshot.skipped, 0);
+    const data = dayOf(snapshot, streamed);
+    assert.deepEqual([data.tokens, data.turns, data.tools], [expected, 1, {exec:1}]);
+  };
+  await checkStream(7, 41);
+  await fs.appendFile(streamFile, '"type":"token_usage_record","payload":{"response_id":"tail","usage":{"total_tokens":17}}}');
+  await checkStream(8, 58);
+  await fs.appendFile(streamFile, "\r\n" + record(4400, streamed, streamTurn, "after", 13));
+  await checkStream(9, 71);
+  console.log("PASS: chunk boundaries, oversized lines, reordered records and incomplete tails");
 } finally {
   await disposeDashboard();
   await fs.rm(home, { recursive: true, force: true });

@@ -217,6 +217,7 @@
   };
   const normalizeUsage = (value) => {
     const source = value && typeof value === "object" ? value : {};
+    const agents = source.weeklyAgents;
     const sources = {};
     if (source.sources && typeof source.sources === "object") {
       for (const [id, item] of Object.entries(source.sources)) {
@@ -235,6 +236,8 @@
     return {
       schemaVersion: finiteNumber(source.schemaVersion) ? Number(source.schemaVersion) : 1,
       usageHistory: source.usageHistory && typeof source.usageHistory === "object" ? source.usageHistory : null,
+      weeklyAgents: agents && [agents.count, agents.days, agents.peak].every(n => tokenCount(n) !== null)
+        ? { count: agents.count, days: agents.days, peak: agents.peak } : null,
       currentThreadId: THREAD_ID_PATTERN.test(String(source.currentThreadId || ""))
         ? String(source.currentThreadId).toLowerCase()
         : null,
@@ -2097,7 +2100,10 @@
     updateCountdowns(host, usage);
     host.dataset.rendered = "true";
     modules.history?.render(host, usage.usageHistory, settings.englishUi);
-    modules.history?.renderCharts(host, usage.usageHistory, settings.englishUi, settings.showHourlyActivity);
+    const lifetime = usage.sources.official?.metrics.find(m => m.id === "lifetimeTokens")?.value;
+    modules.history?.renderCharts(host, usage.usageHistory, settings.englishUi, settings.showHourlyActivity, {
+      lifetime: /^\d+$/.test(lifetime) ? tokenCount(Number(lifetime)) : null, agents: usage.weeklyAgents,
+    });
     if (host.dataset.open === "true") {
       requestAnimationFrame(() => {
         const state = window[STATE_KEY];

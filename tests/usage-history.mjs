@@ -290,6 +290,91 @@ try {
   renderCharts(host, newer, false, false);
   host.shadowRoot.querySelector('[data-history-close]').click();
   assert.equal(host.shadowRoot.querySelector('.usage-activity'), null, 'back respects a disabled chart setting');
+
+  // Monday to Sunday in local time. Counts reflect occupied slots, not
+  // wall-clock duration, token magnitude, or the number of calls in a slot.
+  const chartNow = +new Date(2026, 11, 20, 23, 30);
+  w.Date.now = () => chartNow;
+  const bucket = (day, hour, totalTokens = 10) => ({start: +new Date(2026, 11, 14 + day, hour), totalTokens});
+  const repeated = (days, hours) => days.flatMap(day => hours.map(h => bucket(day,h)));
+  const titleNodes = () => [...host.shadowRoot.querySelectorAll('.usage-activity-footer [data-title]')];
+  let revision = 0;
+  const profileTitles = (tokenBuckets, english = false, profile) => {
+    renderCharts(host, {updatedAt: ++revision, tokenBuckets}, english, true, profile);
+    return titleNodes().map(node => node.textContent.trim());
+  };
+  const titles = (buckets, english) => profileTitles(buckets, english).slice(0, 2);
+  const three = [0,1,2], five = [0,1,2,3,4], allDays = [...five,5,6];
+  assert.deepEqual(profileTitles([]), ['探索中','探索中','探索中','探索中']);
+  assert.deepEqual(titles([...repeated(three, [22]), ...repeated(allDays,[0]).map(b => ({...b,totalTokens:0})),
+    bucket(-1,0), bucket(7,1), bucket(0,22), bucket(0,22,99999999)]), ['探索中','探索中']);
+  assert.deepEqual(titles(repeated(five,[9,10,11,13,14,16,17])), ['标准打工人','朝九晚五']);
+  const nights = [...repeated(three,[22,23]), ...repeated([1,2,3],[0,1])];
+  assert.equal(titles(nights)[0], '夜猫子');
+  const [schedule, rhythm] = titleNodes();
+  const tipFor = node => host.shadowRoot.getElementById(node.getAttribute('aria-describedby'));
+  assert.equal(tipFor(schedule).getAttribute('role'), 'tooltip');
+  assert.match(tipFor(schedule).textContent,/3 个夜间时段/);
+  assert.match(tipFor(schedule).textContent,/22:00–02:00/);
+  assert.match(tipFor(rhythm).textContent,/工作节奏/);
+  assert.ok(!schedule.closest('[aria-hidden="true"]'), 'titles stay outside the decorative legend');
+  schedule.focus();
+  assert.deepEqual(titles(repeated(allDays,[22,23]), true), ['Night owl','Perfect week']);
+  assert.equal(host.shadowRoot.activeElement, titleNodes()[0], 'a data refresh retains focus on the same dimension');
+  assert.match(tipFor(titleNodes()[0]).textContent, /background tasks/);
+  assert.match(tipFor(titleNodes()[1]).textContent, /Work rhythm/);
+  const hour = host.shadowRoot.querySelector('[data-activity-slot="22"]');
+  hour.focus();
+  assert.match(host.shadowRoot.querySelector('.usage-activity-detail').textContent, /22:00/);
+  assert.equal(titleNodes().length, 4);
+  assert.equal(host.shadowRoot.querySelectorAll('[data-activity-slot][tabindex="0"]').length, 1);
+  assert.equal(host.shadowRoot.querySelectorAll('.usage-chart-slide[inert] [data-title]').length, 0);
+  for (const [hours, name] of [
+    [[2,3], '修仙选手'], [[5,6], '晨型选手'], [[12,13], '午休卷王'], [[18,19], '下班才是开始'],
+    [[0,1,2,3,4], '美式作息'], [Array.from({length:16},(_,i)=>i), '全天候选手'],
+  ]) assert.equal(titles(repeated(three,hours))[0], name);
+  assert.deepEqual(titles(repeated(three,[14,16])), ['标准打工人','摸鱼大师']);
+  assert.equal(titles([bucket(0,6),bucket(0,7),bucket(1,12),bucket(1,13),bucket(2,18),bucket(2,19)])[0], '随缘玩家');
+  assert.equal(titles([...repeated(three,[10]),...repeated([5,6],[8,9,10,11])])[1], '周末战士');
+  assert.equal(titles(repeated([...five,5],[9,21]))[1], '996 选手');
+  assert.equal(titles(repeated(three,[14,15,16,17]))[1], '马拉松选手');
+  assert.equal(titles([...repeated([0,1,2,3],[19,20]),bucket(0,21,500)])[1], '爆发型选手');
+  assert.equal(titles(repeated(three,[10,11]))[1], '佛系玩家');
+  assert.equal(titles(repeated(three,[10,11,12]))[1], '稳步推进');
+  assert.notEqual(titles([...repeated(three,[14,15,16,17]),bucket(0,23,1e9)])[0], '夜猫子');
+  const week = repeated(allDays,[22,23]);
+  const profile = {lifetime:12_345_678_901, agents:{count:42,days:6,peak:12}};
+  const groupLabel = () => host.shadowRoot.querySelector('.usage-titles').getAttribute('aria-label');
+  assert.deepEqual(profileTitles(week, false, profile), ['夜猫子','全勤劳模','Token 黑洞','Agent 军团指挥官']);
+  assert.equal(groupLabel(), '用量称号');
+  assert.match(tipFor(titleNodes()[2]).textContent, /123\.46亿/);
+  assert.match(tipFor(titleNodes()[3]).textContent, /42 个子 Agent.*6 天.*12 个/);
+  assert.deepEqual(profileTitles(week, true, profile), ['Night owl','Perfect week','Token vortex','Agent chief']);
+  assert.equal(groupLabel(), 'Usage badges');
+  for (const [n, name] of [[1,'初出茅庐'],[1e6,'精打细算'],[1e7,'火力全开'],[5e7,'Token 巨鲸']]) {
+    assert.equal(profileTitles([bucket(0,12,n),bucket(-1,12,1e9),bucket(7,12,1e9)],false,{lifetime:1e8-1})[2],name);
+  }
+  for (const [lifetime, name] of [[1e8,'Token 富豪'],[1e9,'亿万富翁'],[1e10,'Token 黑洞']]) {
+    assert.equal(profileTitles([],false,{lifetime})[2],name);
+  }
+  for (const [count, peak, name] of [[0,0,'独行侠'],[1,1,'团队协作'],[4,4,'项目经理'],
+    [5,5,'多线程大脑'],[12,6,'AI 工厂厂长'],[30,15,'Agent 军团指挥官']]) {
+    assert.equal(profileTitles(week,false,{agents:{count,days:peak ? count / peak : 0,peak}})[3],name);
+  }
+  assert.equal(profileTitles(week,false,{agents:null})[3],'探索中');
+  const sameHistory = {updatedAt:revision, tokenBuckets:week};
+  titleNodes()[3].focus();
+  renderCharts(host,sameHistory,false,true,profile);
+  assert.equal(host.shadowRoot.activeElement,titleNodes()[3]);
+  assert.match(titleNodes()[3].textContent,/Agent 军团指挥官/);
+  entry.click();
+  render(host,sameHistory,false);
+  renderCharts(host,sameHistory,false,true,{...profile,lifetime:1e8});
+  host.shadowRoot.querySelector('[data-history-close]').click();
+  assert.match(titleNodes()[2].textContent,/Token 富豪/);
+  renderCharts(host, null, false, false);
+  assert.equal(titleNodes().length,0);
+  w.Date.now = Date.now;
   dom.window.close();
   console.log('Usage history persistence, dedup, retention, quota freshness and chart interaction tests passed.');
 } finally {await fs.rm(temp,{recursive:true,force:true});}

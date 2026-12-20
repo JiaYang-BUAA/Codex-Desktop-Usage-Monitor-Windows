@@ -1895,7 +1895,7 @@ try {
   window.localStorage.clear();
   window.document.getElementById("composer-wrapper").innerHTML = composerMarkup();
   const historyNow = new Date(2026, 9, 13, 12).getTime();
-  const historyUsage = { ...usage, usageHistory: {
+  const historyUsage = { ...usage, lifetimeTokens: 10_000_000_000, weeklyAgents: { count: 32, days: 4, peak: 12 }, usageHistory: {
     updatedAt: historyNow,
     tokenBuckets: [{ start: historyNow - 3600000, totalTokens: 12000000,
       inputTokens: 10000000, cachedInputTokens: 8000000, outputTokens: 2000000 }],
@@ -1914,6 +1914,10 @@ try {
     monitor.ensure();
     const activity = shadow.querySelector(".usage-activity");
     assert.equal(activity.querySelectorAll(".usage-activity-cell").length, 7 * 24);
+    assert.doesNotMatch(activity.querySelector(".usage-activity-footer").textContent, /使用画像/);
+    assert.equal(activity.querySelectorAll("[data-title]").length, 4);
+    assert.match(activity.querySelector('[data-title="tokens"]').textContent, /Token 黑洞/);
+    assert.match(activity.querySelector('[data-title="agents"]').textContent, /Agent 军团指挥官/);
     const recordedHour = activity.querySelector('button[data-level="4"]');
     recordedHour.focus();
     assert.match(activity.querySelector(".usage-activity-detail").textContent, /1200万/);

@@ -862,6 +862,40 @@ function discoverRecentSessionFiles(root, dayStart, trackedThreadIds, previousHe
   return { files: [...files].sort(), directories, headers, children };
 }
 
+// Only a tracked conversation triggers full header discovery. Reuse that
+// snapshot across polls, including when multiple windows share the tracker.
+function weeklyAgentStarts(discovery, now, date) {
+  const { headers, agentSummary: cached } = discovery;
+  if (cached && cached.date === date && cached.size === headers.size
+    && now >= cached.at && now < cached.next) return cached.value;
+  const first = new Date(localStartOfDay(now));
+  first.setDate(first.getDate() - 6);
+  const starts = new Map();
+  let known = false;
+  for (const { sessionId, agentParent, timestamp } of headers.values()) {
+    if (!sessionId) continue;
+    known = true;
+    if (!agentParent || agentParent === sessionId) continue;
+    // A rotated log may have a much later header than the logical agent.
+    const created = (sessionId.replaceAll("-", "")[12] === "7" ? uuidV7Timestamp(sessionId) : null) ?? timestamp;
+    if (Number.isFinite(created) && created < (starts.get(sessionId) ?? Infinity)) starts.set(sessionId, created);
+  }
+  const daily = new Map();
+  let count = 0, peak = 0, next = Infinity;
+  for (const at of starts.values()) {
+    if (at < first.getTime()) continue;
+    if (at > now) { next = Math.min(next, at); continue; }
+    const day = localDateKey(at);
+    const total = (daily.get(day) || 0) + 1;
+    daily.set(day, total);
+    peak = Math.max(peak, total);
+    count++;
+  }
+  const value = known ? { count, days: daily.size, peak } : null;
+  discovery.agentSummary = { date, size: headers.size, at: now, next, value };
+  return value;
+}
+
 function sessionDirectoriesChanged(discovery, root, now) {
   const { directories, files } = discovery;
   if (!directories.size) return Boolean(root && existsSync(root));
@@ -1282,6 +1316,9 @@ export class LocalCodexTokenTracker {
       && this.creditsRevision === this.credits.revision
       && this.view.tokenAccountKey === view.tokenAccountKey
       && this.view.dailyDate === view.dailyDate
+      && this.view.weeklyAgents?.count === view.weeklyAgents?.count
+      && this.view.weeklyAgents?.days === view.weeklyAgents?.days
+      && this.view.weeklyAgents?.peak === view.weeklyAgents?.peak
       && this.view.todayTokens === view.todayTokens
       && this.view.last7DaysTokens === view.last7DaysTokens
       && this.view.lifetimeTokens === view.lifetimeTokens
@@ -1733,7 +1770,12 @@ export class LocalCodexTokenTracker {
       const key = state.agentParent && turnId && event.totalTokens !== null
         ? `${turnId}:${state.totalEpoch}:${event.totalTokens}` : event.identity;
       // Keep the original time when restored logs replay an earlier snapshot.
-      if (!stats.agent || !stats.events.has(key) || event.timestamp < stats.events.get(key).timestamp) {
+      const prior = stats.events.get(key);
+      if (!stats.agent || !prior || event.timestamp < prior.timestamp) {
+        // Map iteration follows insertion order. Restores can insert older
+        // events or move a snapshot's timestamp without moving its slot.
+        if (prior ? event.timestamp !== prior.timestamp : event.timestamp < stats.lastUsageAt) stats.unordered = true;
+        if (!prior) stats.lastUsageAt = event.timestamp;
         stats.events.set(key, { ...event, turnId });
       }
     }
@@ -1752,12 +1794,21 @@ export class LocalCodexTokenTracker {
     const messages = stats.messages.get(active?.id);
     const live = active ? { firstMessageAt: messages?.firstAt, text: messages?.text } : null;
     const turn = { tokens: 0, lastUsage: null, previousUsageAt: 0 };
-    for (const event of [...stats.events.values()].sort((a, b) => a.timestamp - b.timestamp)) {
+    // Consecutive snapshots generally share a turn. Look the bucket up
+    // again only on a transition, including a return to an earlier turn.
+    let currentId, bucket, hasRecords;
+    const events = stats.events.values();
+    for (const event of stats.unordered ? [...events].sort((a, b) => a.timestamp - b.timestamp) : events) {
       if (event.totalTokens !== null && event.totalTokens === previousTotal) continue;
       if (event.totalTokens !== null) previousTotal = event.totalTokens;
-      if (!stats.records?.has(event.turnId)) tokens += event.tokens;
-      if (!usageByTurn.has(event.turnId)) usageByTurn.set(event.turnId, []);
-      usageByTurn.get(event.turnId).push(event);
+      if (!bucket || currentId !== event.turnId) {
+        currentId = event.turnId;
+        bucket = usageByTurn.get(currentId);
+        if (!bucket) usageByTurn.set(currentId, bucket = []);
+        hasRecords = stats.records?.has(currentId);
+      }
+      if (!hasRecords) tokens += event.tokens;
+      bucket.push(event);
       addCacheUsage(cache, event);
       if (active && event.turnId === active.id && event.timestamp >= active.startAt && event.outputTokens > 0)
         live.firstUsageAt ??= event.timestamp;
@@ -2062,6 +2113,7 @@ export class LocalCodexTokenTracker {
       this.emit({
         status: available ? "ready" : todayTokens > 0 ? "stale" : "unavailable",
         dailyDate: this.dailyDate,
+        weeklyAgents: available && trackedThreadIds.size ? weeklyAgentStarts(this.sessionDiscovery, now, date) : null,
         todayTokens: available || todayTokens > 0 ? todayTokens : null,
         last7DaysTokens,
         lifetimeTokens,
@@ -3452,6 +3504,7 @@ export class CombinedUsageClient {
       ...officialView,
       schemaVersion: 2,
       usageHistory: this.history?.snapshot() || null,
+      weeklyAgents: this.localOfficialView?.weeklyAgents ?? null,
       nextRefreshAt: this.nextRefreshAt,
       sources: {
         session: toSessionUsageSource(officialView, Date.now(), this.refreshMs),
@@ -3594,7 +3647,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.5" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.6" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
