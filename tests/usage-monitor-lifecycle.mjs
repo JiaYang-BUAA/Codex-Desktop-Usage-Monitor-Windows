@@ -1772,7 +1772,21 @@ try {
       });
       return { snapshot, metrics };
     };
+    const checkSpeedHints = (english = false) => {
+      const tone = english ? "Faded text shows the last measured speed" : "淡色数字显示最近一次有效速度";
+      for (const id of Object.keys(previousRates)) {
+        const row = speedRow(id);
+        assert.equal(row.querySelector("input").getAttribute("aria-description"), row.title, id);
+        for (const node of [row, speedDetail(id), speedSummary(id)]) {
+          assert.equal(node.title.split(tone).length, 2, id + " explains the speed color exactly once");
+        }
+      }
+      for (const node of [speedDetail("firstTokenLatency"), speedSummary("firstTokenLatency"), durationDetail()]) {
+        assert.ok(!node.title.includes(tone), "non-speed readings keep their own hints");
+      }
+    };
     const checkRates = (live = []) => {
+      checkSpeedHints();
       for (const [id, rate] of Object.entries(previousRates)) {
         const previous = !live.includes(id);
         assert.equal(speedDetail(id).textContent, id === "lastOutputSpeed" ? rate + " tok/s" : rate, id);
@@ -1809,6 +1823,7 @@ try {
       }
       monitor.updateUsage(firstSample.snapshot);
       tick();
+      checkSpeedHints();
       for (const [id, rate] of Object.entries(previousRates)) {
         for (const node of [speedDetail(id), speedSummary(id)]) {
           assert.equal(node.hasAttribute("data-idle-speed"), idle.includes(id), id);
@@ -1824,6 +1839,9 @@ try {
     checkIdle(false, true, true, []);
     checkIdle(false, false, false, Object.keys(previousRates));
     checkIdle(false, true, true, []);
+    host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
+    checkSpeedHints(true);
+    host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
     firstSample.metrics.turnOutputSpeed.speedBreakdown = null;
     monitor.updateUsage(firstSample.snapshot);
     assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"], "no child output is distinct from an unknown rate");

@@ -1261,11 +1261,12 @@
     const speed = metric.id === "turnOutputSpeed" || metric.id === "lastOutputSpeed";
     const active = metric.running && (id === "subagentTurnOutputSpeed" ? metric.subagentActive
       : !metric.waitingForTool || (id === "combinedTurnOutputSpeed" && metric.subagentActive));
+    const hint = previous ? t("previousSpeed") : t.metricHint(id, "session", metric, speeds);
     return {
       value: previous ? speedText(prior.toFixed(1)) : value,
       previous,
       idle: speed && !active && value !== "--" && value !== "—",
-      hint: previous ? t("previousSpeed") : t.metricHint(id, "session", metric, speeds),
+      hint: speed ? hint + "\n" + t("speedToneHint") : hint,
     };
   };
   const setSpeedTone = (node, reading) => {
