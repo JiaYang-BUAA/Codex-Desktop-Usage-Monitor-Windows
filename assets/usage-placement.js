@@ -205,8 +205,10 @@
       }
       composer.style.setProperty("padding-bottom", `${reservedComposer.base + hostHeight + 8}px`, "important");
       composerBox = box(composer);
-      placementX = composerBox.x + 12;
-      available = Math.max(0, Math.floor(composerBox.width - 24));
+      // Clear the rounded corners of the reserved row without hiding a narrow bar.
+      const inset = Math.max(12, Math.min(28, (composerBox.width - 104) / 2));
+      placementX = composerBox.x + inset;
+      available = Math.max(0, Math.floor(composerBox.width - 2 * inset));
       rowCenter = composerBox.bottom - reservedComposer.base - 4 - hostHeight / 2;
     } else if (reservedComposer) {
       clearPlacement();

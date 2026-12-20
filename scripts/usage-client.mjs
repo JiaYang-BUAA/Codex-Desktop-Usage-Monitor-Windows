@@ -1333,6 +1333,8 @@ export class LocalCodexTokenTracker {
       && this.view.executionTimeEstimated === view.executionTimeEstimated
       && this.view.executionTimeIncomplete === view.executionTimeIncomplete
       && this.view.executionTimeRunning === view.executionTimeRunning
+      && this.view.liveSpeed?.waitingForTool === view.liveSpeed?.waitingForTool
+      && this.view.liveSpeed?.subagentActive === view.liveSpeed?.subagentActive
       && (!view.executionTimeRunning || this.view.executionTimeUpdatedAt === view.executionTimeUpdatedAt)
       && this.view.cacheHitRate === view.cacheHitRate
       && this.view.lastTurnCacheHitRate === view.lastTurnCacheHitRate
@@ -1461,7 +1463,11 @@ export class LocalCodexTokenTracker {
     const tokens = this.taskTokenView(threadId, active);
     const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     const mainSamples = (active ? tokens.live?.samples : tokens.completedSamples) || [];
-    const { cache, lastCache, lastAgentSamples, pendingAgentAt, ...agents } = this.agentUsage(threadId, active, now, mainSamples);
+    const { cache, lastCache, lastAgentSamples, pendingAgentAt, subagentActive, ...agents } = this.agentUsage(threadId, active, now, mainSamples);
+    if (active) {
+      speeds.liveSpeed.waitingForTool = active.waitingForTool;
+      speeds.liveSpeed.subagentActive = Boolean(subagentActive);
+    }
     // Restore display-only readings from this thread's completed turn, even
     // after a window switch. Never use them in the running turn's counters.
     const last = this.turnCacheStats.get(threadId)?.lastCompletion;
@@ -1540,6 +1546,10 @@ export class LocalCodexTokenTracker {
           intervals.push([id, childTurn]);
           if (!childTurn.ended) result.pendingAgentAt = Math.min(result.pendingAgentAt ?? Infinity,
             childTurn.startAt ?? childTurn.contextAt ?? Infinity);
+          if (active && !childTurn.ended && !childTurn.pendingTools?.size
+            && childTurn.activityAt <= now && now - childTurn.activityAt <= EXECUTION_ACTIVITY_WINDOW_MS) {
+            result.subagentActive = true;
+          }
           const before = childSamples.length;
           for (const sample of samples) if (sample.timestamp <= speed.end) childSamples.push(sample);
           if (before === childSamples.length) missingTiming = true;
@@ -1673,6 +1683,7 @@ export class LocalCodexTokenTracker {
       for (const earlier of turns.values()) {
         if (!earlier.ended && earlier.activityAt < event.timestamp) {
           earlier.ended = true;
+          earlier.pendingTools = null;
           earlier.endAt = earlier.activityAt;
           earlier.incomplete = true;
         }
@@ -1680,11 +1691,18 @@ export class LocalCodexTokenTracker {
       turns.set(turnId, turn = { startAt: null, endAt: null, activityAt: event.timestamp, durationMs: null, ended: false, incomplete: false });
     }
     turn.activityAt = Math.max(turn.activityAt, event.timestamp);
+    // Display only. Calls may run in parallel, and a late usage snapshot
+    // doesn't mean that a tool has returned. Never keep tool inputs or results.
+    if (event.tool && !turn.ended) {
+      if (event.tool === "call") (turn.pendingTools ??= new Set()).add(event.callId);
+      else turn.pendingTools?.delete(event.callId);
+    }
     if (event.rootTurnId) turn.rootTurnId = event.rootTurnId;
     if (event.parentTurnId) turn.parentTurnId = event.parentTurnId;
     if (kind === "context") turn.contextAt ??= event.timestamp;
     if (kind === "start" && turn.startAt === null) turn.startAt = event.timestamp;
     if (kind === "complete" || kind === "abort") {
+      turn.pendingTools = null;
       turn.ended = true;
       if (turn.endAt === null) turn.endAt = event.timestamp;
       if (Number.isSafeInteger(event.durationMs) && event.durationMs >= 0) {
@@ -1715,7 +1733,9 @@ export class LocalCodexTokenTracker {
         total += duration;
         known = true;
         estimated = true;
-        if (live && (!active || active.startAt < turn.startAt)) active = { id, startAt: turn.startAt };
+        if (live && (!active || active.startAt < turn.startAt)) {
+          active = { id, startAt: turn.startAt, waitingForTool: Boolean(turn.pendingTools?.size) };
+        }
       } else incomplete = true;
       incomplete ||= turn.incomplete || (!turn.ended && !live) || (turn.ended && duration === 0);
     }
@@ -2046,7 +2066,8 @@ export class LocalCodexTokenTracker {
                 try {
                   const item = JSON.parse(line);
                   const payload = item?.payload;
-                  if (item?.type === "response_item" && ["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].includes(payload?.type)) {
+                  const tool = ["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].includes(payload?.type);
+                  if (item?.type === "response_item" && tool) {
                     const boundary = payload.type.endsWith("_output");
                     this.observeTurnStats(state, { timestamp: Date.parse(item.timestamp), call: !boundary, boundary }, "timing");
                   }
@@ -2055,6 +2076,8 @@ export class LocalCodexTokenTracker {
                       "local_shell_call", "web_search_call", "image_generation_call", "computer_call", "computer_call_output"].includes(payload?.type);
                   if (item?.type === "response_item" && executionActivity) this.observeExecution(state, {
                     timestamp: Date.parse(String(item.timestamp ?? "")), turnId: state.currentTurnId,
+                    tool: tool ? (payload.type.endsWith("_output") ? "result" : "call") : null,
+                    callId: payload.call_id,
                   }, "activity");
                 } catch {}
               }
@@ -2564,6 +2587,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       {
         id: "lastOutputSpeed",
         ...timing,
+        waitingForTool: Boolean(live?.waitingForTool),
         ...(live?.previousTextSpeed > 0 && { previousSpeed: live.previousTextSpeed }),
         label: "正文输出速度",
         value: outputSpeed,
@@ -2583,6 +2607,8 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       {
         id: "turnOutputSpeed",
         ...timing,
+        waitingForTool: Boolean(live?.waitingForTool),
+        subagentActive: Boolean(live?.subagentActive),
         ...(live?.previousSpeed > 0 && { previousSpeed: live.previousSpeed }),
         ...(live?.previousCombinedSpeed > 0 && { previousCombinedSpeed: live.previousCombinedSpeed }),
         ...(live?.previousSubagentSpeed > 0 && { previousSubagentSpeed: live.previousSubagentSpeed }),
@@ -3647,7 +3673,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.6" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.7" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

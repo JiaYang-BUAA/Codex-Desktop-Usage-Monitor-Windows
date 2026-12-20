@@ -491,8 +491,6 @@ try {
   assert.equal(columns[0].querySelector('[data-metric="contextCompactions"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "3");
   assert.equal(columns[1].querySelector('[data-metric="primaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "5小时剩余");
   assert.equal(columns[1].querySelector('[data-metric="secondaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "7天剩余");
-  assert.equal(columns[1].querySelector('[data-metric="primaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "07-24 12:00重置 · 75%");
-  assert.equal(columns[1].querySelector('[data-metric="secondaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "07-30 07:00重置 · 44%");
   assert.equal(columns[1].querySelector('[data-metric="todayTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "13万");
   assert.equal(columns[1].querySelector('[data-metric="last7DaysTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "240万");
   assert.equal(columns[1].querySelector('[data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "1200万");
@@ -938,6 +936,27 @@ try {
   assert.ok(barTotal().title.includes(sessionHint));
   assert.match(agentRow("lastTurnTokens").title, /39,105 Token\n主会话 · 37,105\n子 Agent 合计 · 2,000\n1\. Alpha · 2,000/);
   assert.doesNotMatch(agentRow("lastTurnTokens").title, /Beta|522,742/);
+  {
+    const agents = counts => counts.map((tokens, i) => ({ name: "ABCDEFGH"[i], tokens }));
+    const ranked = toSessionUsageSource({ ...agentView,
+      subagents: agents([10_010, 10_013, 10_012, 10_011, 10_010, 10_009, 10_014, null]),
+      lastTurnSubagents: agents([2, 5, 4, 1, 8, 3, 6, 0]) });
+    window.__CODEX_USAGE_MONITOR_STATE__.updateUsage({ ...withAgents, sources: { ...withAgents.sources, session: ranked } });
+    const names = hint => Array.from(hint.matchAll(/^\d+\. (\w+) · /gm), match => match[1]).join("");
+    assert.equal(agentRow("subagentCount").querySelector(".usage-detail-value").textContent, "8");
+    assert.match(barTotal().title, /2,684,285\+ Token[\s\S]*子 Agent 合计 · 70,079\+/);
+    for (const hint of [barTotal().title, agentRow("currentTaskTokens").title, agentRow("subagentTokens").title]) {
+      assert.equal(names(hint), "GBCDA", "exact counts, stable ties, and only five ranked entries");
+    }
+    for (const id of ["lastTurnTokens", "subagentLastTurnTokens"]) assert.equal(names(agentRow(id).title), "EGBCF");
+    const en = window.__CODEX_USAGE_MONITOR_MODULES__.i18n.createTranslator("en");
+    const combined = ranked.metrics.find(m => m.id === "currentTaskTokens");
+    const english = en.metricHint(combined.id, "session", combined);
+    assert.match(english, /Subagents · 70,079\+/);
+    assert.equal(names(english), "GBCDA");
+    assert.equal(names(en.metricHint("subagentTokens", "session", { agents: agents([null, 0]) })), "BA");
+    updateAgents();
+  }
   assert.equal(agentInput("mainThreadTokens").disabled, false);
   agentInput("mainThreadTokens").click();
   assert.equal(agentInput("currentTaskTokens").checked, false);
@@ -1087,8 +1106,6 @@ try {
   assert.equal(host.shadowRoot.querySelector(".usage-reset-method").textContent, "Announced type: Reset credit");
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity-link").textContent, "Open X");
   assert.equal(host.shadowRoot.querySelector('input[data-metric="primaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "5-hour remaining");
-  assert.equal(host.shadowRoot.querySelector('input[data-metric="primaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "resets 07-24 12:00 · 75%");
-  assert.equal(host.shadowRoot.querySelector('input[data-metric="secondaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "resets 07-30 07:00 · 44%");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="todayTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "128K");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "12M");
   assert.equal(officialText("freeResetCount"), "1 reset");
@@ -1183,6 +1200,8 @@ try {
     window.__CODEX_USAGE_MONITOR_STATE__.ensure();
     assert.equal(host.hidden, false);
     assert.equal(host.dataset.anchor, 'reserved-composer-row');
+    assert.equal(host.style.getPropertyValue('--usage-left'), '128px', 'clear the rounded lower-left corner');
+    assert.equal(host.style.getPropertyValue('--usage-max-width'), '644px');
     assert.equal(questionComposer.style.paddingBottom, '42px', 'reservation must not accumulate');
     const top = Number.parseFloat(host.style.getPropertyValue('--usage-top'));
     assert.ok(top >= 192 + 4, 'monitor must be below the editable and buttons');
@@ -1198,6 +1217,7 @@ try {
   window.__CODEX_USAGE_MONITOR_STATE__.ensure();
   assert.equal(questionComposer.style.paddingBottom, '6px', 'normal input restores native spacing');
   assert.equal(host.dataset.anchor, 'approval');
+  assert.equal(host.style.getPropertyValue('--usage-left'), initialMonitorLeft, 'normal toolbar keeps its original position');
 
   window.document.getElementById("composer-wrapper").innerHTML = updatedComposerMarkup();
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -1737,6 +1757,9 @@ try {
     assert.equal(host.shadowRoot.activeElement, host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'));
 
     // Last turn's rates are independent placeholders. Matching live numbers must still clear the tint.
+    assert.match(host.shadowRoot.querySelector("style").textContent,
+      /\[data-previous-speed\]\s*\{\s*color:\s*color-mix\(in srgb, currentColor 40%, transparent\)/,
+      "previous speeds inherit the composer's text transparency");
     agentInput("lastOutputSpeed").click();
     const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "48.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "45.0" };
     const withPreviousRates = () => {
@@ -1780,6 +1803,27 @@ try {
     firstSample.metrics.turnOutputSpeed.speedBreakdown = speedBreakdown;
     monitor.updateUsage(firstSample.snapshot);
     checkRates(Object.keys(previousRates));
+    const checkIdle = (waiting, child, running, idle) => {
+      for (const metric of [firstSample.metrics.lastOutputSpeed, firstSample.metrics.turnOutputSpeed]) {
+        Object.assign(metric, { waitingForTool: waiting, subagentActive: child, running });
+      }
+      monitor.updateUsage(firstSample.snapshot);
+      tick();
+      for (const [id, rate] of Object.entries(previousRates)) {
+        for (const node of [speedDetail(id), speedSummary(id)]) {
+          assert.equal(node.hasAttribute("data-idle-speed"), idle.includes(id), id);
+          assert.equal(node.hasAttribute("data-previous-speed"), false, id);
+          assert.ok(node.textContent.includes(rate), id);
+        }
+      }
+      assert.equal(speedDetail("firstTokenLatency").hasAttribute("data-idle-speed"), false);
+    };
+    checkIdle(true, false, true, Object.keys(previousRates));
+    checkIdle(true, true, true, ["turnOutputSpeed", "lastOutputSpeed"]);
+    checkIdle(false, false, true, ["subagentTurnOutputSpeed"]);
+    checkIdle(false, true, true, []);
+    checkIdle(false, false, false, Object.keys(previousRates));
+    checkIdle(false, true, true, []);
     firstSample.metrics.turnOutputSpeed.speedBreakdown = null;
     monitor.updateUsage(firstSample.snapshot);
     assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"], "no child output is distinct from an unknown rate");
@@ -1884,6 +1928,55 @@ try {
     assert.equal(host.dataset.backend, "connected");
     assert.equal(host.shadowRoot.querySelector('.usage-backend-notice').hidden, true);
     assert.doesNotMatch(host.shadowRoot.querySelector('.usage-summary').getAttribute('aria-label'), /disconnected/);
+
+    // Advance the existing clock without a usage refresh. The pinned reset
+    // tracks one window, but each percentage keeps its own deadline.
+    delete window.__CODEX_USAGE_MONITOR_BACKEND__;
+    const resetSettings = { unifiedMetricsVersion: 2, showUsageDashboard: false, minimalMode: false,
+      metrics: { session: [], official: ["primaryReset"] }, metricOrder: ["official:primaryReset"] };
+    const resetBar = () => host.shadowRoot.querySelector('.usage-summary-item[data-metric="primaryReset"]');
+    const quotaTitle = id => officialInput(id).closest(".usage-detail-row").querySelector(".usage-detail-value").title;
+    clockNow = primaryResetsAt * 1000 - 330 * 60000;
+    monitor.applySettings(resetSettings);
+    monitor.updateUsage(usage);
+    assert.equal(resetBar().textContent, "距重置 5h30m");
+    assert.equal(officialText("primaryReset"), "5h30m");
+    assert.equal(officialText("primaryRemaining"), "5h30m后重置 · 75%");
+    assert.equal(officialText("secondaryRemaining"), "6d0h后重置 · 44%");
+    assert.match(resetBar().title, /07-24 12:00/);
+    assert.match(quotaTitle("primaryRemaining"), /07-24 12:00/);
+    assert.match(quotaTitle("secondaryRemaining"), /07-30 07:00/);
+    monitor.applySettings({ ...resetSettings, englishUi: true });
+    assert.equal(resetBar().textContent, "Reset in 5h30m");
+    assert.equal(officialText("primaryRemaining"), "in 5h30m · 75%");
+    assert.equal(officialText("secondaryRemaining"), "in 6d0h · 44%");
+    monitor.applySettings({ ...resetSettings, minimalMode: true });
+    const pin = officialInput("primaryReset");
+    for (const [seconds, expected] of [[300, "0h05m"], [59, "<1m"], [0, "--"], [-1, "--"]]) {
+      clockNow = primaryResetsAt * 1000 - seconds * 1000;
+      tick();
+      assert.equal(resetBar().textContent, expected);
+      assert.equal(officialText("primaryReset"), expected);
+      assert.equal(officialText("primaryRemaining"), seconds > 0 ? expected + "后重置 · 75%" : "75%");
+      assert.equal(officialInput("primaryReset"), pin);
+    }
+    clockNow = secondaryResetsAt * 1000 - 53 * 3600000;
+    monitor.updateUsage(proUsage);
+    assert.equal(officialText("primaryRemaining"), "--");
+    assert.equal(resetBar().textContent, "2d5h");
+    assert.match(resetBar().title, /07-30 07:00/);
+    for (const [seconds, expected] of [[86400, "1d0h"], [86399, "23h59m"]]) {
+      clockNow = secondaryResetsAt * 1000 - seconds * 1000;
+      tick();
+      assert.equal(resetBar().textContent, expected);
+      assert.equal(officialText("secondaryRemaining"), expected + "后重置 · 44%");
+    }
+    const unknownReset = structuredClone(usage);
+    for (const metric of unknownReset.sources.official.metrics) metric.resetsAt = null;
+    monitor.updateUsage(unknownReset);
+    assert.equal(resetBar().textContent, "--", "never parse a displayed date without a timestamp");
+    assert.equal(officialText("primaryRemaining"), "75%");
+    assert.equal(officialText("secondaryRemaining"), "44%");
   } finally {
     window.__CODEX_USAGE_MONITOR_STATE__.cleanup();
     window.Date.now = originalNow;

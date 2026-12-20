@@ -166,6 +166,8 @@
         tokens: tokenCount(agent?.tokens),
       })) : null,
       running: item.running === true,
+      waitingForTool: item.waitingForTool === true,
+      subagentActive: item.subagentActive === true,
       waiting: item.waiting === true,
       upperBound: item.upperBound === true || String(item.value).startsWith("≤"),
       sampledAt: typeof item.sampledAt === "string" && Number.isFinite(Date.parse(item.sampledAt)) ? item.sampledAt : null,
@@ -316,6 +318,15 @@
     if (!Number.isFinite(date.getTime())) return "重置时间未知";
     const pad = (value) => String(value).padStart(2, "0");
     return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  };
+  const resetCountdown = (timestamp, now) => {
+    const ms = timestamp * 1000 - now;
+    if (!Number.isFinite(ms) || ms <= 0) return "--";
+    const minutes = Math.floor(ms / 60000);
+    if (!minutes) return "<1m";
+    const hours = Math.floor(minutes / 60);
+    return hours >= 24 ? `${Math.floor(hours / 24)}d${hours % 24}h`
+      : `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
   };
   const formatActivityTime = (timestamp, language) => {
     const date = new Date(Number(timestamp));
@@ -540,14 +551,9 @@
     }
     const resetMetric = metricById.get("primaryReset");
     if (resetMetric) {
-      const resetValue = metricValue(resetMetric, /^重置\s*/).replace(/后重置$/, "后").trim();
-      rows.push({
-        id: "primaryReset",
-        label: "重置时间",
-        display: `重置 ${resetValue}`,
-        value: resetValue,
-        defaultVisible: true,
-      });
+      // Keep the selected window until the official sample changes, even at expiry.
+      const resetsAt = rows.find(row => row.resetsAt > 0)?.resetsAt;
+      rows.push({ ...resetMetric, resetsAt, defaultVisible: true });
     }
     for (const id of ["freeResetCount", "freeResetExpiresAt"]) {
       if (metricById.has(id)) rows.push(metricById.get(id));
@@ -911,8 +917,9 @@
     .usage-detail-select:has(input:disabled) { opacity: .45; cursor: default; }
     .usage-detail-label { min-width: 0; color: inherit; font-weight: 650; }
     .usage-detail-value { max-width: 138px; overflow: hidden; color: inherit; font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-    [data-previous-speed] { color: light-dark(#858990, #a0a5ad); }
-    @media (forced-colors: active) { [data-previous-speed] { color: GrayText; } }
+    /* The composer may already use translucent text. Fade its actual color. */
+    [data-idle-speed], [data-previous-speed] { color: color-mix(in srgb, currentColor 40%, transparent); }
+    @media (forced-colors: active) { [data-idle-speed], [data-previous-speed] { color: GrayText; } }
     .usage-detail-reset { font-weight: 500; opacity: .58; }
     .usage-comparison {
       width: 100%;
@@ -1251,11 +1258,19 @@
       : id === "subagentTurnOutputSpeed" ? metric.previousSubagentSpeed
       : id === "turnOutputSpeed" || id === "lastOutputSpeed" ? metric.previousSpeed : null;
     const previous = metric.running && value === "--" && Number.isFinite(prior) && prior > 0;
+    const speed = metric.id === "turnOutputSpeed" || metric.id === "lastOutputSpeed";
+    const active = metric.running && (id === "subagentTurnOutputSpeed" ? metric.subagentActive
+      : !metric.waitingForTool || (id === "combinedTurnOutputSpeed" && metric.subagentActive));
     return {
       value: previous ? speedText(prior.toFixed(1)) : value,
       previous,
+      idle: speed && !active && value !== "--" && value !== "—",
       hint: previous ? t("previousSpeed") : t.metricHint(id, "session", metric, speeds),
     };
+  };
+  const setSpeedTone = (node, reading) => {
+    node.toggleAttribute("data-previous-speed", Boolean(reading.previous));
+    node.toggleAttribute("data-idle-speed", Boolean(reading.idle));
   };
   const setComparisonValue = (node, value) => {
     setText(node, value);
@@ -1330,7 +1345,8 @@
     }));
     const editing = host.shadowRoot.activeElement?.closest(".usage-config-form,.usage-auto-resume-field");
     const updateMetric = (id, metric) => {
-      const { value: text, hint, previous } = timedReading(id, metric, t, now);
+      const reading = timedReading(id, metric, t, now);
+      const { value: text, hint } = reading;
       const selector = `[data-source="session"][data-metric="${id}"]`;
       const input = host.shadowRoot.querySelector(`input${selector}`);
       const row = input?.closest(".usage-detail-row");
@@ -1339,14 +1355,14 @@
       else setText(detail, text);
       // While an editor has focus, render() keeps the existing rows mounted.
       if (row) {
-        detail.toggleAttribute("data-previous-speed", Boolean(previous));
+        setSpeedTone(detail, reading);
         setMetricTitle(row, hint);
         setMetricTitle(detail, hint);
         if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
       }
       const summary = host.shadowRoot.querySelector(`.usage-summary-item${selector}`);
       if (summary) {
-        summary.toggleAttribute("data-previous-speed", Boolean(previous));
+        setSpeedTone(summary, reading);
         const display = `${t.compact(id)} ${text}`;
         setText(summary, summaryDisplay({ id, value: text, display }, settings.minimalMode, host.dataset.density));
         const title = summaryTooltip(t("session"), t.metric(id), text, hint);
@@ -1358,6 +1374,15 @@
       if (!editing && !metric.running && id !== "executionTime") continue;
       if (id === "turnOutputSpeed") comparisonRows.turnOutputSpeed.forEach(pin => updateMetric(pin, metric));
       else updateMetric(id, metric);
+    }
+    for (const node of host.shadowRoot.querySelectorAll("[data-reset-at]")) {
+      const left = resetCountdown(node.dataset.resetAt, now);
+      if (node.classList.contains("usage-detail-reset")) {
+        setText(node, left === "--" ? "" : t("resetsIn", { value: left }) + " · ");
+      } else if (node.classList.contains("usage-summary-item")) {
+        const display = `${t.compact("primaryReset")} ${left}`;
+        setText(node, summaryDisplay({ id: "primaryReset", value: left, display }, settings.minimalMode, host.dataset.density));
+      } else setText(node, left);
     }
     const remainingMs = finiteNumber(usage.nextRefreshAt)
       ? Math.max(0, Number(usage.nextRefreshAt) - now)
@@ -1652,7 +1677,7 @@
   function updateRow({ row, input, value }, metric, t) {
     const text = metric.value || "--";
     const hint = metric.hint || "";
-    value.toggleAttribute("data-previous-speed", Boolean(metric.previous));
+    setSpeedTone(value, metric);
     setMetricTitle(row, hint);
     if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description", hint);
     if (["primaryRemaining", "secondaryRemaining"].includes(metric.id) && Number(metric.resetsAt) > 0) {
@@ -1662,9 +1687,10 @@
         reset.className = "usage-detail-reset";
         value.replaceChildren(reset, document.createTextNode(""));
       }
-      setText(reset, t("resetsAt", { value: formatReset(metric.resetsAt) }));
-      const remaining = ` · ${text}`;
-      if (value.lastChild.data !== remaining) value.lastChild.data = remaining;
+      reset.dataset.resetAt = metric.resetsAt;
+      if (value.lastChild.data !== text) value.lastChild.data = text;
+    } else if (metric.id === "primaryReset") {
+      value.dataset.resetAt = metric.resetsAt || 0;
     } else if (row.closest(".usage-comparison")) {
       setComparisonValue(value, text.replace(/\s*tok\/s$/, ""));
     } else setText(value, text);
@@ -1721,12 +1747,17 @@
             : metric.exactTokens != null ? formatLocalizedTokenUnit(metric.exactTokens, t.language) + (metric.incomplete ? "+" : "")
             : metric.id.endsWith("Tokens") ? formatLocalizedTokenUnit(metric.value, t.language)
               : metric.value;
+          let hint = timed?.hint ?? t.metricHint(metric.id, source.accountType, origin);
+          if (source.id === "official" && metric.resetsAt > 0) {
+            hint = t("resetsAt", { value: formatReset(metric.resetsAt) }) + "\n" + hint;
+          }
           return {
             ...metric,
             value,
             label: t.metric(metric.id, metric.label),
             previous: timed?.previous,
-            hint: timed?.hint ?? t.metricHint(metric.id, source.accountType, origin),
+            idle: timed?.idle,
+            hint,
             display: `${t.compact(metric.id, metric.label)} ${value || "--"}`,
           };
         }),
@@ -1789,7 +1820,7 @@
         summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
       const renderedItems = items.map(({ source, metric }, index) => {
         const item = reusable ? summaryRoot.children[index] : document.createElement("span");
-        item.toggleAttribute("data-previous-speed", Boolean(metric.previous));
+        setSpeedTone(item, metric);
         if (!reusable) item.className = "usage-summary-item";
         if (!reusable && metric.id === "autoResume") {
           item.classList.add("usage-summary-auto-resume");
@@ -1812,13 +1843,16 @@
           const toggleInput = item.querySelector("input");
           toggleInput.checked = currentAutoResume.enabled;
           toggleInput.disabled = !usage.currentThreadId;
+        } else if (metric.id === "primaryReset") {
+          item.dataset.resetAt = metric.resetsAt || 0;
         } else setText(item, summaryDisplay(metric, settings.minimalMode, host.dataset.density));
         if (source) {
           if (!reusable) {
             item.dataset.source = source.id;
             item.dataset.metric = metric.id;
           }
-          const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
+          const title = metric.id === "primaryReset" ? metric.hint
+            : summaryTooltip(source.label, metric.label, metric.value, metric.hint);
           setMetricTitle(item, title);
         }
         return item;
@@ -1880,6 +1914,7 @@
           if (!configurationOpen) metrics.forEach((metric, i) => {
             const old = last.metrics[i];
             if (metric.value !== old.value || metric.hint !== old.hint || metric.running !== old.running ||
+                metric.idle !== old.idle || metric.previous !== old.previous ||
                 metric.detail !== old.detail || metric.resetsAt !== old.resetsAt) {
               updateRow(last.nodes.get(metric.id), metric, t);
             }

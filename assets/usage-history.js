@@ -265,15 +265,14 @@
       return [name, text(
         `近 7 天新建 ${n} 个子 Agent，分布在 ${days} 天，单日最多 ${peak} 个。`,
         `${n} new subagents across ${days} of the last 7 days, with up to ${peak} in one day.`),
-        text(`${rule} · 本机未归档会话去重，含嵌套任务。按新建数统计，不计并发。`, `${rule} · Distinct local, unarchived agents including nested ones. Counts starts, not concurrency.`)];
+        text(`${rule} · 本机未归档会话去重，含嵌套任务。`, `${rule} · Distinct local, unarchived agents including nested ones.`)];
     }
     function badge(key, label, [name, detail, note], icon) {
       const title = esc(label + " · " + name);
-      const footnote = note ?? text("近 7 天含后台任务，不能据此推算在线时长。", "Includes background tasks over 7 days. Not time spent online.");
       return `<span class="usage-title-pair"><span class="usage-title" role="img" tabindex="0" data-title="${key}" aria-label="${title}" aria-describedby="usage-tip-${key}">
           <svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>${esc(name)}</span>
         <span class="usage-title-tip" id="usage-tip-${key}" role="tooltip"><strong>${title}</strong>${esc(detail)}
-          <small>${esc(footnote)}</small></span></span>`;
+          ${note ? `<small>${esc(note)}</small>` : ""}</span></span>`;
     }
     return `<div class="usage-titles" role="group" aria-label="${text("用量称号","Usage badges")}">
       ${badge("schedule", text("作息习惯","Time of day"), schedule(), '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>')}

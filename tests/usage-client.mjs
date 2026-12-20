@@ -1619,7 +1619,7 @@ try {
     type: "item_completed", turn_id: turn, thread_id: owner, item: { type: "AgentMessage", phase },
     started_at_ms: end - ms, completed_at_ms: end, content_token_count: content,
   });
-  const call = (at, type) => JSON.stringify({ type: "response_item", timestamp: new Date(at).toISOString(), payload: { type } });
+  const call = (at, type, call_id) => JSON.stringify({ type: "response_item", timestamp: new Date(at).toISOString(), payload: { type, call_id } });
   const response = (at, turn_id, response_id, output_tokens, reasoning_output_tokens) => JSON.stringify({
     type: "token_usage_record", timestamp: new Date(at).toISOString(), payload: { thread_id: thread, turn_id,
       response_id, usage: { total_tokens: 2000, output_tokens, reasoning_output_tokens } },
@@ -1713,6 +1713,16 @@ try {
   assert.deepEqual(speeds(tracker.getThreadView(thread, clock + 90_000)), ["48.0 tok/s", "4.0s", "50.0 tok/s"]);
   assert.deepEqual(speeds(tracker.getThreadView(other)), ["--", "--", "--"]);
   assert.deepEqual(speeds(tracker.getThreadView(thread, clock + 301_000)), expected, "a stale task stops ticking");
+  // None of these tool boundaries affect the measured generation intervals.
+  append(file, call(clock, "function_call", "one"), call(clock, "custom_tool_call", "two"));
+  const held = await tracker.refresh();
+  assert.ok(metrics(held)[0].waitingForTool && metrics(held)[2].waitingForTool);
+  append(file, call(clock, "function_call_output", "one"), usage(clock, 24_500, 20, 0));
+  assert.equal(metrics(await tracker.refresh())[2].waitingForTool, true, "a second call is still pending");
+  append(file, call(clock, "custom_tool_call_output", "two"));
+  const resumed = await tracker.refresh();
+  assert.equal(metrics(resumed)[2].waitingForTool, false);
+  assert.deepEqual(speeds(resumed), speeds(held));
   append(file, turnAborted(base + 259_000, next));
   assert.deepEqual(speeds(await tracker.refresh()), expected, "interruption does not replace a completed answer");
   const reasoning = uuidAt(base + 260_000, 505);
@@ -2233,6 +2243,14 @@ try {
   assert.equal(allReady.speedBreakdown.combinedOutputTokens, 26);
   assert.equal(allReady.previousCombinedSpeed, undefined);
   assert.equal(allReady.previousSubagentSpeed, undefined);
+  assert.equal(allReady.subagentActive, true);
+  const toolEvent = type => JSON.stringify({ type:"response_item", timestamp:new Date(t + 10501).toISOString(), payload:{type,call_id:"worker"} });
+  append(child, toolEvent("function_call"));
+  const toolWait = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.equal(toolWait.subagentActive, false);
+  assert.equal(toolWait.waitingForTool, false, "a child tool does not block the main agent");
+  append(child, toolEvent("function_call_output"));
+  assert.equal(metrics(await tracker.refresh()).turnOutputSpeed.subagentActive, true);
   append(sibling, turnContext(t + 10200, uuidAt(t + 10200, 28)), tokenCountWithCache(t + 10600, 40, 7, 20, 6, 5, 5));
   const running = metrics(await tracker.refresh());
   assert.equal(running.turnOutputSpeed.previousCombinedSpeed, undefined, "later attribution gaps must not revive a previous reading");

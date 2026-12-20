@@ -350,6 +350,8 @@
     .stat-name svg{flex:none;width:24px;height:24px;padding:4px;background:color-mix(in srgb,var(--tint) 11%,var(--panel));color:var(--tint);border-radius:7px}
     .card strong{margin:7px 0 2px;line-height:1.25}
     .card:first-child strong{color:var(--accent)}
+    .card strong[data-idle-speed]{color:color-mix(in srgb,currentColor 40%,transparent)}
+    @media (forced-colors:active){.card strong[data-idle-speed]{color:GrayText}}
     .panelhead{border:0;padding-bottom:0}
     .panel h2{font-size:15px;letter-spacing:.1px}
     .table .session-title{display:block;max-width:clamp(110px,28cqi,420px);overflow:hidden;text-overflow:ellipsis;font-weight:500}
@@ -615,10 +617,8 @@
       const text=speed?.value??"--";
       if(node.textContent!==text)node.textContent=text;
       const hint=speed?.previous?speed.hint:"";
-      if(node.title!==hint){
-        node.title=hint;
-        node.style.color=hint?"var(--muted)":"";
-      }
+      if(node.title!==hint)node.title=hint;
+      node.toggleAttribute("data-idle-speed",Boolean(speed?.idle||speed?.previous));
     }
     function live(u){
       const official=u.sources?.official;

@@ -321,12 +321,23 @@ try {
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"45.0 tok/s");
   assert.match(speedCard().querySelector("strong").title,/等待.*上一轮/);
-  assert.equal(speedCard().querySelector("strong").style.color,"var(--muted)");
+  const speedDimmed=()=>speedCard().querySelector("strong").hasAttribute("data-idle-speed");
+  assert.ok(speedDimmed());
+  assert.match(root.querySelector("style").textContent,/strong\[data-idle-speed\]\s*\{color:color-mix\(in srgb,currentColor 40%,transparent\)/);
   turn.speedBreakdown.combinedOutputTokens=225;
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"45.0 tok/s");
   assert.equal(speedCard().querySelector("strong").title,"");
-  assert.equal(speedCard().querySelector("strong").style.color,"");
+  assert.equal(speedDimmed(),false);
+  for(const [running,waitingForTool,subagentActive,dimmed] of [
+    [true,true,false,true],[true,true,true,false],[true,false,false,false],[false,false,false,true],
+  ]){
+    Object.assign(turn,{running,waitingForTool,subagentActive});
+    window.__CODEX_USAGE_DASHBOARD__.sync();
+    assert.equal(displaySpeed(),"45.0 tok/s");
+    assert.equal(speedDimmed(),dimmed);
+    assert.equal(speedCard().querySelector("strong").title,"");
+  }
   nav().click();
   expectOpen(false);
   assert.ok(!state.analytics.dashboardStats);

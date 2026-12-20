@@ -317,11 +317,13 @@ try {
   assert.match(tipFor(schedule).textContent,/3 个夜间时段/);
   assert.match(tipFor(schedule).textContent,/22:00–02:00/);
   assert.match(tipFor(rhythm).textContent,/工作节奏/);
+  for (const node of [schedule, rhythm]) assert.equal(tipFor(node).querySelector('small'), null);
   assert.ok(!schedule.closest('[aria-hidden="true"]'), 'titles stay outside the decorative legend');
   schedule.focus();
   assert.deepEqual(titles(repeated(allDays,[22,23]), true), ['Night owl','Perfect week']);
   assert.equal(host.shadowRoot.activeElement, titleNodes()[0], 'a data refresh retains focus on the same dimension');
-  assert.match(tipFor(titleNodes()[0]).textContent, /background tasks/);
+  assert.match(tipFor(titleNodes()[0]).textContent, /22:00–02:00/);
+  for (const node of titleNodes().slice(0,2)) assert.equal(tipFor(node).querySelector('small'), null);
   assert.match(tipFor(titleNodes()[1]).textContent, /Work rhythm/);
   const hour = host.shadowRoot.querySelector('[data-activity-slot="22"]');
   hour.focus();
@@ -349,8 +351,10 @@ try {
   assert.equal(groupLabel(), '用量称号');
   assert.match(tipFor(titleNodes()[2]).textContent, /123\.46亿/);
   assert.match(tipFor(titleNodes()[3]).textContent, /42 个子 Agent.*6 天.*12 个/);
+  assert.match(tipFor(titleNodes()[3]).querySelector('small').textContent, /含嵌套任务。$/);
   assert.deepEqual(profileTitles(week, true, profile), ['Night owl','Perfect week','Token vortex','Agent chief']);
   assert.equal(groupLabel(), 'Usage badges');
+  assert.match(tipFor(titleNodes()[3]).querySelector('small').textContent, /including nested ones\.$/);
   for (const [n, name] of [[1,'初出茅庐'],[1e6,'精打细算'],[1e7,'火力全开'],[5e7,'Token 巨鲸']]) {
     assert.equal(profileTitles([bucket(0,12,n),bucket(-1,12,1e9),bucket(7,12,1e9)],false,{lifetime:1e8-1})[2],name);
   }

@@ -131,6 +131,7 @@
       minimalMaximum: "极简最多 {count} 项",
       refreshIn: "刷新 {seconds}",
       resetsAt: "{value}重置",
+      resetsIn: "{value}后重置",
       metricHints: Object.freeze({
         currentTaskTokens: "本会话与全部子 Agent 的输入和输出 Token 合计，含缓存和重复传入的上下文。",
         subagentCount: "本会话直接或间接派生的子 Agent 数量。每个子会话只计一次，不含普通分叉。",
@@ -162,8 +163,8 @@
         estimatedDuration: "当前耗时含估算值。",
         autoResume: "开启后，若本对话因官方额度用尽而暂停，确认额度恢复后会向原对话发送一次续跑消息。",
         primaryRemaining: "官方 5 小时额度还剩的百分比。Pro 方案或未返回该周期时显示 --。",
-        secondaryRemaining: "官方 7 天额度还剩的百分比。旁边的时间是这个周期的预计重置时间，按本地时区显示。",
-        primaryReset: "优先显示官方 5 小时额度的重置时间。没有该周期时，显示 7 天额度的重置时间。",
+        secondaryRemaining: "官方 7 天额度还剩的百分比。倒计时对应这个周期的重置时间。",
+        primaryReset: "优先显示 5 小时额度的重置倒计时，缺少该周期时显示 7 天额度的倒计时。",
         freeResetCount: "官方账户中尚未使用的免费重置次数。勾选只会在监视条显示次数，不会使用重置机会。",
         freeResetExpiresAt: "已知可用的免费重置中，最早到期的本地时间。没有可用次数或官方未提供到期时间时显示 --。",
         currentStreakDays: "官方统计的当前连续使用天数。按官方汇总更新，今天的使用可能尚未计入。",
@@ -185,7 +186,7 @@
         requestStatus: "监视器最近一次查询 API Key 用量的结果。“数据过期”表示本次查询失败，仍保留上次成功的读数。",
       }),
       metrics: Object.freeze({
-        primaryRemaining: "5小时剩余", secondaryRemaining: "7天剩余", primaryReset: "重置时间",
+        primaryRemaining: "5小时剩余", secondaryRemaining: "7天剩余", primaryReset: "距重置",
         freeResetCount: "免费重置次数", freeResetExpiresAt: "免费重置到期",
         currentStreakDays: "当前连续使用天数", longestStreakDays: "历史最长连续使用天数",
         todayTokens: "今日 Token", last7DaysTokens: "近7天 Token", lifetimeTokens: "累计 Token", executionTime: "执行总耗时", autoResume: "额度恢复续跑", currentTaskTokens: "当前会话累计 Token",
@@ -203,7 +204,7 @@
         probability12h: "12小时内", probability24h: "24小时内", probability48h: "48小时内", probability72h: "72小时内",
       }),
       compact: Object.freeze({
-        primaryRemaining: "5时", secondaryRemaining: "7天", primaryReset: "重置", todayTokens: "今日", last7DaysTokens: "近7天",
+        primaryRemaining: "5时", secondaryRemaining: "7天", primaryReset: "距重置", todayTokens: "今日", last7DaysTokens: "近7天",
         freeResetCount: "免费重置", freeResetExpiresAt: "重置到期", currentStreakDays: "连续", longestStreakDays: "最长连续",
         subagentCount: "子 Agent", subagentTokens: "子用量", mainThreadTokens: "主会话",
         lifetimeTokens: "累计", executionTime: "耗时", autoResume: "续跑", currentTaskTokens: "会话", lastTurnTokens: "回答", cacheHitRate: "总缓存", lastTurnCacheHitRate: "上次缓存", contextCompactions: "压缩", balance: "余额",
@@ -349,6 +350,7 @@
       minimalMaximum: "Minimal up to {count}",
       refreshIn: "Refresh in {seconds}",
       resetsAt: "resets {value}",
+      resetsIn: "in {value}",
       metricHints: Object.freeze({
         currentTaskTokens: "Input and output tokens in this chat and all its subagents, including cached input and repeated context.",
         subagentCount: "Distinct subagents spawned by this chat, including nested agents. Ordinary forks are excluded.",
@@ -380,8 +382,8 @@
         estimatedDuration: "This duration includes estimates.",
         autoResume: "If this chat pauses because subscription quota runs out, send one resume message to the original chat after quota recovery is confirmed.",
         primaryRemaining: "Percentage of the official 5-hour allowance left. Shows -- for Pro plans or when this window is unavailable.",
-        secondaryRemaining: "Percentage of the official 7-day allowance left. The accompanying reset time uses your local time zone.",
-        primaryReset: "Reset time for the 5-hour allowance. When that window is unavailable, the monitor uses the 7-day window.",
+        secondaryRemaining: "Percentage of the official 7-day allowance left and time until it resets.",
+        primaryReset: "Time until the 5-hour allowance resets. If unavailable, the countdown uses the 7-day window.",
         freeResetCount: "Free resets saved to your account. Selecting this item only displays the count and never redeems a reset.",
         freeResetExpiresAt: "Earliest known expiration of an available free reset in local time. A dash means there are no resets or the date is unavailable.",
         currentStreakDays: "Consecutive days of use reported by Codex. Today's activity may not be included yet.",
@@ -403,7 +405,7 @@
         requestStatus: "Result of the latest check of this API key’s usage. Stale means the check failed and the previous values are still shown.",
       }),
       metrics: Object.freeze({
-        primaryRemaining: "5-hour remaining", secondaryRemaining: "7-day remaining", primaryReset: "Reset time",
+        primaryRemaining: "5-hour remaining", secondaryRemaining: "7-day remaining", primaryReset: "Reset in",
         freeResetCount: "Free resets", freeResetExpiresAt: "Reset expires",
         currentStreakDays: "Current streak", longestStreakDays: "Longest streak",
         todayTokens: "Tokens today", last7DaysTokens: "Tokens in last 7 days", lifetimeTokens: "Lifetime tokens", executionTime: "Total execution time", autoResume: "Resume after reset", currentTaskTokens: "Current session tokens",
@@ -421,7 +423,7 @@
         probability12h: "Within 12h", probability24h: "Within 24h", probability48h: "Within 48h", probability72h: "Within 72h",
       }),
       compact: Object.freeze({
-        primaryRemaining: "5h", secondaryRemaining: "7d", primaryReset: "Reset", todayTokens: "Today", last7DaysTokens: "7d tokens",
+        primaryRemaining: "5h", secondaryRemaining: "7d", primaryReset: "Reset in", todayTokens: "Today", last7DaysTokens: "7d tokens",
         freeResetCount: "Free", freeResetExpiresAt: "Expires", currentStreakDays: "Streak", longestStreakDays: "Longest",
         subagentCount: "Agents", subagentTokens: "Subagents", mainThreadTokens: "Main chat",
         lifetimeTokens: "Total", executionTime: "Time", autoResume: "Resume", currentTaskTokens: "Session", lastTurnTokens: "Answer", cacheHitRate: "Total cache", lastTurnCacheHitRate: "Last cache", contextCompactions: "Compactions", balance: "Balance",
@@ -490,7 +492,16 @@
             lines.push(dictionary.compact.mainThreadTokens + " · " + count(metric.mainTokens));
             lines.push((locale === "en" ? "Subagents" : "子 Agent 合计") + " · " + count(metric.subagentTokens, partialAgents));
           }
-          for (const [index, agent] of (metric.agents || []).entries()) {
+          // Rank only the visible entries. Keep ties in their original order and unknowns after zero.
+          const top = [];
+          for (const agent of metric.agents || []) {
+            let rank = top.length;
+            while (rank && (top[rank - 1].tokens ?? -1) < (agent.tokens ?? -1)) rank--;
+            if (rank === 5) continue;
+            top.splice(rank, 0, agent);
+            if (top.length > 5) top.pop();
+          }
+          for (const [index, agent] of top.entries()) {
             lines.push(`${index + 1}. ${agent.name || "Agent"} · ${count(agent.tokens)}`);
           }
           return lines.join("\n");
