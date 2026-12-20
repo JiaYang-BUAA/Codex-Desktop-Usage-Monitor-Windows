@@ -671,6 +671,24 @@
     }
     .usage-summary-items { display: flex; align-items: center; min-width: 0; max-width: 100%; height: 100%; gap: 0; overflow: hidden; line-height: 1; }
     .usage-summary-item { position: relative; display: inline-flex; align-items: center; min-width: 0; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .usage-summary-item[data-quota-reset] {
+      box-sizing: border-box;
+      min-width: 113px;
+      padding-bottom: 11px;
+      font-weight: 600;
+      color: color-mix(in srgb, currentColor 85%, CanvasText);
+    }
+    .usage-summary-item[data-quota-reset]::after {
+      content: "";
+      position: absolute;
+      bottom: 4px;
+      left: 0;
+      width: 100px;
+      height: 6px;
+      border-radius: 999px;
+      background: linear-gradient(to right, var(--quota-color) var(--remaining), #8e98a5 var(--remaining));
+    }
+    .usage-summary-item + [data-quota-reset]::after { left: 13px; }
     .usage-summary-auto-resume { gap: 5px; overflow: visible; }
     :host([data-minimal="true"]) .usage-summary-auto-resume { gap: 0; }
     .usage-summary-toggle { flex: 0 0 24px; }
@@ -1196,6 +1214,16 @@
   const selectedMetricLimit = (settings) => settings?.minimalMode
     ? MAX_MINIMAL_SELECTED_METRICS
     : MAX_SELECTED_METRICS;
+
+  const renderQuotaTime = (item) => {
+    const reset = Number(item.dataset.quotaReset);
+    const minutes = Math.ceil((reset * 1000 - Date.now()) / 60000);
+    const hours = Math.floor(minutes / 60);
+    const time = minutes <= 0 ? "--" : hours >= 24
+      ? Math.floor(hours / 24) + "d " + hours % 24 + "h"
+      : hours + "h" + String(minutes % 60).padStart(2, "0") + "m";
+    setText(item, item.dataset.quotaLabel + " · " + time + item.dataset.quotaDate);
+  };
 
   const summaryDisplay = (metric, minimal, density) => minimal
     ? minimalSummaryDisplay(metric)
@@ -1781,8 +1809,15 @@
     }
     const summaryRoot = shadow.querySelector(".usage-summary-items");
     if (summaryRoot) {
-      const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
-      const reusable = refresh && !threadChanged && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
+      // Combine the reset selection only when both windows have complete data.
+      const quotaPair = !settings.minimalMode && availableWidth >= 320 && selected.length === 3
+        && selected.every(({ source }) => source.id === "official")
+        && selected.some(({ metric }) => metric.id === "primaryReset")
+        && ["primaryRemaining", "secondaryRemaining"].every(id => selected.some(({ metric }) =>
+          metric.id === id && metric.resetsAt > 0 && Number.isFinite(parseFloat(metric.value))));
+      const items = quotaPair ? selected.filter(({ metric }) => metric.id !== "primaryReset")
+        : selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
+      const reusable = refresh && quotaPair === Boolean(summaryRoot.querySelector("[data-quota-reset]")) && !threadChanged && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
         summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
       const renderedItems = items.map(({ source, metric }, index) => {
         const item = reusable ? summaryRoot.children[index] : document.createElement("span");
@@ -1809,13 +1844,23 @@
           const toggleInput = item.querySelector("input");
           toggleInput.checked = currentAutoResume.enabled;
           toggleInput.disabled = !usage.currentThreadId;
+        } else if (quotaPair) {
+          const weekly = metric.id === "secondaryRemaining";
+          const remaining = Math.min(100, Math.max(0, parseFloat(metric.value)));
+          item.dataset.quotaReset = String(metric.resetsAt);
+          item.dataset.quotaLabel = (weekly ? (settings.englishUi ? "7d " : "周 ") : "5h ") + metric.value;
+          item.dataset.quotaDate = weekly && availableWidth >= 385 ? " (" + formatReset(metric.resetsAt).slice(0, 5) + ")" : "";
+          item.style.setProperty("--remaining", remaining + "%");
+          item.style.setProperty("--quota-color", remaining < 15 ? "#ef5350" : remaining < 35 ? "#df9516" : "#0ab589");
+          renderQuotaTime(item);
         } else setText(item, summaryDisplay(metric, settings.minimalMode, host.dataset.density));
         if (source) {
           if (!reusable) {
             item.dataset.source = source.id;
             item.dataset.metric = metric.id;
           }
-          const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
+          const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint)
+            + (quotaPair ? " · " + formatReset(metric.resetsAt) : "");
           setMetricTitle(item, title);
         }
         return item;
@@ -2426,6 +2471,7 @@
   const countdownTimer = setInterval(() => {
     if (document.hidden) return;
     const state = window[STATE_KEY];
+    state?.host?.shadowRoot?.querySelectorAll("[data-quota-reset]").forEach(renderQuotaTime);
     if (state?.host) updateCountdowns(state.host, state.usage);
   }, COUNTDOWN_INTERVAL_MS);
   const resizeHandler = scheduleEnsure;
