@@ -11,7 +11,7 @@
     MAX_MINIMAL_SELECTED_METRICS,
   } = modules.constants;
   const { createTranslator } = modules.i18n;
-  const { findPlacement, configurePosition, clearPlacement } = modules.placement;
+  const { findPlacement, findSidePlacement, configurePosition, clearPlacement } = modules.placement;
   const SESSION_METRIC_FALLBACKS = [
     { id: "currentTaskTokens", label: "当前会话累计 Token", display: "会话 --", value: "--", defaultVisible: true },
     { id: "mainThreadTokens", value: "--" },
@@ -413,8 +413,9 @@
   let applyingSettings = false;
   const settingsWriter = window.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let settingsSequence = 0;
-  const showSettingsNotice = (key) => {
-    const host = document.getElementById(HOST_ID);
+  const showSettingsNotice = (key, threadId) => {
+    const host = sideChats.get(threadId)?.host || document.querySelector('[data-codex-usage-ui="monitor"][data-open="true"]')
+      || document.getElementById(HOST_ID);
     const node = host?.shadowRoot?.querySelector(".usage-settings-notice");
     if (!node) return;
     node.hidden = !key;
@@ -436,12 +437,12 @@
         !value.autoResumeThreads[id].enabled && value.autoResumeThreads[id].message === AUTO_RESUME_DEFAULT_MESSAGE &&
         value.autoResumeMessage === AUTO_RESUME_DEFAULT_MESSAGE);
       if (!removable) {
-        showSettingsNotice("autoResumeCapacity");
+        showSettingsNotice("autoResumeCapacity", edit.threadId);
         return false;
       }
       delete value.autoResumeThreads[removable];
     }
-    if (edit && edit.key !== "layout") showSettingsNotice(null);
+    if (edit && edit.key !== "layout") showSettingsNotice(null, edit.threadId);
     try {
       window[PERSISTED_SETTINGS_KEY] = value;
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(value));
@@ -1702,7 +1703,7 @@
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
     const settings = loadSettings();
-    if (settings.autoResume && usage.currentThreadId && !settings.autoResumeThreads[usage.currentThreadId]) {
+    if (host.id === HOST_ID && settings.autoResume && usage.currentThreadId && !settings.autoResumeThreads[usage.currentThreadId]) {
       settings.autoResumeThreads[usage.currentThreadId] = {
         enabled: true,
         message: normalizeAutoResumeMessage(settings.autoResumeMessage),
@@ -2143,12 +2144,47 @@
     if (host.dataset.open === "true") {
       requestAnimationFrame(() => {
         const state = window[STATE_KEY];
-        if (state?.host === host) state.ensure();
+        if (host.isConnected) state?.ensure();
       });
     }
   };
 
-  let preferredComposer = null;
+  // One renderer and one settings bridge per window. Each visible side chat
+  // owns only its composer, portal and thread-specific readings.
+  const sideChats = new Map();
+  let nextSideId = 0;
+  const removeHost = (view) => {
+    clearPlacement(view.hostId);
+    view.host?.remove();
+    view.host = view.composer = null;
+  };
+  const updateSideChats = (main, rows) => {
+    if (!sideChats.size && !rows?.length) return;
+    const visible = new Set();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const id = String(row?.currentThreadId || "").toLowerCase();
+      if (!THREAD_ID_PATTERN.test(id) || id === main.currentThreadId || !row.session || visible.has(id)) continue;
+      visible.add(id);
+      const view = sideChats.get(id) || { hostId: HOST_ID + "-side-" + ++nextSideId };
+      const local = normalizeUsage({ currentThreadId: id, autoResume: row.autoResume, sources: { session: row.session } });
+      view.usage = preserveMetricsWhileLoading(view.usage, {
+        ...main, currentThreadId: id, autoResume: local.autoResume,
+        sources: { ...main.sources, session: local.sources.session },
+      });
+      sideChats.set(id, view);
+    }
+    for (const [id, view] of sideChats) {
+      if (visible.has(id)) continue;
+      removeHost(view);
+      sideChats.delete(id);
+    }
+  };
+  const forEachHost = (callback) => {
+    const state = window[STATE_KEY];
+    if (state?.host) callback(state.host, state.usage);
+    for (const view of sideChats.values()) if (view.host) callback(view.host, view.usage);
+  };
+  const renderAll = (force = false) => forEachHost((host, usage) => render(host, usage, force));
   // After sleep a native overlay can fade away without a DOM change. Retry at
   // 250 ms, 1 s and 3 s, keeping a single timer independent of the DOM debounce.
   const recoveryDelays = [250, 750, 2000];
@@ -2168,29 +2204,26 @@
       retryPlacement(attempt + 1);
     }, recoveryDelays[attempt]);
   };
-  const ensure = () => {
+  const placeHost = (view, placement, currentSettings) => {
     const state = window[STATE_KEY];
-    const currentSettings = loadSettings();
-    const wasReady = state?.health.ok;
-    const placement = findPlacement(HOST_ID, preferredComposer);
+    const main = view === state;
+    const wasReady = main && state.health.ok;
     if (!placement.composer) {
-      preferredComposer = null;
-      clearPlacement();
-      document.getElementById(HOST_ID)?.remove();
-      if (state) {
-        state.host = null;
+      removeHost(view);
+      if (main) {
         state.health = { ok: false, reason: placement.reason, strategy: placement.strategy, checkedAt: Date.now() };
         if (wasReady) retryPlacement();
       }
       return null;
     }
-    preferredComposer = placement.composer;
-    let host = document.getElementById(HOST_ID);
+    view.composer = placement.composer;
+    let host = document.getElementById(view.hostId);
     let created = false;
     if (!host?.shadowRoot) {
       host?.remove();
       host = document.createElement("span");
-      host.id = HOST_ID;
+      host.id = view.hostId;
+      if (!main) host.dataset.sideChat = "true";
       created = true;
       host.setAttribute("data-codex-usage-ui", "monitor");
       host.attachShadow({ mode: "open" }).innerHTML = `<style>${css}</style>${markup}`;
@@ -2204,7 +2237,10 @@
         summary.setAttribute("aria-expanded", String(open));
         const popover = host.shadowRoot.querySelector(".usage-popover");
         if (popover) popover.hidden = !open;
-        if (open) render(host, window[STATE_KEY]?.usage || window[USAGE_KEY]);
+        if (open) {
+          outsideHandler({ target: host });
+          render(host, view.usage);
+        }
       };
       summary?.addEventListener("click", (event) => {
         if (event.target?.closest?.("[data-summary-setting]")) return;
@@ -2224,13 +2260,13 @@
           if (!config || config.enabled) return;
           delete settings.autoResumeThreads[threadId];
           saveSettings(settings, { key: "forgetThread", threadId, message: config.message });
-          render(host, window[STATE_KEY]?.usage || window[USAGE_KEY], true);
+          render(host, view.usage, true);
           return;
         }
         const settingsTrigger = event.target?.closest?.("[data-toggle-settings]");
         if (settingsTrigger) {
           host.dataset.settingsOpen = String(host.dataset.settingsOpen !== "true");
-          render(host, window[STATE_KEY]?.usage || window[USAGE_KEY], true);
+          render(host, view.usage, true);
           host.shadowRoot.querySelector("[data-toggle-settings]")?.focus();
           return;
         }
@@ -2241,7 +2277,7 @@
             const sourceId = trigger.dataset.configureSource;
             state.configuration.openSourceId = state.configuration.openSourceId === sourceId ? null : sourceId;
             state.configuration.status = { sourceId, kind: "idle", message: "" };
-            render(host, state.usage, true);
+            render(host, view.usage, true);
             if (state.configuration.openSourceId) {
               host.shadowRoot.querySelector(`[data-config-source="${sourceId}"] .usage-config-control`)?.focus();
             }
@@ -2294,7 +2330,7 @@
         }
         if (typeof window[CONFIGURATION_BINDING] !== "function") {
           state.configuration.status = { sourceId, kind: "error", message: t("configurationUnavailable") };
-          render(host, state.usage, true);
+          render(host, view.usage, true);
           return;
         }
         const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -2319,12 +2355,12 @@
             };
         state.configuration.pending = requestId;
         state.configuration.status = { sourceId, kind: "idle", message: t("savingConfiguration") };
-        render(host, state.usage, true);
+        render(host, view.usage, true);
         try { window[CONFIGURATION_BINDING](JSON.stringify(request)); }
         catch {
           state.configuration.pending = null;
           state.configuration.status = { sourceId, kind: "error", message: t("configurationUnavailable") };
-          render(host, state.usage, true);
+          render(host, view.usage, true);
         }
       });
       host.shadowRoot.addEventListener("change", (event) => {
@@ -2332,7 +2368,7 @@
         if (!(input instanceof HTMLInputElement)) return;
         if (input.dataset.settingText === "autoResumeMessage") {
           const settings = loadSettings();
-          const usage = normalizeUsage(window[STATE_KEY]?.usage || window[USAGE_KEY]);
+          const usage = view.usage;
           if (!usage.currentThreadId) return;
           const current = autoResumeForThread(settings, usage.currentThreadId);
           const message = normalizeAutoResumeMessage(input.value);
@@ -2344,7 +2380,7 @@
         }
         if (input.type !== "checkbox") return;
         const state = window[STATE_KEY];
-        const usage = normalizeUsage(state?.usage || window[USAGE_KEY]);
+        const usage = view.usage;
         if (["minimalMode", "countdownVisualization", "refreshEvery30Seconds", "englishUi", "updateNotifications", "autoResume", "autoResumeSharedMessage", "showApiColumns", "showHourlyActivity", "showUsageDashboard"].includes(input.dataset.setting)) {
           const settings = loadSettings();
           if (input.dataset.setting === "autoResume") {
@@ -2365,7 +2401,7 @@
           if (!saveSettings(settings, { key: input.dataset.setting === "autoResume" ? "threadEnabled" : input.dataset.setting, threadId: usage.currentThreadId })) {
             input.checked = !input.checked;
           }
-          render(host, usage);
+          renderAll();
           return;
         }
         if (!input.dataset.metric || !input.dataset.source) return;
@@ -2386,7 +2422,7 @@
           settings.metrics.session = current.map(id => id === swap ? metric : id);
           settings.metricOrder = settings.metricOrder.map(key => key === "session:" + swap ? "session:" + metric : key);
           saveSettings(settings, { key: "layout", base });
-          render(host, usage);
+          renderAll();
           return;
         }
         if (full) {
@@ -2401,7 +2437,7 @@
         settings.metricOrder = (settings.metricOrder || []).filter((item) => item !== key);
         if (input.checked) settings.metricOrder.push(key);
         saveSettings(settings, { key: "metric", source: source.id, metric, checked: input.checked });
-        render(host, usage);
+        renderAll();
       });
     }
     const portal = document.body || placement.composer.parentElement;
@@ -2412,11 +2448,11 @@
     const analyticsOpen = Boolean(state?.analyticsView?.());
     if (analyticsOpen && host.dataset.open === "true") outsideHandler({ target: document.body });
     host.dataset.analyticsOpen = String(analyticsOpen);
-    const position = configurePosition(host, placement.composer, HOST_ID);
+    const position = configurePosition(host, placement.composer, view.hostId);
     host.dataset.placementStrategy = placement.strategy;
     host.dataset.status = position.ok ? "ready" : "degraded";
-    if (state) {
-      state.host = host;
+    view.host = host;
+    if (main) {
       state.health = {
         ok: position.ok,
         reason: position.reason,
@@ -2425,10 +2461,20 @@
         availableWidth: position.availableWidth,
         checkedAt: Date.now(),
       };
+      if (position.ok) cancelRecovery();
+      else if (wasReady) retryPlacement();
     }
-    if (position.ok) cancelRecovery();
-    else if (wasReady) retryPlacement();
-    if (created || moved || host.dataset.rendered !== "true") render(host, state?.usage || window[USAGE_KEY]);
+    if (created || moved || host.dataset.rendered !== "true") render(host, view.usage);
+    return host;
+  };
+
+  const ensure = () => {
+    const state = window[STATE_KEY];
+    const settings = loadSettings();
+    const host = placeHost(state, findPlacement(HOST_ID, state.composer), settings);
+    for (const [id, view] of sideChats) {
+      placeHost(view, findSidePlacement(view.hostId, view.composer, id), settings);
+    }
     return host;
   };
 
@@ -2444,11 +2490,14 @@
     // A narrow toolbar sets host.hidden on each check. Do not let our own
     // attribute write continuously re-arm the layout debounce.
     if (records.every(({ target, attributeName }) =>
-      attributeName === "hidden" && target.id === HOST_ID && target.dataset.status === "degraded")) return;
+      attributeName === "hidden" && target.dataset?.codexUsageUi === "monitor" && target.dataset.status === "degraded")) return;
     // The portal lives in document.body, so it stays visible when a task page
     // is hidden. Recheck its anchor before the new page paints.
-    if ((preferredComposer && !preferredComposer.isConnected) || records.some(({ attributeName }) =>
-      attributeName === "data-app-shell-active-page" || attributeName === "data-tab-id")) {
+    const preferredComposer = window[STATE_KEY]?.composer;
+    if ((preferredComposer && !preferredComposer.isConnected) ||
+      (sideChats.size && [...sideChats.values()].some(view => view.composer && !view.composer.isConnected)) ||
+      records.some(({ attributeName }) => attributeName === "data-app-shell-active-page" || attributeName === "data-tab-id"
+        || (sideChats.size && attributeName === "data-above-composer-conversation-id"))) {
       ensure();
     } else {
       scheduleEnsure();
@@ -2467,8 +2516,7 @@
   }, LAYOUT_FALLBACK_INTERVAL_MS);
   const countdownTimer = setInterval(() => {
     if (document.hidden) return;
-    const state = window[STATE_KEY];
-    if (state?.host) updateCountdowns(state.host, state.usage);
+    forEachHost(updateCountdowns);
   }, COUNTDOWN_INTERVAL_MS);
   const resizeHandler = scheduleEnsure;
   const visibilityHandler = (event) => {
@@ -2477,16 +2525,15 @@
     if (event?.type === "focus" && state?.health.ok && state.host?.isConnected) return;
     ensure();
     retryPlacement();
-    if (state?.host) updateCountdowns(state.host, state.usage);
+    forEachHost(updateCountdowns);
   };
-  const outsideHandler = (event) => {
-    const host = document.getElementById(HOST_ID);
-    if (!host || host.dataset.open !== "true" || host.contains(event.target)) return;
+  const outsideHandler = (event) => forEachHost(host => {
+    if (host.dataset.open !== "true" || host.contains(event.target)) return;
     host.dataset.open = "false";
     host.shadowRoot?.querySelector(".usage-summary")?.setAttribute("aria-expanded", "false");
     const popover = host.shadowRoot?.querySelector(".usage-popover");
     if (popover) popover.hidden = true;
-  };
+  });
   window.addEventListener("resize", resizeHandler, { passive: true });
   window.addEventListener("pointerdown", outsideHandler, true);
   window.addEventListener("codex-usage-monitor-wake", visibilityHandler);
@@ -2503,6 +2550,7 @@
     resizeHandler,
     visibilityHandler,
     outsideHandler,
+    hostId: HOST_ID,
     host: null,
     health: { ok: false, reason: "initializing", strategy: "none", checkedAt: Date.now() },
     usage: normalizeUsage(previousUsage),
@@ -2538,8 +2586,8 @@
       applyingSettings = true;
       try {
         saveSettings(next);
-        const host = ensure();
-        if (host) render(host, this.usage, true);
+        ensure();
+        renderAll(true);
       } finally {
         applyingSettings = false;
       }
@@ -2550,8 +2598,9 @@
       const threadChanged = this.usage.currentThreadId !== usage.currentThreadId;
       this.usage = usage;
       window[USAGE_KEY] = usage;
-      const host = ensure();
-      if (host) render(host, usage, false, { refresh: true, threadChanged });
+      updateSideChats(usage, value?.sideChats);
+      ensure();
+      forEachHost((host, reading) => render(host, reading, false, { refresh: true, threadChanged: host === this.host && threadChanged }));
       return true;
     },
     configurationResult(requestId, result) {
@@ -2570,8 +2619,8 @@
         const detail = typeof result?.message === "string" ? result.message.slice(0, 240) : t("configurationFailed");
         this.configuration.status = { sourceId, kind: "error", message: detail };
       }
-      const host = ensure();
-      if (host) render(host, this.usage, true);
+      ensure();
+      renderAll(true);
       return true;
     },
     cleanup() {
@@ -2591,8 +2640,9 @@
       window.removeEventListener("pageshow", visibilityHandler);
       document.removeEventListener("resume", visibilityHandler);
       document.removeEventListener("visibilitychange", visibilityHandler);
-      document.getElementById(HOST_ID)?.remove();
-      clearPlacement();
+      removeHost(this);
+      for (const view of sideChats.values()) removeHost(view);
+      sideChats.clear();
       delete window[USAGE_KEY];
       delete window[STATE_KEY];
       delete window.__CODEX_USAGE_MONITOR_MODULES__;
@@ -2600,6 +2650,7 @@
     },
   };
   window[USAGE_KEY] = window[STATE_KEY].usage;
+  updateSideChats(window[USAGE_KEY], previousUsage?.sideChats);
   const host = ensure();
   syncDashboard(loadSettings().showUsageDashboard);
   return {

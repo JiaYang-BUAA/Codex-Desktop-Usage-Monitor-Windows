@@ -1442,6 +1442,10 @@ try {
   assert.equal(secondWindow.currentTaskTokens, 200);
   assert.equal(secondWindow.autoResume.state, "sent");
   assert.equal(firstWindow.sources.official, secondWindow.sources.official);
+  const split = usageForWindow(combined, base, firstId, controller, [secondId]);
+  assert.deepEqual(split, { ...firstWindow, sideChats: [{
+    currentThreadId: secondId, session: secondWindow.sources.session, autoResume: secondWindow.autoResume,
+  }] }, "side chats have the same per-thread metrics as standalone windows without a second copy of shared usage");
   assert.equal(usageForWindow(combined, null, firstId, controller), null);
   assert.equal(base.currentThreadId, firstId, "projecting another window never mutates the shared base");
   assert.equal(tracker.currentThreadId, firstId, "projecting another window never switches tracker state");
@@ -1473,6 +1477,9 @@ try {
   assert.equal(changedSecond.lastTurnTokens, 50);
   assert.equal(changedSecond.lastTurnCacheHitRate, 100);
   assert.equal(changedSecond.executionTimeMs, 5000);
+  const updatedSplit = usageForWindow(combined, base, firstId, controller, [secondId]);
+  assert.equal(updatedSplit.currentTaskTokens, 100);
+  assert.equal(updatedSplit.sideChats[0].session.metrics.find(m => m.id === "currentTaskTokens").exactTokens, 250);
   await tracker.refresh();
   assert.equal(updates.length, beforeUpdate + 1, "unchanged windows do not publish duplicate updates");
   combined.setVisibleThreadIds([firstId]);
@@ -1907,6 +1914,30 @@ try {
   tracker.setCurrentThreadId(parentId);
   const forkView = await tracker.refresh();
   assert.equal(forkView.todayTokens, 130);
+  const sideId = uuidAt(childCreatedAt, 25);
+  const sideTurn = uuidAt(childCreatedAt + 10_000, 26);
+  const sidePath = path.join(sessionRoot, `rollout-side-${sideId}.jsonl`);
+  writeFileSync(sidePath, [
+    sessionMeta(childCreatedAt, sideId, "openai", { forked_from_id: parentId }),
+    // A copied baseline may have a new timestamp and no preceding turn ID.
+    tokenCount(childCreatedAt + 1000, 100),
+    turnContext(childCreatedAt + 2000, replayedTurnId),
+    tokenCount(childCreatedAt + 3000, 100),
+    "",
+  ].join("\n"));
+  tracker.setVisibleThreadIds([parentId, sideId]);
+  assert.equal((await tracker.refresh()).todayTokens, 130);
+  assert.equal(tracker.getThreadView(sideId).currentTaskTokens, null, "an unopened fork cannot claim the parent's usage");
+  appendFileSync(sidePath, [
+    turnContext(childCreatedAt + 10_000, sideTurn),
+    tokenCount(childCreatedAt + 20_000, 130, 30),
+    "",
+  ].join("\n"));
+  const split = await tracker.refresh();
+  assert.equal(tracker.getThreadView(sideId).currentTaskTokens, 30);
+  assert.equal(split.currentTaskTokens, 100);
+  assert.deepEqual(split.subagents, [], "an ordinary side chat is independent of the main conversation");
+  assert.equal(split.todayTokens, 160, "only the side chat's own 30 tokens extend the daily total");
   const persisted = JSON.parse(readFileSync(counterPath, "utf8"));
   assert.equal(persisted.seenEvents.filter((identity) => identity === `${replayedTurnId}:epoch:0:total:100`).length, 1);
   assert.ok(persisted.seenEvents.includes(`${childTurnId}:epoch:0:total:130`));

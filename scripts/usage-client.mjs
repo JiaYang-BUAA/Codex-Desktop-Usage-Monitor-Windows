@@ -2093,7 +2093,9 @@ export class LocalCodexTokenTracker {
             }
             if (event.totalTokens !== null) state.lastTotalTokens = event.totalTokens;
             const delta = totalChanged ? event.tokens : 0;
-            if (totalChanged && (!state.agentParent || state.forkReady)) this.observeTurnStats(state, event, "usage");
+            // Side chats can replay the parent's last snapshot before their
+            // first turn. Keep its baseline above, but don't bill the fork.
+            if (totalChanged && state.forkReady) this.observeTurnStats(state, event, "usage");
             if (state.threadId && (!this.threadLatest.has(state.threadId) || event.timestamp >= this.threadLatest.get(state.threadId).timestamp)) {
               this.threadLatest.set(state.threadId, {
                 timestamp: event.timestamp,
@@ -3673,7 +3675,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.8" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.9" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

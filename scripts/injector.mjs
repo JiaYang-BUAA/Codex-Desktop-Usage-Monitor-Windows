@@ -625,12 +625,20 @@ export async function runOnce(options) {
   if (options.mode === "verify" && !verified) process.exitCode = 1;
 }
 
-export function usageForWindow(usageClient, baseUsage, threadId, autoResumeController) {
+export function usageForWindow(usageClient, baseUsage, threadId, autoResumeController, sideThreadIds = []) {
   if (!baseUsage) return null;
-  return {
+  const usage = {
     ...usageClient.usageForThread(baseUsage, threadId),
     autoResume: autoResumeController.statusForThread(threadId),
   };
+  // Quotas, sources and history are shared by the window. Only transfer the
+  // session-specific part for each side chat in the same renderer update.
+  if (sideThreadIds.length) usage.sideChats = sideThreadIds.map(id => ({
+    currentThreadId: id,
+    session: usageClient.usageForThread(baseUsage, id).sources.session,
+    autoResume: autoResumeController.statusForThread(id),
+  }));
+  return usage;
 }
 
 // A slow renderer must not block the next tick for its peers or accumulate
@@ -718,9 +726,9 @@ async function runWatch(options) {
     },
   });
 
-  const usageForEntry = (entry) => usageForWindow(usageClient, latestBaseUsage, entry.threadId, autoResumeController);
+  const usageForEntry = (entry) => usageForWindow(usageClient, latestBaseUsage, entry.threadId, autoResumeController, entry.sideThreadIds);
   const updateVisibleThreads = () => {
-    if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].map((entry) => entry.threadId));
+    if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].flatMap(entry => [entry.threadId, ...entry.sideThreadIds]));
   };
   const syncEntryThread = async (entry) => {
     const selection = await pollWindowHealth(entry);
@@ -758,7 +766,7 @@ async function runWatch(options) {
     try {
       await session.open();
       if (stopping || !activeIds.has(target.id)) return session.close();
-      const entry = { session, target, threadId: null };
+      const entry = { session, target, threadId: null, sideThreadIds: [] };
       sessions.set(target.id, entry);
       session.ws.addEventListener("close", () => {
         if (sessions.get(target.id)?.session === session) {

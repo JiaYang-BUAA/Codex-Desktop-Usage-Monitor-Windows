@@ -2223,6 +2223,112 @@ try {
   }
 }
 
+// The desktop leaves side tabs mounted. Even a higher-scoring side composer
+// must never become the anchor for the main conversation.
+{
+  const split = new JSDOM(`<!doctype html><body><main data-app-shell-active-page="true">
+    <aside data-app-shell-focus-area="right-panel">
+      <div data-tab-id="sidechat:tab" data-codex-composer-root data-composer-placement="thread">
+        <div data-above-composer-conversation-id="local:${otherThreadId}"></div>${composerMarkup()}
+      </div>
+    </aside>
+    <div data-app-shell-main-pane data-composer-placement="thread">
+      <div data-above-composer-conversation-id="${currentThreadId}"></div>${composerMarkup(false)}
+    </div>
+  </main></body>`, { pretendToBeVisual: true, runScripts: "outside-only", url: "https://codex.local/" });
+  const target = split.window;
+  const { document } = target;
+  const tab = document.querySelector("[data-tab-id]");
+  const marker = tab.firstElementChild;
+  const sideComposer = tab.querySelector(".composer-surface-chrome");
+  const mainComposer = document.querySelector("[data-app-shell-main-pane] .composer-surface-chrome");
+  const sideHost = () => document.querySelector('[data-side-chat="true"]');
+  const mainHost = () => document.getElementById("codex-usage-monitor");
+  const rect = window.Element.prototype.getBoundingClientRect;
+  target.Element.prototype.getBoundingClientRect = function () {
+    const box = rect.call(this);
+    if (tab.contains(this)) { box.x += 800; box.right += 800; }
+    if (this.matches('[contenteditable]') && this.parentElement.hasAttribute("data-inline")) {
+      box.y += 40; box.bottom += 40;
+    }
+    return box;
+  };
+  const saves = [];
+  target.__codexUsageMonitorSaveSettings = value => saves.push(JSON.parse(value));
+  const reading = (id, tokens) => ({
+    ...usage, sideChats: [{ currentThreadId: id, session: toSessionUsageSource({
+      currentThreadId: id, currentTaskTokens: tokens, subagents: [{ name: "Side worker", tokens: 1000 }],
+    }) }],
+  });
+  const summary = (host, metric) => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${metric}"]`);
+  const total = host => summary(host, "currentTaskTokens").textContent;
+  target.__CODEX_USAGE_MONITOR__ = usage;
+  try {
+    assert.equal(target.eval(payload).installed, true);
+    const monitor = target.__CODEX_USAGE_MONITOR_STATE__;
+    const main = mainHost();
+    assert.equal(main.dataset.anchor, "control-gap");
+    assert.equal(sideHost(), null, "wait for the side reading instead of copying the main one");
+    monitor.updateUsage(reading(otherThreadId, 49000));
+    const side = sideHost();
+    assert.equal(mainHost(), main);
+    assert.equal(side.dataset.anchor, "approval");
+    assert.equal(side.style.getPropertyValue("--usage-left"), "1034px");
+    assert.equal(total(side), "5万");
+    assert.equal(total(main), "3822万");
+    assert.equal(summary(side, "secondaryRemaining").textContent, summary(main, "secondaryRemaining").textContent);
+    main.shadowRoot.querySelector(".usage-summary").click();
+    side.shadowRoot.querySelector(".usage-summary").click();
+    assert.equal(main.dataset.open, "false");
+    assert.match(side.shadowRoot.querySelector('input[data-metric="currentTaskTokens"]').closest(".usage-detail-row").title, /Side worker/);
+    side.shadowRoot.querySelector('input[data-metric="turnOutputSpeed"]').click();
+    for (const host of [main, side]) assert.ok(summary(host, "turnOutputSpeed"));
+    side.shadowRoot.querySelector('input[data-setting="autoResume"]').click();
+    assert.equal(saves.at(-1).edit.threadId, otherThreadId);
+    assert.equal(monitor.getSettings().autoResumeThreads[currentThreadId], undefined);
+    monitor.updateUsage(reading(otherThreadId, 59000));
+    assert.equal(sideHost(), side);
+    assert.equal(total(side), "6万");
+    assert.equal(total(main), "3822万");
+    const next = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f6";
+    marker.dataset.aboveComposerConversationId = otherThreadId + "f";
+    await Promise.resolve();
+    assert.equal(sideHost(), null, "a reused tab must drop the old portal before new readings arrive");
+    marker.dataset.aboveComposerConversationId = next;
+    tab.removeAttribute("data-codex-composer-root");
+    document.querySelector("main").setAttribute("data-codex-composer-root", "");
+    monitor.updateUsage(reading(next, 69000));
+    assert.equal(total(sideHost()), "7万");
+    assert.equal(sideHost().style.getPropertyValue("--usage-left"), "1034px");
+    assert.equal(sideHost().shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
+    tab.setAttribute("aria-hidden", "true");
+    monitor.ensure();
+    assert.equal(sideHost(), null);
+    tab.removeAttribute("aria-hidden");
+    for (const node of [mainComposer, sideComposer]) node.setAttribute("data-inline", "");
+    monitor.ensure();
+    for (const node of [mainComposer, sideComposer]) assert.ok(node.style.paddingBottom);
+    tab.remove();
+    await Promise.resolve();
+    assert.equal(sideHost(), null);
+    assert.equal(sideComposer.style.paddingBottom, "");
+    assert.ok(mainComposer.style.paddingBottom);
+    assert.equal(mainHost(), main);
+    monitor.updateUsage(usage);
+    document.querySelector("aside").append(tab);
+    monitor.ensure();
+    assert.equal(sideHost(), null);
+    monitor.updateUsage(reading(next, 79000));
+    assert.equal(total(sideHost()), "8万");
+    monitor.cleanup();
+    assert.equal(mainComposer.style.paddingBottom, "");
+    assert.equal(document.querySelectorAll('[data-codex-usage-ui="monitor"]').length, 0);
+  } finally {
+    target.__CODEX_USAGE_MONITOR_STATE__?.cleanup();
+    target.close();
+  }
+}
+
 // Backend settings broadcasts must update all windows without sending the same
 // payload back to the backend, or replacing each window's task/host.
 {

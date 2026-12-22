@@ -21,13 +21,15 @@
   const controlText = (node) => `${node?.getAttribute?.("aria-label") || ""} ${node?.getAttribute?.("title") || ""} ${node?.textContent || ""}`.trim();
   const isApprovalControl = (node) => APPROVAL_PATTERN.test(controlText(node));
   const composerSelector = COMPOSER_SELECTORS.join(", ");
-  let reservedComposer = null;
-  const clearPlacement = () => {
+  const sideTab = '[data-tab-id^="sidechat:"]';
+  const reservations = new Map();
+  const clearPlacement = (hostId) => {
+    const reservedComposer = reservations.get(hostId);
     if (!reservedComposer) return;
     const { node, value, priority } = reservedComposer;
     if (value) node.style.setProperty("padding-bottom", value, priority);
     else node.style.removeProperty("padding-bottom");
-    reservedComposer = null;
+    reservations.delete(hostId);
   };
 
   // ChatGPT Chat and Work share ComposerLayoutRoot and the top-level mode.
@@ -54,8 +56,10 @@
     return false;
   };
 
-  const findPlacement = (hostId, preferredComposer = null) => {
-    const isEligible = (node) => !isChatGptComposer(node) && !isDotComposer(node);
+  const findPlacement = (hostId, preferredComposer = null, scope = document) => {
+    const isEligible = (node) => (scope === document
+      ? !node.closest(sideTab + ', [data-app-shell-focus-area="right-panel"]')
+      : scope.contains(node)) && !isChatGptComposer(node) && !isDotComposer(node);
     const visibleEditable = (node) => isVisible(node) && !node.closest(`#${hostId}`);
     const nearestComposer = (editable, composers) => {
       const composer = editable.closest(composerSelector);
@@ -79,7 +83,7 @@
         const y = rect.y + rect.height / 2;
         const exposed = [0.5, 0.2, 0.8].some((fraction) => {
           const top = document.elementsFromPoint(rect.x + rect.width * fraction, y)
-            .find(node => node.id !== hostId && node.id !== "codex-usage-dashboard-page");
+            .find(node => node.dataset?.codexUsageUi !== "monitor" && node.id !== "codex-usage-dashboard-page");
           return top && editable.contains(top);
         });
         if (!exposed) return null;
@@ -96,9 +100,10 @@
         if (match) return { ...match, editable, reason: null };
       }
     }
-    const composers = [...document.querySelectorAll(composerSelector)]
+    const composers = [...scope.querySelectorAll(composerSelector)]
       .filter((node) => isVisible(node) && isEligible(node));
-    const visibleEditables = [...document.querySelectorAll(EDITABLE_SELECTOR)].filter(visibleEditable);
+    if (scope.matches?.(composerSelector) && isVisible(scope) && isEligible(scope)) composers.unshift(scope);
+    const visibleEditables = [...scope.querySelectorAll(EDITABLE_SELECTOR)].filter(visibleEditable);
     const editables = visibleEditables.filter(isEligible);
     const candidates = editables
       .map((editable, order) => {
@@ -140,8 +145,25 @@
     return { ...match, reason: null, editableCount: editables.length, composerCount: composers.length };
   };
 
+  // Match the live marker again before mounting. Tabs can switch in between
+  // backend samples, and the marker itself normally has no geometry.
+  const findSidePlacement = (hostId, preferredComposer, threadId) => {
+    for (const marker of document.querySelectorAll(sideTab + " [data-above-composer-conversation-id]")) {
+      const value = marker.getAttribute("data-above-composer-conversation-id").trim();
+      const id = value.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i)?.[0];
+      if (/^chatgpt\s*:/i.test(value) || id?.toLowerCase() !== threadId
+          || marker.closest('[hidden], [inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-right-panel-composer-overlay-content]')) continue;
+      const tab = marker.closest(sideTab);
+      const root = marker.closest("[data-codex-composer-root]");
+      const scope = tab.contains(root) ? root : tab;
+      const placement = findPlacement(hostId, preferredComposer, scope);
+      if (placement.composer) return placement;
+    }
+    return { composer: null, strategy: "none", reason: "side-chat-not-found" };
+  };
+
   const configurePosition = (host, composer, hostId) => {
-    if (reservedComposer && reservedComposer.node !== composer) clearPlacement();
+    if (reservations.has(hostId) && reservations.get(hostId).node !== composer) clearPlacement(hostId);
     let composerBox = box(composer);
     if (!composerBox) return { ok: false, reason: "composer-box-unavailable" };
     const controls = [...composer.querySelectorAll(CONTROL_SELECTOR)]
@@ -196,12 +218,15 @@
       .some((rect) => rect && rect.width > 0 && rect.height > 0
         && rect.y < rowCenter + hostHeight / 2 && rect.bottom > rowCenter - hostHeight / 2
         && rect.x < rightBoundary && rect.right > placementX);
-    if (inlineInput) {
+    const reserveRow = inlineInput || (host.dataset.sideChat === "true" && available < 104);
+    if (reserveRow) {
+      let reservedComposer = reservations.get(hostId);
       if (!reservedComposer) {
         reservedComposer = { node: composer,
           value: composer.style.getPropertyValue("padding-bottom"),
           priority: composer.style.getPropertyPriority("padding-bottom"),
           base: Number.parseFloat(getComputedStyle(composer).paddingBottom) || 0 };
+        reservations.set(hostId, reservedComposer);
       }
       composer.style.setProperty("padding-bottom", `${reservedComposer.base + hostHeight + 8}px`, "important");
       composerBox = box(composer);
@@ -210,8 +235,8 @@
       placementX = composerBox.x + inset;
       available = Math.max(0, Math.floor(composerBox.width - 2 * inset));
       rowCenter = composerBox.bottom - reservedComposer.base - 4 - hostHeight / 2;
-    } else if (reservedComposer) {
-      clearPlacement();
+    } else if (reservations.has(hostId)) {
+      clearPlacement(hostId);
       return configurePosition(host, composer, hostId);
     }
     const reference = anchor || controls.find((node) => /(?:\b5\.\d|model|极高|high)/i.test(controlText(node))) || controls[0];
@@ -321,7 +346,7 @@
       ? Math.min(-16, rightEdgeShift)
       : Math.min(desiredLeftExtension, rightEdgeShift) - 16);
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
-    host.dataset.anchor = inlineInput ? "reserved-composer-row"
+    host.dataset.anchor = reserveRow ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
     host.dataset.compact = String(available < 210);
     host.hidden = available < 104;
@@ -334,5 +359,5 @@
     };
   };
 
-  registry.placement = Object.freeze({ box, findPlacement, configurePosition, clearPlacement });
+  registry.placement = Object.freeze({ box, findPlacement, findSidePlacement, configurePosition, clearPlacement });
 })();

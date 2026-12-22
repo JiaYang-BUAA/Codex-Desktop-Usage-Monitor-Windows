@@ -127,6 +127,76 @@ function createDom(markup) {
 }
 
 {
+  const sideId = "01a0244b-039c-7301-9aa1-33ad7fef9b93";
+  const otherId = "01a0e0de-7c51-7bf0-b364-3bc4a5292696";
+  const marker = id => `<div data-above-composer-conversation-id="${id}"></div>`;
+  const dom = createDom(`
+    <div data-app-shell-active-page="false"><div data-tab-id="sidechat:cached">${marker(otherId)}</div></div>
+    <div data-app-shell-active-page="true">
+      <div data-app-shell-focus-area="right-panel">
+        <div data-tab-id="sidechat:${otherId}" id="side" style="display:contents">
+          <div contenteditable="true"></div>
+          <div data-codex-composer-root>${marker(sideId.toUpperCase())}<textarea hidden></textarea><textarea></textarea></div>
+        </div>
+        <div data-tab-id="sidechat:other" hidden>${marker(otherId)}</div>
+        <div data-tab-id="sidechat:old" aria-hidden="true">${marker(otherId)}</div>
+        <div data-tab-id="sidechat:disabled" inert>${marker(otherId)}</div>
+        <div data-tab-id="sidechat:overlay" data-right-panel-composer-overlay-content>${marker(otherId)}</div>
+        <div data-tab-id="sidechat:chatgpt">${marker("chatgpt:" + otherId)}</div>
+        <div data-tab-id="sidechat:invalid">${marker(otherId + "f")}</div>
+        <div data-tab-id="sidechat:unready" data-thread-id="${otherId}"></div>
+        ${marker(otherId)}
+      </div>
+      <div data-app-shell-main-pane>${marker(codexThreadId)}</div>
+    </div>
+  `);
+  try {
+    const doc = dom.window.document;
+    const side = doc.getElementById("side");
+    side.querySelector("textarea[hidden]").checkVisibility = () => false;
+    const input = side.querySelector("textarea:not([hidden])");
+    side.checkVisibility = () => false; // display:contents has no box.
+    input.checkVisibility = () => true;
+    const state = { threadId: codexThreadId };
+    const session = { evaluate: expression => dom.window.eval(expression) };
+    const poll = () => syncWindowThread(session, state);
+    assert.equal((await poll()).changed, true, "opening a side chat changes the window even if the main ID stays put");
+    assert.deepEqual(state, { threadId: codexThreadId, sideThreadIds: [sideId] });
+    const sideMarker = side.querySelector("[data-above-composer-conversation-id]");
+    sideMarker.getBoundingClientRect = () => ({ width: 50, height: 40 });
+    const copy = sideMarker.cloneNode();
+    side.append(copy);
+    assert.equal((await poll()).changed, false, "a duplicate or larger side marker cannot displace the main marker");
+    copy.remove();
+    const other = doc.querySelector('[data-tab-id="sidechat:other"]');
+    other.hidden = false;
+    await poll();
+    assert.deepEqual(state.sideThreadIds, [sideId, otherId]);
+    other.after(side);
+    assert.equal((await poll()).changed, false, "DOM reordering does not change the visible set");
+    other.hidden = true;
+    sideMarker.setAttribute("data-above-composer-conversation-id", "thread/" + otherId);
+    assert.equal((await poll()).changed, true);
+    assert.deepEqual(state.sideThreadIds, [otherId]);
+    input.checkVisibility = () => false;
+    assert.equal((await poll()).changed, true);
+    assert.deepEqual(state.sideThreadIds, []);
+    input.checkVisibility = () => true;
+    sideMarker.setAttribute("data-above-composer-conversation-id", codexThreadId);
+    assert.equal((await poll()).changed, false, "a duplicate of the main thread is not a new session");
+    sideMarker.setAttribute("data-above-composer-conversation-id", sideId);
+    doc.querySelector("[data-app-shell-main-pane]").remove();
+    await poll();
+    assert.deepEqual(state, { threadId: null, sideThreadIds: [sideId] }, "a side chat cannot become the main task during navigation");
+    side.remove();
+    assert.equal((await poll()).changed, true);
+    assert.deepEqual(state.sideThreadIds, []);
+  } finally {
+    dom.window.close();
+  }
+}
+
+{
   const dom = createDom(`<div data-conversation-id="CHATGPT: ${chatGptThreadId}"></div>`);
   try {
     assert.deepEqual(selectCurrentCodexThread(dom.window.document), {
