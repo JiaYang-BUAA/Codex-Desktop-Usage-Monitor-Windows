@@ -7,6 +7,7 @@
   ]);
   const EDITABLE_SELECTOR = 'textarea, [contenteditable="true"]';
   const CONTROL_SELECTOR = 'button, [role="button"]';
+  const MIN_BAR_WIDTH = 72;
   const APPROVAL_PATTERN = /(?:替我审批|请求批准|完全访问(?:权限)?|自定义(?:\s*\(config\.toml\))?|approve|approval|full access|custom\s*\(config\.toml\))/i;
 
   const box = (node) => {
@@ -166,8 +167,11 @@
     if (reservations.has(hostId) && reservations.get(hostId).node !== composer) clearPlacement(hostId);
     let composerBox = box(composer);
     if (!composerBox) return { ok: false, reason: "composer-box-unavailable" };
-    const controls = [...composer.querySelectorAll(CONTROL_SELECTOR)]
-      .filter((node) => isVisible(node) && !node.closest(`#${hostId}`));
+    // The context ring is a standalone image next to the model picker. Its
+    // space is occupied even though it isn't exposed as a button.
+    const controls = [...composer.querySelectorAll(CONTROL_SELECTOR + ', [role="img"][aria-label][data-state]')]
+      .filter(node => isVisible(node) && !node.closest(`#${hostId}`)
+        && (node.matches(CONTROL_SELECTOR) || !node.closest(CONTROL_SELECTOR)));
     const approval = controls.find(isApprovalControl) || null;
     const controlBoxes = controls.map((node) => ({ node, rect: box(node) })).filter((item) => item.rect);
     const bottomCenter = controlBoxes.reduce((maximum, item) => Math.max(maximum, item.rect.y + item.rect.height / 2), -Infinity);
@@ -180,18 +184,17 @@
       return !widest || gap > widest.width ? { left, right, width: gap } : widest;
     }, null);
     let anchor = approval || widestGap?.left.node || bottomRow[0]?.node || null;
-    let anchorBox = box(anchor);
+    const anchorBox = box(anchor);
     let rowCenter = anchorBox ? anchorBox.y + anchorBox.height / 2 : composerBox.bottom - 22;
-    const controlsToRight = controls
-      .map((node) => ({ node, rect: box(node) }))
+    const controlsToRight = controlBoxes
       .filter(({ node, rect }) => rect && node !== anchor && rect.x >= (anchorBox?.right ?? composerBox.x)
         && Math.abs(rect.y + rect.height / 2 - rowCenter) <= 14);
-    let placementX = (anchorBox?.right ?? composerBox.x + 12) + 8;
+    let leftBoundary = anchorBox?.right ?? composerBox.x + 12;
     let rightBoundary = approval || !widestGap
       ? controlsToRight.reduce((minimum, value) => Math.min(minimum, value.rect.x), composerBox.right)
       : widestGap.right.rect.x;
     let shiftedRight = false;
-    if (approval && rightBoundary - placementX - 8 < 104) {
+    if (approval && rightBoundary - leftBoundary - 16 < 104) {
       // Goal/plan chips can occupy the gap immediately after permissions.
       // Keep the same toolbar row and move beyond intervening controls instead
       // of hiding while a usable gap still exists to the right.
@@ -203,23 +206,26 @@
         const boundary = row.slice(index + 1).reduce((minimum, item) => Math.min(minimum, item.rect.x), composerBox.right);
         if (boundary - left.rect.right - 16 < 104) continue;
         anchor = left.node;
-        anchorBox = left.rect;
-        placementX = left.rect.right + 8;
+        leftBoundary = left.rect.right;
         rightBoundary = boundary;
         shiftedRight = true;
         break;
       }
     }
-    let available = Math.max(0, Math.floor(rightBoundary - placementX - 8));
+    // Share the same inline layout in main and side chats. Reclaim a little
+    // space from both margins in narrow panes without touching the controls.
+    const tight = rightBoundary - leftBoundary - 16 < 180;
+    const margin = tight ? 3 : 8;
+    let placementX = leftBoundary + margin;
+    let available = Math.max(0, Math.floor(rightBoundary - placementX - margin));
     const hostHeight = box(host)?.height || 28;
     // Question cards put an editable in the same row as the toolbar buttons.
     // That apparent button gap is input space, not a safe monitor location.
-    const inlineInput = [...composer.querySelectorAll(EDITABLE_SELECTOR)].map(box)
-      .some((rect) => rect && rect.width > 0 && rect.height > 0
+    const inlineInputs = [...composer.querySelectorAll(EDITABLE_SELECTOR)].map(box)
+      .filter((rect) => rect && rect.width > 0 && rect.height > 0
         && rect.y < rowCenter + hostHeight / 2 && rect.bottom > rowCenter - hostHeight / 2
         && rect.x < rightBoundary && rect.right > placementX);
-    const reserveRow = inlineInput || (host.dataset.sideChat === "true" && available < 104);
-    if (reserveRow) {
+    if (inlineInputs.length) {
       let reservedComposer = reservations.get(hostId);
       if (!reservedComposer) {
         reservedComposer = { node: composer,
@@ -228,7 +234,9 @@
           base: Number.parseFloat(getComputedStyle(composer).paddingBottom) || 0 };
         reservations.set(hostId, reservedComposer);
       }
-      composer.style.setProperty("padding-bottom", `${reservedComposer.base + hostHeight + 8}px`, "important");
+      // A multi-line question field can extend below the toolbar buttons.
+      const extra = Math.max(0, ...inlineInputs.map(rect => rect.bottom - rowCenter - hostHeight / 2));
+      composer.style.setProperty("padding-bottom", `${reservedComposer.base + hostHeight + 8 + extra}px`, "important");
       composerBox = box(composer);
       // Clear the rounded corners of the reserved row without hiding a narrow bar.
       const inset = Math.max(12, Math.min(28, (composerBox.width - 104) / 2));
@@ -346,13 +354,14 @@
       ? Math.min(-16, rightEdgeShift)
       : Math.min(desiredLeftExtension, rightEdgeShift) - 16);
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
-    host.dataset.anchor = reserveRow ? "reserved-composer-row"
+    host.dataset.anchor = inlineInputs.length ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
     host.dataset.compact = String(available < 210);
-    host.hidden = available < 104;
+    host.dataset.tight = String(tight && !inlineInputs.length);
+    host.hidden = available < MIN_BAR_WIDTH;
     return {
-      ok: available >= 104,
-      reason: available >= 104 ? null : "insufficient-composer-width",
+      ok: !host.hidden,
+      reason: host.hidden ? "insufficient-composer-width" : null,
       anchor: host.dataset.anchor,
       availableWidth: available,
       controlCount: controls.length,

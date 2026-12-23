@@ -124,6 +124,7 @@
   const validStatus = (value) => ["loading", "ready", "stale", "unavailable", "error", "rate-limited"].includes(value) ? value : "unavailable";
   const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const cachePercent = value => Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+  const speedRate = value => Number.isFinite(value) && value > 0 ? value : null;
   const normalizeMetric = (item) => {
     if (!item || typeof item !== "object" || typeof item.id !== "string") return null;
     const id = item.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
@@ -144,13 +145,13 @@
       mainTokens: tokenCount(item.mainTokens),
       subagentTokens: tokenCount(item.subagentTokens),
       previousSpeed: item.previousSpeed,
+      retained: item.retained === true,
       previousCombinedSpeed: item.previousCombinedSpeed,
       previousSubagentSpeed: item.previousSubagentSpeed,
       speedBreakdown: id === "turnOutputSpeed" && item.speedBreakdown ? {
-        durationMs: tokenCount(item.speedBreakdown.durationMs),
-        subagentDurationMs: tokenCount(item.speedBreakdown.subagentDurationMs),
-        subagentOutputTokens: tokenCount(item.speedBreakdown.subagentOutputTokens),
-        combinedOutputTokens: tokenCount(item.speedBreakdown.combinedOutputTokens),
+        combinedRate: speedRate(item.speedBreakdown.combinedRate),
+        subagentRate: speedRate(item.speedBreakdown.subagentRate),
+        combinedActive: item.speedBreakdown.combinedActive === true,
         agentCount: tokenCount(item.speedBreakdown.agentCount),
         peakConcurrency: tokenCount(item.speedBreakdown.peakConcurrency),
         incomplete: item.speedBreakdown.incomplete === true,
@@ -743,6 +744,14 @@
     :host([data-density="packed"]) .usage-summary-item + .usage-summary-item::before { left: 2px; height: 12px; }
     :host([data-density="packed"]) .usage-summary-item:nth-child(2) { padding-left: 0; }
     :host([data-density="packed"]) .usage-summary-item:nth-child(2)::before { display: none; }
+    :host([data-tight="true"]) .usage-summary { padding-inline: 3px; overflow-x: auto; scrollbar-width: none; }
+    :host([data-tight="true"]) .usage-summary-items {
+      flex: none; max-width: none; width: max-content;
+      font-family: "Arial Narrow", "Segoe UI", sans-serif; font-weight: 600;
+      zoom: clamp(.6, var(--usage-fit, 1), 1);
+    }
+    :host([data-tight="true"]) .usage-summary-item + .usage-summary-item { padding-left: 5px; }
+    :host([data-tight="true"]) .usage-summary-item + .usage-summary-item::before { left: 2px; }
     [hidden] { display: none !important; }
     .usage-popover {
       box-sizing: border-box;
@@ -1211,15 +1220,32 @@
   const summaryDisplay = (metric, minimal, density) => minimal
     ? minimalSummaryDisplay(metric)
     : density === "normal" ? metric?.display : compactSummaryDisplay(metric);
+  const fitSummary = host => {
+    if (host.hidden || host.dataset.tight !== "true") return;
+    const items = host.shadowRoot.querySelector(".usage-summary-items");
+    const ring = host.shadowRoot.querySelector(".usage-refresh-ring");
+    // Measure the unscaled row only when its contents or its slot change.
+    // Keep the hit area and the popover at their normal size.
+    const available = host.style.getPropertyValue("--usage-max-width");
+    const key = [available, host.style.getPropertyValue("--usage-font-size"), host.dataset.density, ring.hidden, items.textContent].join("|");
+    if (items._fitKey === key) return;
+    const width = items.offsetWidth;
+    if (width) {
+      const ringWidth = ring.hidden ? 0 : ring.offsetWidth + parseFloat(getComputedStyle(ring).marginRight);
+      const room = parseFloat(available) - 8 - ringWidth;
+      items._fitKey = key;
+      items.style.setProperty("--usage-fit", String(room / width));
+    }
+  };
   const timedSessionIds = new Set(["executionTime", "firstTokenLatency", "turnOutputSpeed", "lastOutputSpeed"]);
   const sinceSample = (metric, now) => metric.running && metric.sampledAt ? Math.max(0, now - Date.parse(metric.sampledAt)) : 0;
   const turnSpeeds = (metric, value) => {
     const main = value.replace(/\s*tok\/s$/, "");
     const parts = metric.speedBreakdown;
     if (!parts) return { combined: main, main, agents: main === "--" ? "--" : "—" };
-    const rate = (tokens, ms) => ms > 0 && tokens != null ? (tokens * 1000 / ms).toFixed(1) : "--";
-    return { combined: rate(parts.combinedOutputTokens, parts.durationMs), main,
-      agents: rate(parts.subagentOutputTokens, parts.subagentDurationMs) };
+    // Idle readings stay visible but must not be added to active agents.
+    return { combined: parts.combinedRate?.toFixed(1) ?? "--", main,
+      agents: parts.subagentRate?.toFixed(1) ?? "--" };
   };
   const timedSessionValue = (metric, t, now = Date.now()) => {
     // Only execution time and first-token wait advance between samples.
@@ -1258,11 +1284,12 @@
     const prior = id === "combinedTurnOutputSpeed" ? metric.previousCombinedSpeed
       : id === "subagentTurnOutputSpeed" ? metric.previousSubagentSpeed
       : id === "turnOutputSpeed" || id === "lastOutputSpeed" ? metric.previousSpeed : null;
-    const previous = metric.running && value === "--" && Number.isFinite(prior) && prior > 0;
+    const previous = (metric.running || metric.retained) && value === "--" && Number.isFinite(prior) && prior > 0;
     const speed = metric.id === "turnOutputSpeed" || metric.id === "lastOutputSpeed";
     const active = metric.running && (id === "subagentTurnOutputSpeed" ? metric.subagentActive
-      : !metric.waitingForTool || (id === "combinedTurnOutputSpeed" && metric.subagentActive));
-    const hint = previous ? t("previousSpeed") : t.metricHint(id, "session", metric, speeds);
+      : id === "combinedTurnOutputSpeed" && metric.speedBreakdown ? metric.speedBreakdown.combinedActive
+        : !metric.waitingForTool);
+    const hint = previous ? t(metric.retained ? "retainedSpeed" : "previousSpeed") : t.metricHint(id, "session", metric, speeds);
     return {
       value: previous ? speedText(prior.toFixed(1)) : value,
       previous,
@@ -1398,6 +1425,7 @@
       const progress = remainingMs === null ? 0 : Math.max(0, Math.min(1, 1 - remainingMs / (settings.refreshEvery30Seconds ? 30000 : REFRESH_INTERVAL_MS)));
       ring.style.setProperty("--usage-refresh-progress", `${Math.round(progress * 360)}deg`);
     }
+    fitSummary(host);
   };
 
   const configurationDraft = (sourceId) => {
@@ -2465,6 +2493,7 @@
       else if (wasReady) retryPlacement();
     }
     if (created || moved || host.dataset.rendered !== "true") render(host, view.usage);
+    else fitSummary(host);
     return host;
   };
 

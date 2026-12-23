@@ -1114,7 +1114,7 @@ try {
   assert.equal(officialText("longestStreakDays"), "32 days");
   assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
   assert.equal(agentInput("currentTaskTokens").getAttribute("aria-label"), "Current session tokens");
-  const speedBreakdown = { durationMs: 5000, subagentDurationMs: 2000, subagentOutputTokens: 90, combinedOutputTokens: 240,
+  const speedBreakdown = { combinedRate: 75, subagentRate: 45, combinedActive: true,
     agentCount: 2, peakConcurrency: 1, incomplete: false };
   Object.assign(agentView, { turnOutputSpeed: 30, speedBreakdown });
   updateAgents();
@@ -1122,10 +1122,11 @@ try {
   assert.deepEqual(scopeLabels(), ["Combined", "Main agent", "Subagents"]);
   assert.deepEqual(compareValues("lastTurnCacheHitRate"), ["48.2%", "35.2%", "74.6%"]);
   assert.equal(compareValues("currentTaskTokens")[0], "3.14M");
-  assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"]);
-  assert.match(agentRow("turnOutputSpeed").title, /combined.*48\.0/i);
-  assert.match(agentRow("combinedTurnOutputSpeed").title, /Overlapping intervals count once/);
-  assert.match(agentRow("subagentTurnOutputSpeed").title, /subagent generation time/);
+  assert.deepEqual(compareValues("turnOutputSpeed"), ["75.0", "30.0", "45.0"]);
+  assert.match(agentRow("turnOutputSpeed").title, /combined.*75\.0/i);
+  assert.match(agentRow("combinedTurnOutputSpeed").title, /currently generating output.*Faded readings are excluded/);
+  assert.match(agentRow("subagentTurnOutputSpeed").title, /subagents currently generating output/);
+  assert.match(agentRow("turnOutputSpeed").title, /less than 1 second.*usage but not speed/);
   assert.match(agentRow("turnOutputSpeed").title, /peak.*1/i);
   assert.equal(agentRow("currentTaskTokens").querySelector(".usage-detail-value").textContent, "3.14M");
   assert.match(agentRow("currentTaskTokens").title, /3,137,001 tokens\nMain chat · 2,614,206\nSubagents · 522,795/);
@@ -1207,6 +1208,10 @@ try {
     assert.ok(top >= 192 + 4, 'monitor must be below the editable and buttons');
     assert.ok(top + 28 <= questionComposer.getBoundingClientRect().bottom - 6);
   }
+  questionEditable.getBoundingClientRect = () =>
+    ({ x: 234, y: 158, width: 380, height: 40, right: 614, bottom: 198 });
+  window.__CODEX_USAGE_MONITOR_STATE__.ensure();
+  assert.ok(parseFloat(host.style.getPropertyValue('--usage-top')) >= 202, 'clear taller question inputs as well');
   window.__CODEX_USAGE_MONITOR_STATE__.cleanup();
   assert.equal(questionComposer.style.paddingBottom, '6px', 'cleanup restores native spacing');
   assert.equal(questionComposer.style.getPropertyPriority('padding-bottom'), 'important');
@@ -1715,15 +1720,18 @@ try {
     tick();
     assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "—"], "a long pause cannot dilute measured generation speed");
 
-    // The subagents generated for only two of the five active seconds.
+    // The backend adds only live agent rates, before rounding for display.
     const updateAgentSpeed = breakdown => monitor.updateUsage({ ...usage, sources: { ...usage.sources,
       session: toSessionUsageSource({ ...agentView, executionTimeRunning: true,
-        liveSpeed: { durationMs: 18000, outputTokens: 150 }, turnOutputSpeed: 30, speedBreakdown: breakdown }, clockNow),
+        liveSpeed: { durationMs: 18000, outputTokens: 150, subagentActive: true }, turnOutputSpeed: 30, speedBreakdown: breakdown }, clockNow),
     } });
     updateAgentSpeed(speedBreakdown);
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"]);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["75.0", "30.0", "45.0"]);
     assert.equal(compactSpeed("turnOutputSpeed"), "输出30.0tok/s");
-    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出48.0tok/s");
+    assert.equal(compactSpeed("combinedTurnOutputSpeed"), "综合输出75.0tok/s");
+    assert.match(speedSummary("combinedTurnOutputSpeed").title, /正在生成.*相加.*淡色读数不计入/);
+    assert.match(speedRow("subagentTurnOutputSpeed").title, /正在生成的子 Agent.*相加/);
+    assert.match(speedRow("turnOutputSpeed").title, /不足 1 秒.*跳过测速.*仍计入用量/);
     agentInput("subagentTurnOutputSpeed").click();
     host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').focus();
     const hoveredRate = speedSummary("combinedTurnOutputSpeed");
@@ -1731,27 +1739,27 @@ try {
     pointMetric(hoveredRate, "pointerover");
     clockNow += 45000;
     tick();
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "45.0"], "waiting for tools leaves all measured rates unchanged");
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["75.0", "30.0", "45.0"], "wall-clock ticks cannot change the measured speeds");
     assert.equal(hoveredRate.title, rateHint, "timer ticks leave the active tooltip intact");
     pointMetric(hoveredRate, "pointerout");
-    for (const [id, expected] of [["combinedTurnOutputSpeed", "48.0"], ["turnOutputSpeed", "30.0"], ["subagentTurnOutputSpeed", "45.0"]]) {
+    for (const [id, expected] of [["combinedTurnOutputSpeed", "75.0"], ["turnOutputSpeed", "30.0"], ["subagentTurnOutputSpeed", "45.0"]]) {
       assert.ok(compactSpeed(id).endsWith(expected + "tok/s"), id);
       assert.ok(speedSummary(id).title.includes(expected + " tok/s"), id);
     }
     for (const target of [speedDetail("turnOutputSpeed"), speedSummary("turnOutputSpeed")]) {
       assert.match(target.title, /主 Agent.*30\.0/);
       assert.match(target.title, /子 Agent.*45\.0/);
-      assert.match(target.title, /综合.*48\.0/);
+      assert.match(target.title, /综合.*75\.0/);
       assert.match(target.title, /参与.*2/);
       assert.match(target.title, /并发.*1/);
     }
-    updateAgentSpeed({ ...speedBreakdown, subagentDurationMs: null });
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["48.0", "30.0", "--"], "missing child duration cannot borrow the combined clock");
-    updateAgentSpeed({ ...speedBreakdown, durationMs: 0 });
-    assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "45.0"], "missing combined duration cannot borrow the child clock");
-    updateAgentSpeed({ ...speedBreakdown, incomplete: true, subagentOutputTokens: null, combinedOutputTokens: null });
+    updateAgentSpeed({ ...speedBreakdown, subagentRate: null, combinedRate: 30 });
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["30.0", "30.0", "--"], "an unsampled child adds no speed");
+    updateAgentSpeed({ ...speedBreakdown, combinedRate: 0 });
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "45.0"], "an invalid combined reading cannot borrow the child rate");
+    updateAgentSpeed({ ...speedBreakdown, incomplete: true, subagentRate: null, combinedRate: null });
     assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "30.0", "--"]);
-    assert.doesNotMatch(speedSummary("turnOutputSpeed").title, /45\.0|48\.0/);
+    assert.doesNotMatch(speedSummary("turnOutputSpeed").title, /45\.0|75\.0/);
     assert.ok(speedSummary("combinedTurnOutputSpeed").textContent.endsWith("--"));
     assert.ok(speedSummary("subagentTurnOutputSpeed").textContent.endsWith("--"));
     assert.equal(host.shadowRoot.activeElement, host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'));
@@ -1761,14 +1769,14 @@ try {
       /\[data-previous-speed\]\s*\{\s*color:\s*color-mix\(in srgb, currentColor 40%, transparent\)/,
       "previous speeds inherit the composer's text transparency");
     agentInput("lastOutputSpeed").click();
-    const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "48.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "45.0" };
+    const previousRates = { lastOutputSpeed: "31.2", combinedTurnOutputSpeed: "75.0", turnOutputSpeed: "30.0", subagentTurnOutputSpeed: "45.0" };
     const withPreviousRates = () => {
       const snapshot = liveUsage(5000);
       const metrics = Object.fromEntries(snapshot.sources.session.metrics.map(item => [item.id, item]));
       metrics.lastOutputSpeed.previousSpeed = 31.24;
       Object.assign(metrics.turnOutputSpeed, {
-        previousSpeed: 30, previousCombinedSpeed: 48, previousSubagentSpeed: 45,
-        speedBreakdown: { ...speedBreakdown, incomplete: true, combinedOutputTokens: null, subagentOutputTokens: null },
+        previousSpeed: 30, previousCombinedSpeed: 75, previousSubagentSpeed: 45,
+        speedBreakdown: { ...speedBreakdown, incomplete: true, combinedRate: null, subagentRate: null, combinedActive: false },
       });
       return { snapshot, metrics };
     };
@@ -1785,9 +1793,9 @@ try {
         assert.ok(!node.title.includes(tone), "non-speed readings keep their own hints");
       }
     };
-    const checkRates = (live = []) => {
+    const checkRates = (live = [], expected = previousRates) => {
       checkSpeedHints();
-      for (const [id, rate] of Object.entries(previousRates)) {
+      for (const [id, rate] of Object.entries(expected)) {
         const previous = !live.includes(id);
         assert.equal(speedDetail(id).textContent, id === "lastOutputSpeed" ? rate + " tok/s" : rate, id);
         assert.ok(compactSpeed(id).endsWith(rate + "tok/s"), id);
@@ -1811,20 +1819,25 @@ try {
     assert.equal(speedDetail("firstTokenLatency").textContent, "…7.5s");
     const firstSample = withPreviousRates();
     Object.assign(firstSample.metrics.turnOutputSpeed, { value: "30.0 tok/s", outputTokens: 150 });
+    Object.assign(firstSample.metrics.turnOutputSpeed.speedBreakdown, { combinedRate: 30, combinedActive: true });
     monitor.updateUsage(firstSample.snapshot);
-    checkRates(["turnOutputSpeed"]);
+    checkRates(["turnOutputSpeed", "combinedTurnOutputSpeed"], { ...previousRates, combinedTurnOutputSpeed: "30.0" });
     firstSample.metrics.lastOutputSpeed.value = "31.2 tok/s";
+    firstSample.metrics.turnOutputSpeed.subagentActive = true;
     firstSample.metrics.turnOutputSpeed.speedBreakdown = speedBreakdown;
     monitor.updateUsage(firstSample.snapshot);
     checkRates(Object.keys(previousRates));
-    const checkIdle = (waiting, child, running, idle) => {
+    const checkIdle = (waiting, child, running, combinedRate, idle) => {
       for (const metric of [firstSample.metrics.lastOutputSpeed, firstSample.metrics.turnOutputSpeed]) {
         Object.assign(metric, { waitingForTool: waiting, subagentActive: child, running });
       }
+      firstSample.metrics.turnOutputSpeed.speedBreakdown = {
+        ...speedBreakdown, combinedRate, combinedActive: running && (!waiting || child),
+      };
       monitor.updateUsage(firstSample.snapshot);
       tick();
       checkSpeedHints();
-      for (const [id, rate] of Object.entries(previousRates)) {
+      for (const [id, rate] of Object.entries({ ...previousRates, combinedTurnOutputSpeed: combinedRate.toFixed(1) })) {
         for (const node of [speedDetail(id), speedSummary(id)]) {
           assert.equal(node.hasAttribute("data-idle-speed"), idle.includes(id), id);
           assert.equal(node.hasAttribute("data-previous-speed"), false, id);
@@ -1833,12 +1846,23 @@ try {
       }
       assert.equal(speedDetail("firstTokenLatency").hasAttribute("data-idle-speed"), false);
     };
-    checkIdle(true, false, true, Object.keys(previousRates));
-    checkIdle(true, true, true, ["turnOutputSpeed", "lastOutputSpeed"]);
-    checkIdle(false, false, true, ["subagentTurnOutputSpeed"]);
-    checkIdle(false, true, true, []);
-    checkIdle(false, false, false, Object.keys(previousRates));
-    checkIdle(false, true, true, []);
+    checkIdle(true, false, true, 75, Object.keys(previousRates));
+    checkIdle(true, true, true, 45, ["turnOutputSpeed", "lastOutputSpeed"]);
+    checkIdle(false, false, true, 30, ["subagentTurnOutputSpeed"]);
+    checkIdle(false, true, true, 75, []);
+    checkIdle(false, false, false, 75, Object.keys(previousRates));
+    checkIdle(false, true, true, 75, []);
+    const measured = firstSample.metrics.turnOutputSpeed;
+    measured.value = "72.2 tok/s";
+    for (const [subagentActive, combinedRate] of [[false, 72.24], [true, 157.74]]) {
+      measured.subagentActive = subagentActive;
+      measured.speedBreakdown = { ...speedBreakdown, combinedRate, subagentRate: 85.5 };
+      monitor.updateUsage(firstSample.snapshot);
+      assert.deepEqual(compareValues("turnOutputSpeed"), [combinedRate.toFixed(1), "72.2", "85.5"]);
+      assert.ok(compactSpeed("combinedTurnOutputSpeed").endsWith(combinedRate.toFixed(1) + "tok/s"));
+      assert.equal(speedDetail("subagentTurnOutputSpeed").hasAttribute("data-idle-speed"), !subagentActive);
+    }
+    measured.value = "30.0 tok/s";
     host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
     checkSpeedHints(true);
     host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
@@ -1852,6 +1876,13 @@ try {
     assert.deepEqual(compareValues("turnOutputSpeed"), ["--", "--", "--"]);
     assert.equal(speedDetail("lastOutputSpeed").textContent, "--");
     assert.equal(host.shadowRoot.querySelector("[data-previous-speed]"), null);
+    Object.assign(stopped.metrics.turnOutputSpeed, { retained: true, speedBreakdown: null, previousSubagentSpeed: undefined });
+    monitor.updateUsage(stopped.snapshot);
+    assert.deepEqual(compareValues("turnOutputSpeed"), ["75.0", "30.0", "--"]);
+    assert.ok(speedSummary("combinedTurnOutputSpeed").hasAttribute("data-previous-speed"));
+    assert.match(speedSummary("combinedTurnOutputSpeed").title, /不足 1 秒/);
+    stopped.metrics.turnOutputSpeed.retained = false;
+    monitor.updateUsage(stopped.snapshot);
     agentInput("lastOutputSpeed").click();
     agentInput("combinedTurnOutputSpeed").click();
     agentInput("subagentTurnOutputSpeed").click();
@@ -2290,6 +2321,54 @@ try {
     assert.equal(sideHost(), side);
     assert.equal(total(side), "6万");
     assert.equal(total(main), "3822万");
+    // In a 419px side pane the gear and model controls leave 114px.
+    // The 98px left after margins used to push the monitor onto its own row.
+    const buttons = [...sideComposer.querySelectorAll("button")];
+    const gear = buttons[1], model = buttons[2];
+    const originalLabel = gear.textContent;
+    const origin = sideComposer.getBoundingClientRect().x;
+    gear.textContent = "权限";
+    const narrow = (node, offset, width) => {
+      const box = node.getBoundingClientRect(), x = origin + offset;
+      node.getBoundingClientRect = () => ({ ...box, x, width, right: x + width });
+    };
+    narrow(sideComposer, 0, 419);
+    narrow(sideComposer.querySelector("[contenteditable]"), 12, 395);
+    [[8, 28], [36, 28], [178, 161], [347, 28], [383, 28]].forEach(([x, w], i) => narrow(buttons[i], x, w));
+    monitor.ensure();
+    assert.notEqual(side.dataset.anchor, "reserved-composer-row", "a narrow side chat stays on the toolbar");
+    for (const [host, composer] of [[main, mainComposer], [side, sideComposer]]) {
+      assert.equal(host.hidden, false);
+      assert.equal(composer.style.paddingBottom, "");
+      const button = composer.querySelector("button").getBoundingClientRect();
+      const top = Number.parseFloat(host.style.getPropertyValue("--usage-top"));
+      assert.ok(Math.abs(top - button.y) <= 2, "the monitor aligns with the toolbar buttons");
+    }
+    const left = Number.parseFloat(side.style.getPropertyValue("--usage-left"));
+    const width = Number.parseFloat(side.style.getPropertyValue("--usage-max-width"));
+    assert.ok(width > 0 && left >= gear.getBoundingClientRect().right && left + width <= model.getBoundingClientRect().x);
+    const ring = document.createElement("span");
+    ring.setAttribute("role", "img");
+    ring.setAttribute("aria-label", "Context");
+    ring.dataset.state = "closed";
+    ring.getBoundingClientRect = () => {
+      const r = model.getBoundingClientRect();
+      return { ...r, x: r.x - 20, right: r.x - 4, width: 16, y: r.y + 6, height: 16, bottom: r.bottom - 6 };
+    };
+    model.before(ring);
+    monitor.ensure();
+    assert.equal(side.hidden, false);
+    assert.equal(side.dataset.anchor, "control-gap");
+    assert.equal(sideComposer.style.paddingBottom, "");
+    assert.ok(parseFloat(side.style.getPropertyValue("--usage-left")) +
+      parseFloat(side.style.getPropertyValue("--usage-max-width")) <= ring.getBoundingClientRect().x);
+    ring.remove();
+    for (const node of [sideComposer, sideComposer.querySelector("[contenteditable]"), ...buttons]) delete node.getBoundingClientRect;
+    gear.textContent = originalLabel;
+    monitor.ensure();
+    assert.equal(side.style.getPropertyValue("--usage-left"), "1034px");
+    assert.equal(side.dataset.anchor, "approval");
+    assert.equal(sideComposer.style.paddingBottom, "");
     const next = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f6";
     marker.dataset.aboveComposerConversationId = otherThreadId + "f";
     await Promise.resolve();

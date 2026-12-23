@@ -1748,7 +1748,7 @@ try {
   };
   await verify(1, (id, end, total) => [
     answer(id, end - 5, 130), usage(end - 2, total, 50, 0), done(id, end, 5000, 4820),
-  ], ["--", "4.8s", "384.6 tok/s"]);
+  ], ["--", "4.8s", "--"]);
   await verify(2, (id, end, total) => [
     answer(id, end - 5, 2000, "commentary"), answer(id, end - 5, 2000, "final_answer", other),
     usage(end - 2, total, 50, 5), done(id, end, 5000, 6000),
@@ -1791,6 +1791,46 @@ try {
     timedReasoning(id, end - 4900, end - 4500), call(end - 3900, "custom_tool_call"),
     call(end - 300, "custom_tool_call_output"), usage(end - 20, total, 50, 15), done(id, end, 5000, 100),
   ], ["--", "0.1s", "50.0 tok/s"]);
+
+  // A late tool request can leave only 11 ms of timing for a 520-token batch.
+  // Its usage is real. Neither the tokens nor the interval may enter a rate.
+  const beforeBurst = tracker.getThreadView(thread).currentTaskTokens;
+  const at = base + 400_000, burst = uuidAt(at, 530);
+  append(file, taskStarted(at, burst),
+    answer(burst, at + 14110, 2, "commentary", thread, 54),
+    call(at + 14119, "custom_tool_call", "burst"),
+    response(at + 14121, burst, "burst", 520, 0));
+  const short = await tracker.refresh();
+  assert.equal(short.currentTaskTokens, beforeBurst + 2000);
+  assert.equal(short.turnOutputSpeed, null);
+  assert.deepEqual(previous(short), [undefined, 50, 50, undefined]);
+  append(file, call(at + 17976, "custom_tool_call_output", "burst"), usage(at + 17978, 74000, 520, 0),
+    timedReasoning(burst, at + 20726, at + 27708), call(at + 37020, "custom_tool_call", "normal"),
+    response(at + 37320, burst, "normal", 809, 203));
+  const measured = await tracker.refresh();
+  assert.equal(measured.turnOutputSpeed, 809_000 / 16_294);
+  assert.equal(metrics(measured)[2].outputTokens, 809);
+  assert.equal(metrics(measured)[2].waitingForTool, true);
+  append(file, call(at + 46349, "custom_tool_call_output", "normal"), usage(at + 46350, 76000, 809, 203),
+    done(burst, at + 46500, 46500, 14108));
+  const ended = await tracker.refresh();
+  assert.equal(ended.turnOutputSpeed, measured.turnOutputSpeed);
+  assert.equal(ended.currentTaskTokens, beforeBurst + 4000);
+  assert.equal(ended.lastTurnTokens, 4000);
+  // A one-second batch qualifies even across gaps. Overlap must not inflate a
+  // pair of 600 ms items spanning only 999 ms into a complete second.
+  await verify(22, (id, end, total) => [
+    timedReasoning(id, end - 2000, end - 1400), answer(id, end - 1001, 600),
+    usage(end - 2, total, 50, 0), done(id, end, 5000, 3000),
+  ], ["--", "3.0s", "--"]);
+  const retainedAfterShort = metrics(tracker.getThreadView(thread))[2];
+  assert.equal(retainedAfterShort.retained, true);
+  assert.equal(retainedAfterShort.previousCombinedSpeed, measured.turnOutputSpeed);
+  assert.equal(retainedAfterShort.value, "--", "a held speed is never a new measurement");
+  await verify(23, (id, end, total) => [
+    timedReasoning(id, end - 4200, end - 3800), answer(id, end - 1001, 600),
+    usage(end - 2, total, 50, 0), done(id, end, 5000, 800),
+  ], ["--", "0.8s", "50.0 tok/s"]);
 } finally {
   rmSync(speedRoot, { recursive: true, force: true });
 }
@@ -2221,32 +2261,32 @@ try {
   const t = start + 20000;
   const first = uuidAt(t, 20), second = uuidAt(t + 10000, 21);
   const beta = uuidAt(t + 100, 22), delta = uuidAt(t + 300, 23);
-  append(root, taskStarted(t, first), timedReasoning(first, t + 100, t + 500),
-    tokenCountWithCache(t + 500, 2_614_306, 100, 2080, 540, 80, 40, 20),
+  append(root, taskStarted(t, first), timedReasoning(first, t + 100, t + 2100),
+    tokenCountWithCache(t + 2100, 2_614_306, 100, 2080, 540, 80, 40, 20),
     taskComplete(t + 5000, first, null, 5000));
   append(child, tag(turnContext(t + 100, uuidAt(t + 100, 24)), { root_turn_id: first }),
-    timedReasoning(uuidAt(t + 100, 24), t + 200, t + 600),
-    tokenCountWithCache(t + 600, 522_753, 11, 310, 110, 10, 10, 1), tokenCount(t + 6000, 522_755, 2));
+    timedReasoning(uuidAt(t + 100, 24), t + 200, t + 1200),
+    tokenCountWithCache(t + 1200, 522_753, 11, 310, 110, 10, 10, 1), tokenCount(t + 6000, 522_755, 2));
   append(sibling, tag(taskStarted(t + 100, beta), { turn_attribution: { parent_turn_id: first } }),
-    timedReasoning(beta, t + 300, t + 700),
-    tokenCountWithCache(t + 700, 33, 12, 15, 1, 5, 1, 7));
+    timedReasoning(beta, t + 300, t + 1300),
+    tokenCountWithCache(t + 1300, 33, 12, 15, 1, 5, 1, 7));
   append(nested, tag(taskStarted(t + 200, uuidAt(t + 200, 25)), { turn_attribution: { parent_turn_id: beta } }),
-    timedReasoning(uuidAt(t + 200, 25), t + 400, t + 800),
-    tokenCountWithCache(t + 800, 45, 13, 30, 6, 10, 0, 3), tokenCountWithCache(t + 801, 45, 13, 30, 6, 10, 0, 3));
-  append(pending, taskStarted(t + 300, delta), timedReasoning(delta, t + 500, t + 900),
-    tokenCountWithCache(t + 900, 31, 14, 11, 0, 2, 0, 12),
-    tag(taskComplete(t + 1000, delta), { root_turn_id: first }));
+    timedReasoning(uuidAt(t + 200, 25), t + 400, t + 1400),
+    tokenCountWithCache(t + 1400, 45, 13, 30, 6, 10, 0, 3), tokenCountWithCache(t + 1401, 45, 13, 30, 6, 10, 0, 3));
+  append(pending, taskStarted(t + 300, delta), timedReasoning(delta, t + 500, t + 1500),
+    tokenCountWithCache(t + 1500, 31, 14, 11, 0, 2, 0, 12),
+    tag(taskComplete(t + 1600, delta), { root_turn_id: first }));
   append(replay, tag(taskStarted(t + 400, uuidAt(t + 400, 26)), { root_turn_id: first }),
-    timedReasoning(uuidAt(t + 400, 26), t + 700, t + 1100),
-    tokenCountWithCache(t + 1100, 27, 15, 3, 0, 3, 0, 12));
+    timedReasoning(uuidAt(t + 400, 26), t + 700, t + 1700),
+    tokenCountWithCache(t + 1700, 27, 15, 3, 0, 3, 0, 12));
   const answered = await tracker.refresh();
   assert.equal(answered.lastTurnTokens, 100);
   assert.equal(answered.lastTurnCacheHitRate, 50);
-  assert.equal(answered.turnOutputSpeed, 50, "parent generated 20 tokens in 400 ms despite the five-second task");
+  assert.equal(answered.turnOutputSpeed, 10, "parent generated 20 tokens in two seconds despite the five-second task");
   assert.deepEqual(metrics(answered).turnOutputSpeed.speedBreakdown, {
-    durationMs: 1000, subagentDurationMs: 900, subagentOutputTokens: 35, combinedOutputTokens: 55,
+    combinedRate: 10, subagentRate: 12, combinedActive: false,
     agentCount: 5, peakConcurrency: null, incomplete: true,
-  }, "incomplete timings do not discard deduplicated output or include late samples");
+  }, "a cold read restores the last measured main and child speeds without adding completed agents");
   const answerCache = metrics(answered).lastTurnCacheHitRate;
   assert.equal(answerCache.value, "50%");
   assert.ok(Math.abs(answerCache.cacheBreakdown.subagentRate - 100 * 11 / 30) < 1e-9);
@@ -2258,39 +2298,45 @@ try {
 
   append(root, taskStarted(t + 10000, second));
   const prior = metrics(await tracker.refresh()).turnOutputSpeed;
-  const previousRates = [50, 55, 35_000 / 900];
+  const previousRates = [10, 10, 12];
   assert.deepEqual([prior.previousSpeed, prior.previousCombinedSpeed, prior.previousSubagentSpeed], previousRates,
-    "reuse each completed generation interval union, excluding late events");
+    "restore the last valid readings while waiting for the next turn");
   append(child, tag(taskStarted(t + 10100, uuidAt(t + 10100, 27)), { turn_attribution: { root_turn_id: second } }));
   const pendingChild = metrics(await tracker.refresh()).turnOutputSpeed;
   assert.deepEqual([pendingChild.previousSpeed, pendingChild.previousCombinedSpeed, pendingChild.previousSubagentSpeed], previousRates);
-  append(root, timedReasoning(second, t + 10200, t + 10400), tokenCountWithCache(t + 10400, 2_614_356, 50, 2105, 540, 25, 0, 25));
+  append(root, timedReasoning(second, t + 10200, t + 11200), tokenCountWithCache(t + 11200, 2_614_356, 50, 2105, 540, 25, 0, 25));
   const mainOnly = metrics(await tracker.refresh()).turnOutputSpeed;
-  assert.deepEqual([mainOnly.previousSpeed, mainOnly.previousCombinedSpeed, mainOnly.previousSubagentSpeed], [undefined, undefined, 35_000 / 900]);
-  assert.equal(mainOnly.speedBreakdown.combinedOutputTokens, 25, "an unsampled agent cannot erase a measured main speed");
-  append(child, timedReasoning(uuidAt(t + 10100, 27), t + 10400, t + 10500),
-    tokenCountWithCache(t + 10500, 522_760, 5, 314, 110, 4, 0, 1));
+  assert.deepEqual([mainOnly.previousSpeed, mainOnly.previousCombinedSpeed, mainOnly.previousSubagentSpeed], [undefined, undefined, 12]);
+  assert.equal(mainOnly.speedBreakdown.combinedRate, 25, "an unsampled agent cannot erase a measured main speed");
+  assert.equal(mainOnly.subagentActive, false, "an unsampled agent has no speed to contribute");
+  append(child, timedReasoning(uuidAt(t + 10100, 27), t + 10400, t + 11400),
+    tokenCountWithCache(t + 11400, 522_760, 5, 314, 110, 4, 0, 1));
   const allReady = metrics(await tracker.refresh()).turnOutputSpeed;
-  assert.equal(allReady.speedBreakdown.combinedOutputTokens, 26);
+  assert.equal(allReady.speedBreakdown.combinedRate, 26);
+  assert.equal(allReady.speedBreakdown.subagentRate, 1);
   assert.equal(allReady.previousCombinedSpeed, undefined);
   assert.equal(allReady.previousSubagentSpeed, undefined);
   assert.equal(allReady.subagentActive, true);
-  const toolEvent = type => JSON.stringify({ type:"response_item", timestamp:new Date(t + 10501).toISOString(), payload:{type,call_id:"worker"} });
-  append(child, toolEvent("function_call"));
+  const toolEvent = (at, type, call_id) => JSON.stringify({ type: "response_item", timestamp: new Date(at).toISOString(), payload: { type, call_id } });
+  append(child, toolEvent(t + 11500, "function_call", "worker"));
   const toolWait = metrics(await tracker.refresh()).turnOutputSpeed;
   assert.equal(toolWait.subagentActive, false);
   assert.equal(toolWait.waitingForTool, false, "a child tool does not block the main agent");
-  append(child, toolEvent("function_call_output"));
-  assert.equal(metrics(await tracker.refresh()).turnOutputSpeed.subagentActive, true);
-  append(sibling, turnContext(t + 10200, uuidAt(t + 10200, 28)), tokenCountWithCache(t + 10600, 40, 7, 20, 6, 5, 5));
+  assert.equal(toolWait.speedBreakdown.combinedRate, 25, "the main agent alone sets the combined rate while the child waits");
+  assert.equal(toolWait.speedBreakdown.subagentRate, 1, "retain the child reading for display only");
+  append(child, toolEvent(t + 11600, "function_call_output", "worker"));
+  const activeAgain = metrics(await tracker.refresh()).turnOutputSpeed;
+  assert.equal(activeAgain.subagentActive, true);
+  assert.equal(activeAgain.speedBreakdown.combinedRate, 26);
+  append(sibling, turnContext(t + 10200, uuidAt(t + 10200, 28)), tokenCountWithCache(t + 11700, 40, 7, 20, 6, 5, 5));
   const running = metrics(await tracker.refresh());
   assert.equal(running.turnOutputSpeed.previousCombinedSpeed, undefined, "later attribution gaps must not revive a previous reading");
   assert.equal(running.lastTurnTokens.value, "165", "new activity preserves the last completed answer");
   assert.deepEqual(running.lastTurnCacheHitRate, answerCache);
-  append(root, taskComplete(t + 11000, second, null, 1000));
+  append(root, taskComplete(t + 12000, second, null, 2000));
   const finished = await tracker.refresh();
-  assert.deepEqual(finished.speedBreakdown, { durationMs: null, subagentDurationMs: null, subagentOutputTokens: null,
-    combinedOutputTokens: null, agentCount: null, peakConcurrency: null, incomplete: true });
+  assert.deepEqual(finished.speedBreakdown, { combinedRate: null, subagentRate: null,
+    combinedActive: false, agentCount: null, peakConcurrency: null, incomplete: true });
   assert.equal(metrics(finished).lastTurnCacheHitRate.value, "0%");
   assert.deepEqual(metrics(finished).lastTurnCacheHitRate.cacheBreakdown, missingRates, "untagged overlap leaves attribution incomplete");
   const next = metrics(finished).lastTurnTokens;
@@ -2316,43 +2362,81 @@ try {
   const output = (at, total, tokens) => tokenCountWithCache(at, total, 10, 5, 0, 5, 0, tokens);
   append(root, taskStarted(liveAt, liveId));
   append(child, tag(taskStarted(liveAt + 100, a), { root_turn_id: liveId }),
-    timedReasoning(a, liveAt + 100, liveAt + 300), output(liveAt + 300, 522_770, 4));
+    timedReasoning(a, liveAt + 100, liveAt + 111), output(liveAt + 111, 522_770, 4));
+  const tooShort = metrics(await restored.refresh()).turnOutputSpeed;
+  assert.equal(tooShort.subagentActive, false, "an 11 ms child batch has no valid reading");
+  assert.equal(tooShort.speedBreakdown.combinedRate, null);
+  append(child, timedReasoning(a, liveAt + 200, liveAt + 1700), output(liveAt + 1700, 522_780, 4));
   append(sibling, tag(taskStarted(liveAt + 200, b), { root_turn_id: liveId }),
-    timedReasoning(b, liveAt + 200, liveAt + 400), output(liveAt + 400, 50, 5));
+    timedReasoning(b, liveAt + 200, liveAt + 1700), output(liveAt + 1700, 50, 5));
   const waiting = await restored.refresh();
   assert.equal(metrics(waiting).turnOutputSpeed.previousCombinedSpeed, undefined, "incomplete attribution cannot fall back to the main rate");
   assert.equal(metrics(waiting).turnOutputSpeed.previousSubagentSpeed, undefined);
-  assert.deepEqual(waiting.speedBreakdown, { durationMs: 300, subagentDurationMs: 300, subagentOutputTokens: 9,
-    combinedOutputTokens: 9, agentCount: 2, peakConcurrency: 2, incomplete: true });
+  assert.deepEqual(waiting.speedBreakdown, { combinedRate: 6, subagentRate: 6,
+    combinedActive: true, agentCount: 2, peakConcurrency: 2, incomplete: true });
   assert.equal(metrics(waiting).lastTurnTokens.value, "55+");
-  append(root, timedReasoning(liveId, liveAt + 450, liveAt + 500), output(liveAt + 500, 2_614_366, 5));
+  append(root, timedReasoning(liveId, liveAt + 1750, liveAt + 2750), output(liveAt + 2750, 2_614_366, 5));
   const liveView = await restored.refresh();
-  assert.equal(liveView.turnOutputSpeed, 100);
+  assert.equal(liveView.turnOutputSpeed, 5);
   assert.deepEqual(metrics(liveView).turnOutputSpeed.speedBreakdown, { ...waiting.speedBreakdown,
-    durationMs: 350, combinedOutputTokens: 14, incomplete: false });
-  append(child, taskComplete(liveAt + 1000, a));
-  append(sibling, taskComplete(liveAt + 1500, b));
-  append(root, taskComplete(liveAt + 2000, liveId, null, 1800));
-  assert.deepEqual((await restored.refresh()).speedBreakdown, liveView.speedBreakdown, "completion never adds idle time");
+    combinedRate: 11, incomplete: false });
+  const childA = 4 / 1.5, childB = 5 / 1.5;
+  const checkRates = async (combined, children, mainActive, subagentActive) => {
+    const speed = metrics(await restored.refresh()).turnOutputSpeed;
+    const parts = speed.speedBreakdown;
+    assert.equal(speed.waitingForTool, !mainActive);
+    assert.equal(speed.subagentActive, subagentActive);
+    assert.equal(parts.combinedActive, mainActive || subagentActive);
+    assert.ok(Math.abs(parts.combinedRate - combined) < 1e-9, "sum unrounded active rates, not rounded display strings");
+    assert.ok(Math.abs(parts.subagentRate - children) < 1e-9, "only generating children contribute to the subagent column");
+  };
+  append(child, toolEvent(liveAt + 2800, "function_call", "A"));
+  await checkRates(5 + childB, childB, true, true);
+  append(root, toolEvent(liveAt + 2900, "custom_tool_call", "main"));
+  await checkRates(childB, childB, false, true);
+  append(sibling, toolEvent(liveAt + 3000, "function_call", "B"));
+  await checkRates(childB, childB, false, false); // everyone waiting: hold the last active reading
+  append(child, toolEvent(liveAt + 3100, "function_call_output", "A"));
+  await checkRates(childA, childA, false, true);
+  append(sibling, toolEvent(liveAt + 3200, "function_call_output", "B"));
+  await checkRates(6, 6, false, true);
+  append(root, toolEvent(liveAt + 3300, "custom_tool_call_output", "main"));
+  await checkRates(11, 6, true, true);
+  append(child, taskComplete(liveAt + 3600, a));
+  await checkRates(5 + childB, childB, true, true);
+  append(sibling, taskComplete(liveAt + 3700, b));
+  await checkRates(5, childB, true, false);
+  append(root, taskComplete(liveAt + 4000, liveId, null, 4000));
+  assert.deepEqual((await restored.refresh()).speedBreakdown, { ...liveView.speedBreakdown,
+    combinedRate: 5, subagentRate: childB, combinedActive: false }, "completion preserves the last displayed values");
 
   // Two reused agents whose turns meet at one boundary run serially.
-  const at = liveAt + 3000, serial = uuidAt(at, 33);
-  append(root, taskStarted(at, serial), timedReasoning(serial, at, at + 50), output(at + 50, 2_614_376, 5));
+  const at = liveAt + 5000, serial = uuidAt(at, 33);
+  append(root, taskStarted(at, serial));
+  const retained = metrics(await restored.refresh()).turnOutputSpeed;
+  assert.deepEqual([retained.previousSpeed, retained.previousCombinedSpeed, retained.previousSubagentSpeed], [5, 5, childB]);
+  append(root, timedReasoning(serial, at, at + 1000), output(at + 1000, 2_614_376, 5));
   const solo = metrics(await restored.refresh()).turnOutputSpeed;
   assert.equal(solo.previousSubagentSpeed, undefined, "a sampled solo turn does not show an older subagent's speed");
   assert.equal(solo.previousCombinedSpeed, undefined);
-  for (const [id, offset, total, tokens] of [[child, 100, 522_780, 4], [sibling, 1100, 60, undefined]]) {
+  for (const [id, offset, total, tokens] of [[child, 1100, 522_790, 4], [sibling, 2300, 60, undefined]]) {
     const turn = uuidAt(at + offset, 34);
     append(id, tag(taskStarted(at + offset, turn), { root_turn_id: serial }));
     const late = metrics(await restored.refresh()).turnOutputSpeed;
     assert.equal(late.previousCombinedSpeed, undefined, "a late subagent cannot undo a live measurement");
     assert.equal(late.previousSubagentSpeed, undefined);
-    append(id, timedReasoning(turn, at + offset, at + offset + 100),
-      output(at + offset + 100, total, tokens), taskComplete(at + offset + 1000, turn));
+    append(id, timedReasoning(turn, at + offset, at + offset + 1000),
+      output(at + offset + 1000, total, tokens), taskComplete(at + offset + 1200, turn));
+    await checkRates(5, 4, true, false);
   }
-  append(root, taskComplete(at + 3000, serial, null, 3000));
-  assert.deepEqual((await restored.refresh()).speedBreakdown, { durationMs: 150, subagentDurationMs: 100, subagentOutputTokens: 4,
-    combinedOutputTokens: 9, agentCount: 2, peakConcurrency: 1, incomplete: true });
+  append(root, taskComplete(at + 4000, serial, null, 4000));
+  assert.deepEqual((await restored.refresh()).speedBreakdown, { combinedRate: 5, subagentRate: 4,
+    combinedActive: false, agentCount: 2, peakConcurrency: 1, incomplete: true });
+  const cold = new LocalCodexTokenTracker({ ...options, now: () => clock + 86400000 });
+  cold.setCurrentThreadId(root);
+  assert.deepEqual((await cold.refresh()).speedBreakdown, restored.view.speedBreakdown,
+    "a completed child with a later sample cannot replace the main rate after reopening");
+  await cold.stop();
   await restored.stop();
 } finally {
   rmSync(agentRoot, { recursive: true, force: true });

@@ -38,7 +38,7 @@ const TASK_STARTED_MARKER = Buffer.from('"task_started"', "utf8");
 const AGENT_MESSAGE_MARKER = Buffer.from('"AgentMessage"', "utf8");
 const REASONING_MARKER = Buffer.from('"Reasoning"', "utf8");
 // In very short replies a single buffered chunk and protocol tokens dominate the estimate.
-const MIN_ANSWER_SAMPLE_MS = 1000;
+const MIN_SPEED_SAMPLE_MS = 1000;
 const RESPONSE_ITEM_MARKER = Buffer.from('"response_item"', "utf8");
 const EXECUTION_ACTIVITY_WINDOW_MS = 5 * 60 * 1000;
 const TURN_ABORTED_MARKER = Buffer.from('"turn_aborted"', "utf8");
@@ -1049,7 +1049,7 @@ function peakAgentConcurrency(scope, turns) {
 // Match one response's tokens to its own generation intervals. The response
 // record can precede tool execution, while the snapshot can arrive much later.
 // Either closes the batch; neither timestamp is a start or an end of generation.
-function generationSamples(timing, records, snapshots) {
+function generationSamples(timing, records, snapshots, onShortBatch) {
   const samples = [];
   if (!timing?.length) return samples;
   let ranges = [], blocked = false, dispatched = false, timedReasoning = false;
@@ -1079,8 +1079,11 @@ function generationSamples(timing, records, snapshots) {
       // A legacy log can expose only the message interval, even when the
       // response also charged reasoning tokens. Do not time those as text.
       const tokens = e.outputTokens - (timedReasoning ? 0 : e.reasoningOutputTokens ?? 0);
+      // A buffered message and its tool call may be logged milliseconds apart.
+      // Reject the whole batch for speed only, before it can skew a later rate.
       if (!blocked && ranges.length && Number.isSafeInteger(tokens) && tokens > 0) {
-        samples.push({ ranges, tokens, timestamp: e.timestamp });
+        if (generationTime(ranges) >= MIN_SPEED_SAMPLE_MS) samples.push({ ranges, tokens, timestamp: e.timestamp });
+        else onShortBatch?.();
       }
       reset();
     }
@@ -1088,21 +1091,59 @@ function generationSamples(timing, records, snapshots) {
   return samples;
 }
 
-// Each column has its own clock. Parallel generation contributes all output
-// tokens but only one copy of each overlapping millisecond.
+// Only overlapping intervals belonging to the same Agent share a clock.
+function generationTime(ranges) {
+  let duration = 0, end = -Infinity;
+  for (const [a, b] of ranges.sort((x, y) => x[0] - y[0])) {
+    if (b > end) duration += b - Math.max(a, end);
+    end = Math.max(end, b);
+  }
+  return duration;
+}
+
 function outputRate(samples) {
-  let tokens = 0, duration = 0, end = -Infinity;
+  let tokens = 0;
   const ranges = [];
   for (const sample of samples) {
     tokens += sample.tokens;
     for (const range of sample.ranges) ranges.push(range);
   }
-  for (const [a, b] of ranges.sort((x, y) => x[0] - y[0])) {
-    if (b > end) duration += b - Math.max(a, end);
-    end = Math.max(end, b);
-  }
+  const duration = generationTime(ranges);
   if (!duration || !Number.isSafeInteger(tokens)) return { tokens: null, durationMs: null, rate: null };
   return { tokens, durationMs: duration, rate: tokens * 1000 / duration };
+}
+
+// A cold read has no screen history. Use the last known stop (including
+// entering a tool wait), not the order in which usage snapshots arrived.
+function generationReading(turn, samples, rate, active, cutoff) {
+  const at = samples.at(-1).ranges.at(-1)[1];
+  const stop = turn?.waitingSince ?? turn?.endAt;
+  return { at, rate, active, through: stop >= at && stop <= cutoff ? stop : at };
+}
+
+// A dimmed reading is for display only. Retain it across changes in tool
+// status until a new sample arrives or a measured Agent becomes active.
+function sumGenerating(readings, held) {
+  let sum = 0, latest = 0, at = -Infinity, through = -Infinity;
+  for (const reading of readings) {
+    if (reading.active) sum += reading.rate;
+    at = Math.max(at, reading.at);
+    if (reading.through > through) { through = reading.through; latest = 0; }
+    if (reading.through === through) latest += reading.rate;
+  }
+  if (!latest) return null;
+  return { at, active: sum > 0, rate: sum || (held?.at === at ? held.rate : latest) };
+}
+
+function turnRates(turn, readings, mainSamples, mainRate, mainActive) {
+  const subagents = sumGenerating(readings, turn?.lastRates?.subagents);
+  if (mainRate > 0 && mainSamples.length) {
+    readings.push(generationReading(turn, mainSamples, mainRate, mainActive, Infinity));
+  }
+  const combined = sumGenerating(readings, turn?.lastRates?.combined);
+  if (turn) turn.lastRates = { combined, subagents };
+  return { combinedRate: combined?.rate ?? null, subagentRate: subagents?.rate ?? null,
+    combinedActive: Boolean(combined?.active), subagentActive: Boolean(subagents?.active) };
 }
 
 function liveTurnSpeeds(active, sample, now) {
@@ -1130,7 +1171,7 @@ function completedTurnSpeeds(completion, messages, turn, samples) {
   const last = turn.lastUsage;
   // Older logs do not report content_token_count. Only a matching final
   // answer can safely use the non-reasoning part of a legacy snapshot.
-  const matched = sampleMs >= MIN_ANSWER_SAMPLE_MS && (durationMs === null || sampleMs <= durationMs)
+  const matched = sampleMs >= MIN_SPEED_SAMPLE_MS && (durationMs === null || sampleMs <= durationMs)
     && last && last.timestamp >= answer.timestamp && turn.previousUsageAt <= answer.start
     && Number.isSafeInteger(last.reasoningOutputTokens) && last.outputTokens > last.reasoningOutputTokens;
   return {
@@ -1463,30 +1504,37 @@ export class LocalCodexTokenTracker {
     const tokens = this.taskTokenView(threadId, active);
     const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     const mainSamples = (active ? tokens.live?.samples : tokens.completedSamples) || [];
-    const { cache, lastCache, lastAgentSamples, pendingAgentAt, subagentActive, ...agents } = this.agentUsage(threadId, active, now, mainSamples);
+    const { cache, lastCache, priorRates, pendingAgentAt, subagentActive, ...agents } =
+      this.agentUsage(threadId, active, now, mainSamples, speeds.turnOutputSpeed, tokens);
     if (active) {
       speeds.liveSpeed.waitingForTool = active.waitingForTool;
       speeds.liveSpeed.subagentActive = Boolean(subagentActive);
     }
     // Restore display-only readings from this thread's completed turn, even
     // after a window switch. Never use them in the running turn's counters.
-    const last = this.turnCacheStats.get(threadId)?.lastCompletion;
+    const stats = this.turnCacheStats.get(threadId);
+    const last = stats?.lastCompletion;
+    // A whole short reply can finish before it supplies a single reliable
+    // batch. Retain the last display separately from all measured values.
+    const held = tokens.shortOnly && !last?.failed && !agents.speedBreakdown && !agents.lastTurnSubagents.length
+      && !agents.lastTurnIncomplete ? stats?.heldRates : null;
+    if (!active && stats && !held) {
+      const combined = agents.speedBreakdown ? agents.speedBreakdown.combinedRate : tokens.turnOutputSpeed;
+      stats.heldRates = last && !last.failed && combined > 0
+        ? { previousSpeed: tokens.turnOutputSpeed, previousCombinedSpeed: combined } : null;
+    }
     if (active && last && !last.failed && last.turnId !== active.id && last.timestamp <= active.startAt) {
       const live = speeds.liveSpeed;
+      if (held && !mainSamples.length && !agents.speedBreakdown) Object.assign(live, held);
       if (speeds.lastOutputSpeed == null && tokens.lastOutputSpeed > 0) live.previousTextSpeed = tokens.lastOutputSpeed;
       if (!mainSamples.length && tokens.turnOutputSpeed > 0) live.previousSpeed = tokens.turnOutputSpeed;
       const parts = agents.speedBreakdown;
-      if (lastAgentSamples && (!parts || parts.agentCount != null)) {
-        if (!mainSamples.length && !parts?.combinedOutputTokens) {
-          const prior = outputRate([...(tokens.completedSamples || []), ...lastAgentSamples]);
-          if (prior.rate) live.previousCombinedSpeed = prior.rate;
-        }
+      if (priorRates && (!parts || parts.agentCount != null)) {
+        if (!mainSamples.length && !parts?.combinedRate && priorRates.combinedRate) live.previousCombinedSpeed = priorRates.combinedRate;
         // An agent started after this turn's first measurement must not
         // revive the previous turn's subagent reading.
         const waiting = !mainSamples.length || pendingAgentAt <= mainSamples[0].timestamp;
-        if (waiting && !parts?.subagentOutputTokens && lastAgentSamples.length) {
-          live.previousSubagentSpeed = outputRate(lastAgentSamples).rate;
-        }
+        if (waiting && !parts?.subagentRate && priorRates.subagentRate) live.previousSubagentSpeed = priorRates.subagentRate;
       }
     }
     return {
@@ -1500,6 +1548,7 @@ export class LocalCodexTokenTracker {
       lastOutputSpeed: speeds.lastOutputSpeed ?? null,
       firstTokenLatencyMs: speeds.firstTokenLatencyMs ?? null,
       turnOutputSpeed: speeds.turnOutputSpeed ?? null,
+      retainedRates: active ? null : held ?? null,
       liveSpeed: speeds.liveSpeed ?? null,
       currentStatus: SESSION_STATUS_VALUES.has(task?.currentStatus) ? task.currentStatus : null,
       ...execution,
@@ -1510,9 +1559,9 @@ export class LocalCodexTokenTracker {
     };
   }
 
-  agentUsage(threadId, active, now, mainSamples) {
+  agentUsage(threadId, active, now, mainSamples, mainRate, tokens) {
     const result = { subagents: [], lastTurnSubagents: [], lastTurnIncomplete: false,
-      cache: emptyCacheUsage(), lastCache: emptyCacheUsage(), lastAgentSamples: [], speedBreakdown: null };
+      cache: emptyCacheUsage(), lastCache: emptyCacheUsage(), priorRates: { combinedRate: tokens.turnOutputSpeed }, speedBreakdown: null };
     if (!threadId || !this.sessionDiscovery?.children.has(threadId)) return result;
     const last = this.turnCacheStats.get(threadId)?.lastCompletion;
     const turn = last && this.threadExecutions.get(threadId)?.get(last.turnId);
@@ -1520,7 +1569,7 @@ export class LocalCodexTokenTracker {
     const previous = last && { id: last.turnId, start, end: last.timestamp, linked: new Set([last.turnId]) };
     // Keep the previous answer's token/cache attribution while sampling the live turn.
     const speed = active ? { id: active.id, start: active.startAt, end: now, live: true, linked: new Set([active.id]) } : previous;
-    const intervals = [], childSamples = [];
+    const intervals = [], currentRates = [], previousRates = [];
     let agentCount = 0, missingTiming = false;
     // Parents precede descendants, so parent-only attribution also works for
     // a nested agent, or when the user opens a child in its own window.
@@ -1537,22 +1586,19 @@ export class LocalCodexTokenTracker {
         const inSpeed = active ? linkedAgentTurn(speed, turnId, childTurn, events) : inLast;
         if (!inLast && !inSpeed) continue;
         matched ||= inLast;
-        const samples = child?.samplesByTurn?.get(turnId) || [];
-        if (active && inLast) {
-          for (const sample of samples) if (sample.timestamp <= previous.end) result.lastAgentSamples.push(sample);
-        }
+        const samples = (child?.samplesByTurn?.get(turnId) || [])
+          .filter(sample => sample.timestamp <= (inSpeed ? speed.end : previous.end));
+        const rate = samples.length ? outputRate(samples).rate : null;
+        if (active && inLast && rate) previousRates.push(generationReading(childTurn, samples, rate, false, previous.end));
         if (inSpeed) {
           participating = true;
           intervals.push([id, childTurn]);
           if (!childTurn.ended) result.pendingAgentAt = Math.min(result.pendingAgentAt ?? Infinity,
             childTurn.startAt ?? childTurn.contextAt ?? Infinity);
-          if (active && !childTurn.ended && !childTurn.pendingTools?.size
-            && childTurn.activityAt <= now && now - childTurn.activityAt <= EXECUTION_ACTIVITY_WINDOW_MS) {
-            result.subagentActive = true;
-          }
-          const before = childSamples.length;
-          for (const sample of samples) if (sample.timestamp <= speed.end) childSamples.push(sample);
-          if (before === childSamples.length) missingTiming = true;
+          const generating = active && !childTurn.ended && !childTurn.pendingTools?.size
+            && childTurn.activityAt <= now && now - childTurn.activityAt <= EXECUTION_ACTIVITY_WINDOW_MS;
+          if (rate) currentRates.push(generationReading(childTurn, samples, rate, generating, speed.end));
+          else missingTiming = true;
         }
         let sampledLast = false;
         for (const event of events) {
@@ -1569,17 +1615,20 @@ export class LocalCodexTokenTracker {
     }
     if (previous?.unattributed) {
       result.lastTurnIncomplete = true;
-      result.lastAgentSamples = null;
+      result.priorRates = null;
+    } else if (active && previousRates.length) {
+      result.priorRates = turnRates(turn, previousRates, tokens.completedSamples || [], tokens.turnOutputSpeed, false);
     }
     if (result.lastTurnIncomplete) result.lastCache.incomplete = true;
     if (agentCount || speed?.unattributed) {
       const peakConcurrency = speed.unattributed ? null : peakAgentConcurrency(speed, intervals);
-      const children = outputRate(speed.unattributed ? [] : childSamples);
-      const combined = outputRate(speed.unattributed ? [] : [...mainSamples, ...childSamples]);
-      result.speedBreakdown = { durationMs: combined.durationMs, subagentDurationMs: children.durationMs,
-        subagentOutputTokens: children.tokens, combinedOutputTokens: combined.tokens,
+      const rates = speed.unattributed ? null : turnRates(this.threadExecutions.get(threadId)?.get(speed.id),
+        currentRates, mainSamples, mainRate, active && !active.waitingForTool);
+      result.subagentActive = rates?.subagentActive;
+      result.speedBreakdown = { combinedRate: rates?.combinedRate ?? null, subagentRate: rates?.subagentRate ?? null,
+        combinedActive: Boolean(rates?.combinedActive),
         agentCount: speed.unattributed ? null : agentCount, peakConcurrency,
-        incomplete: missingTiming || combined.rate == null || peakConcurrency == null || !mainSamples.length };
+        incomplete: missingTiming || !rates?.combinedRate || peakConcurrency == null || !mainSamples.length };
     }
     return result;
   }
@@ -1696,6 +1745,7 @@ export class LocalCodexTokenTracker {
     if (event.tool && !turn.ended) {
       if (event.tool === "call") (turn.pendingTools ??= new Set()).add(event.callId);
       else turn.pendingTools?.delete(event.callId);
+      turn.waitingSince = turn.pendingTools?.size ? turn.waitingSince ?? event.timestamp : null;
     }
     if (event.rootTurnId) turn.rootTurnId = event.rootTurnId;
     if (event.parentTurnId) turn.parentTurnId = event.parentTurnId;
@@ -1770,7 +1820,7 @@ export class LocalCodexTokenTracker {
         messages.firstAt = Math.min(messages.firstAt ?? event.start, event.start);
         if (event.final && (!messages.answer || event.timestamp >= messages.answer.timestamp)) messages.answer = event;
         const ms = event.timestamp - event.start;
-        if (event.content && ms >= MIN_ANSWER_SAMPLE_MS && (!messages.text || event.timestamp >= messages.text.timestamp)) {
+        if (event.content && ms >= MIN_SPEED_SAMPLE_MS && (!messages.text || event.timestamp >= messages.text.timestamp)) {
           messages.text = { timestamp: event.timestamp, rate: event.content * 1000 / ms };
         }
       }
@@ -1844,9 +1894,11 @@ export class LocalCodexTokenTracker {
       for (const row of mergeTokenRecords(records, usageByTurn.get(id) || [], "tokens")) tokens += row.tokens;
     }
     const samplesByTurn = new Map();
+    let shortBatch = false;
     for (const [id, m] of stats.messages) {
       if (!stats.agent && id !== last?.turnId && id !== active?.id) continue;
-      samplesByTurn.set(id, generationSamples(m.timing, stats.records?.get(id) || [], usageByTurn.get(id) || []));
+      samplesByTurn.set(id, generationSamples(m.timing, stats.records?.get(id) || [], usageByTurn.get(id) || [],
+        id === last?.turnId ? () => { shortBatch = true; } : null));
     }
     if (live) live.samples = samplesByTurn.get(active.id) || [];
     const completed = (samplesByTurn.get(last?.turnId) || []).filter(s => s.timestamp <= last.timestamp);
@@ -1856,7 +1908,8 @@ export class LocalCodexTokenTracker {
       samplesByTurn: stats.agent ? samplesByTurn : null,
       lastTokens: turn.lastUsage ? turn.tokens : null,
       lastCache: turn.lastUsage ? lastCache : null,
-      live, ...completedTurnSpeeds(last, stats.messages.get(last?.turnId), turn, completed) };
+      live, shortOnly: shortBatch && !completed.length,
+      ...completedTurnSpeeds(last, stats.messages.get(last?.turnId), turn, completed) };
     stats.activeId = active?.id;
     stats.dirty = false;
     return stats.view;
@@ -2315,6 +2368,7 @@ export function mergeOfficialLocalUsage(officialView, localView, now = new Date(
       ? localView.firstTokenLatencyMs : null,
     turnOutputSpeed: Number.isFinite(localView?.turnOutputSpeed) && localView.turnOutputSpeed > 0 ? localView.turnOutputSpeed : null,
     speedBreakdown: localView?.speedBreakdown ?? null,
+    retainedRates: localView?.retainedRates ?? null,
     liveSpeed: localView?.executionTimeRunning === true ? localView.liveSpeed ?? null : null,
     currentStatus: SESSION_STATUS_VALUES.has(localView?.currentStatus) ? localView.currentStatus : null,
     executionTimeMs: Number.isSafeInteger(localView?.executionTimeMs) && localView.executionTimeMs >= 0 ? localView.executionTimeMs : null,
@@ -2609,6 +2663,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       {
         id: "turnOutputSpeed",
         ...timing,
+        ...(!live && ready && view.retainedRates ? { ...view.retainedRates, retained: true } : {}),
         waitingForTool: Boolean(live?.waitingForTool),
         subagentActive: Boolean(live?.subagentActive),
         ...(live?.previousSpeed > 0 && { previousSpeed: live.previousSpeed }),
@@ -3675,7 +3730,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.9" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.10" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

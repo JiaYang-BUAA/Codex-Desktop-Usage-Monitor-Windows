@@ -308,15 +308,18 @@ try {
   state.usage.sources.session.metrics.push({id:"lastOutputSpeed",value:"24.0 tok/s"},turn);
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"30.0 tok/s","a solo turn keeps its measured generation rate during waits");
-  turn.speedBreakdown={durationMs:5000,subagentDurationMs:3000,combinedOutputTokens:225,subagentOutputTokens:75};
+  turn.subagentActive=true;
+  turn.speedBreakdown={combinedRate:45,subagentRate:15,combinedActive:true};
   window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.equal(displaySpeed(),"45.0 tok/s","combined tokens divided by the union of generation intervals");
+  assert.equal(displaySpeed(),"45.0 tok/s","the dashboard uses the active main and subagent sum");
   turn.sampledAt=new Date(window.Date.now()-90000).toISOString();
+  Object.assign(turn,{waitingForTool:true,subagentActive:false});
+  turn.speedBreakdown.combinedActive=false;
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"45.0 tok/s","the dashboard holds the same rate during extended tool waits");
-  turn.speedBreakdown.combinedOutputTokens=null;
+  turn.speedBreakdown.combinedRate=null;
   window.__CODEX_USAGE_DASHBOARD__.sync();
-  assert.equal(displaySpeed(),"--","missing combined counts must not show the main rate");
+  assert.equal(displaySpeed(),"--","missing combined speed must not show the main rate");
   Object.assign(turn,{running:true,previousCombinedSpeed:45});
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"45.0 tok/s");
@@ -324,20 +327,28 @@ try {
   const speedDimmed=()=>speedCard().querySelector("strong").hasAttribute("data-idle-speed");
   assert.ok(speedDimmed());
   assert.match(root.querySelector("style").textContent,/strong\[data-idle-speed\]\s*\{color:color-mix\(in srgb,currentColor 40%,transparent\)/);
-  turn.speedBreakdown.combinedOutputTokens=225;
+  Object.assign(turn,{waitingForTool:false,subagentActive:true});
+  Object.assign(turn.speedBreakdown,{combinedRate:45,combinedActive:true});
   window.__CODEX_USAGE_DASHBOARD__.sync();
   assert.equal(displaySpeed(),"45.0 tok/s");
   assert.equal(speedCard().querySelector("strong").title,"");
   assert.equal(speedDimmed(),false);
-  for(const [running,waitingForTool,subagentActive,dimmed] of [
-    [true,true,false,true],[true,true,true,false],[true,false,false,false],[false,false,false,true],
+  for(const [running,waitingForTool,subagentActive,combinedRate,combinedActive,dimmed] of [
+    [true,true,false,45,false,true],[true,true,true,15,true,false],
+    [true,false,false,30,true,false],[false,false,false,30,false,true],
   ]){
     Object.assign(turn,{running,waitingForTool,subagentActive});
+    Object.assign(turn.speedBreakdown,{combinedRate,combinedActive});
     window.__CODEX_USAGE_DASHBOARD__.sync();
-    assert.equal(displaySpeed(),"45.0 tok/s");
+    assert.equal(displaySpeed(),combinedRate.toFixed(1)+" tok/s");
     assert.equal(speedDimmed(),dimmed);
     assert.equal(speedCard().querySelector("strong").title,"");
   }
+  Object.assign(turn,{running:true,value:"--",waitingForTool:false,previousSpeed:30});
+  Object.assign(turn.speedBreakdown,{combinedRate:15,combinedActive:false});
+  window.__CODEX_USAGE_DASHBOARD__.sync();
+  assert.equal(displaySpeed(),"15.0 tok/s");
+  assert.ok(speedDimmed(),"a main agent without a sample cannot reactivate a held child-only reading");
   nav().click();
   expectOpen(false);
   assert.ok(!state.analytics.dashboardStats);
