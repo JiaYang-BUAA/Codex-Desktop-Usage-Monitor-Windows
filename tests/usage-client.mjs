@@ -2063,7 +2063,12 @@ try {
   assert.equal(ledger.session(first, providers, new Map()), null);
   ledger.observe("openai", first, start + 5, null, true);
   assert.equal(daily().value, "--", "a newer debit needs a balance");
+  assert.equal(ledger.summary(providers).creditsBalance, "80", "missing balance must not revive the stale 95");
+  assert.equal(ledger.summary(providers).balanceObservedAt, start + 3);
   ledger.bind(cli("80", start + 6, "account-a", day));
+  assert.equal(ledger.summary(providers).creditsBalance, "80");
+  assert.equal(ledger.summary(providers).balanceObservedAt, start + 6);
+  assert.equal(daily().estimated, true);
   assert.equal(daily().value, "20.00");
   ledger.bind(cli("85", start + 7, "account-a", day));
   assert.equal(daily().value, "--", "rebound in account polls invalidates the estimate");

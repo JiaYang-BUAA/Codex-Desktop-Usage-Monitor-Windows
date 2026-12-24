@@ -163,13 +163,14 @@ export class CreditLedger {
     const todayCredits = missingOpening ? null : drop;
     // Delayed per-thread snapshots can move backwards in time relative to account polls.
     // Only fall back to an independently monotone series, never for per-chat charges.
-    const pollDrop = covered && invalidAt !== null && conflictAt === null ? this.accountEstimate() : null;
-    const dailyNet = pollDrop ?? (missingOpening && this.since === this.dayStart ? drop : null);
-    const balance = pollDrop !== null ? this.readings.at(-1).balance : last?.balance;
+    const pollDrop = invalidAt !== null && conflictAt === null ? this.accountEstimate() : null;
+    const dailyNet = covered ? (pollDrop ?? (missingOpening && this.since === this.dayStart ? drop : null)) : null;
+    const point = conflictAt === last?.at ? null : pollDrop !== null ? this.readings.at(-1) : last;
     return this.cache = {
       dailyNet,
       revision: this.revision, providers, rows, points, invalidAt, drops, todayCredits,
-      creditsBalance: conflictAt === last?.at ? null : balance ?? null,
+      creditsBalance: point?.balance ?? null,
+      balanceObservedAt: point?.at ?? null,
     };
   }
 

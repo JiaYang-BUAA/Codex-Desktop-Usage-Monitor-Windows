@@ -140,6 +140,8 @@
       estimated: item.estimated === true,
       incomplete: item.incomplete === true,
       exactTokens: tokenCount(item.exactTokens),
+      balanceObservedAt: Number.isSafeInteger(item.balanceObservedAt) && item.balanceObservedAt > 0
+        && item.balanceObservedAt <= 8640000000000000 ? item.balanceObservedAt : null,
       exactCredits: typeof item.exactCredits === "string" && /^\d{1,36}(?:\.\d{1,24})?$/.test(item.exactCredits)
         ? item.exactCredits : null,
       mainTokens: tokenCount(item.mainTokens),

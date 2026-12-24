@@ -36,6 +36,7 @@
       saveConfiguration: "保存配置",
       savingConfiguration: "正在验证并保存…",
       estimatedCredits: "估 {value}",
+      balanceTime: "余额采样时间 · {time}",
       rawCredits: "未舍入数值 · {value} Credits",
       configurationSaved: "配置已安全保存，监视器正在重新加载…",
       configurationUnavailable: "配置服务暂不可用，请重新启动监视器后再试。",
@@ -257,6 +258,7 @@
       saveConfiguration: "Save configuration",
       savingConfiguration: "Validating and saving…",
       estimatedCredits: "Est. {value}",
+      balanceTime: "Balance sampled at {time}",
       rawCredits: "Unrounded value · {value} Credits",
       configurationSaved: "Saved securely. Reloading the monitor…",
       configurationUnavailable: "Configuration service is unavailable. Restart the monitor and try again.",
@@ -456,7 +458,10 @@
     t.metricHint = (id, accountType, metric = {}, speeds) => {
       if (["creditsBalance", "todayCredits", "sessionCredits"].includes(id) && metric.exactCredits != null) {
         const key = id === "todayCredits" && metric.estimated ? "partialCredits" : id;
-        return dictionary.metricHints[key] + "\n" + t("rawCredits", { value: metric.exactCredits });
+        const hint = dictionary.metricHints[key] + "\n" + t("rawCredits", { value: metric.exactCredits });
+        if (id !== "creditsBalance" || !metric.balanceObservedAt) return hint;
+        const time = new Date(metric.balanceObservedAt).toTimeString().slice(0, 8);
+        return hint + "\n" + t("balanceTime", { time });
       }
       if (accountType === "session") {
         if (speeds) {
