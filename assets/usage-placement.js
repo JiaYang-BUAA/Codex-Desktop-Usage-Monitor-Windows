@@ -69,12 +69,20 @@
       // Only accept an input belonging to the active chat on the tabbed desktop.
       const page = editable.closest("[data-app-shell-active-page]");
       if (editable.closest("[data-right-panel-composer-overlay-content]")) return null;
+      const home = editable.closest('[data-composer-placement="home"]');
       if (page) {
         if (page.getAttribute("data-app-shell-active-page") !== "true") return null;
-        const threadInput = editable.closest('[data-composer-placement="thread"], [data-thread-find-composer]');
         const workLabel = ["aria-label", "placeholder", "data-placeholder"].some(attribute =>
           /\bCodex\b|\bWork with ChatGPT\b|\bChatGPT\s+(?:Work\b|工作)/i.test(editable.getAttribute(attribute) || ""));
-        if (!threadInput && !workLabel) return null;
+        if (home) {
+          // A generic prompt or a shared thread-find marker cannot identify Codex Home.
+          if (scope !== document || editable.closest("[data-dot-composer]")) return null;
+          if (!workLabel && (!home.hasAttribute("data-codex-composer-root")
+            || !home.closest("[data-app-shell-main-pane]") || !editable.matches('[data-codex-composer="true"]')
+            || editable.closest('[data-chatgpt-composer], [data-merged-composer-mode="chat"]'))) return null;
+        } else if (!workLabel && !editable.closest('[data-composer-placement="thread"], [data-thread-find-composer]')) return null;
+      } else if (home) {
+        return null;
       }
       if (editable.checkVisibility && !editable.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return null;
       // A document tab can cover a still-mounted chat. Check the editable itself
@@ -89,7 +97,7 @@
         });
         if (!exposed) return null;
       }
-      return { composer, strategy: "explicit-editable" };
+      return { composer, strategy: "explicit-editable", home: Boolean(home) };
     };
     // Revalidate the previously selected composer first. Streaming replies can
     // trigger frequent layout checks on pages with many unrelated editors.
@@ -146,12 +154,28 @@
     return { ...match, reason: null, editableCount: editables.length, composerCount: composers.length };
   };
 
+  const threadIdPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+  // Follow current-thread.mjs priority, scoped to this input so a cached tab
+  // or a side chat cannot supply the ID when leaving Home.
+  const composerThreadId = (editable) => {
+    const root = editable.closest("[data-codex-composer-root]");
+    for (const attr of ["data-above-composer-conversation-id", "data-conversation-id", "data-thread-id"]) {
+      const selector = "[" + attr + "]";
+      const marker = editable.closest(selector) || root?.querySelector(selector);
+      const value = marker?.getAttribute(attr)?.trim();
+      if (!value || /^chatgpt\s*:/i.test(value)) continue;
+      const id = value.match(threadIdPattern)?.[0];
+      if (id) return id.toLowerCase();
+    }
+    return null;
+  };
+
   // Match the live marker again before mounting. Tabs can switch in between
   // backend samples, and the marker itself normally has no geometry.
   const findSidePlacement = (hostId, preferredComposer, threadId) => {
     for (const marker of document.querySelectorAll(sideTab + " [data-above-composer-conversation-id]")) {
       const value = marker.getAttribute("data-above-composer-conversation-id").trim();
-      const id = value.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i)?.[0];
+      const id = value.match(threadIdPattern)?.[0];
       if (/^chatgpt\s*:/i.test(value) || id?.toLowerCase() !== threadId
           || marker.closest('[hidden], [inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-right-panel-composer-overlay-content]')) continue;
       const tab = marker.closest(sideTab);
@@ -368,5 +392,5 @@
     };
   };
 
-  registry.placement = Object.freeze({ box, findPlacement, findSidePlacement, configurePosition, clearPlacement });
+  registry.placement = Object.freeze({ box, findPlacement, findSidePlacement, composerThreadId, configurePosition, clearPlacement });
 })();

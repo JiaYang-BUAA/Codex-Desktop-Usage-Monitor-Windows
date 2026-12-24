@@ -2258,6 +2258,110 @@ try {
   }
 }
 
+// The project home and a cached task can coexist between two backend samples.
+{
+  const instance = new JSDOM(`<!doctype html><body>
+    <main data-app-shell-active-page="true"><div data-app-shell-main-pane>
+      <div data-codex-composer-root data-composer-placement="thread">
+        <div data-above-composer-conversation-id="local:${currentThreadId}"></div>${composerMarkup()}
+      </div>
+    </div></main>
+    <main data-app-shell-active-page="false"><div data-app-shell-main-pane>
+      <div data-codex-composer-root data-composer-placement="home">${updatedComposerMarkup()}</div>
+    </div></main>
+  </body>`, { pretendToBeVisual: true, runScripts: "outside-only", url: "https://codex.local/" });
+  const target = instance.window;
+  const { document } = target;
+  target.Element.prototype.getBoundingClientRect = window.Element.prototype.getBoundingClientRect;
+  const [thread, home] = document.querySelectorAll("main");
+  const root = home.querySelector("[data-codex-composer-root]");
+  const input = root.querySelector("[contenteditable]");
+  input.setAttribute("aria-label", "随心输入");
+  input.setAttribute("data-codex-composer", "true");
+  const showHome = async visible => {
+    thread.setAttribute("data-app-shell-active-page", String(!visible));
+    home.setAttribute("data-app-shell-active-page", String(visible));
+    await Promise.resolve();
+  };
+  target.__CODEX_USAGE_MONITOR__ = usage;
+  try {
+    assert.ok(target.eval(payload).installed);
+    const monitor = target.__CODEX_USAGE_MONITOR_STATE__;
+    const summary = id => monitor.host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`).textContent;
+    const resume = () => monitor.host.shadowRoot.querySelector('input[data-setting="autoResume"]');
+    const settings = JSON.stringify(monitor.getSettings());
+    assert.equal(summary("currentTaskTokens"), "3822万");
+    await showHome(true);
+    assert.equal(monitor.composer, root.firstElementChild);
+    assert.equal(monitor.host.hidden, false);
+    assert.equal(summary("secondaryRemaining"), "44%");
+    assert.equal(summary("currentTaskTokens"), "--");
+    assert.equal(resume().disabled, true);
+    assert.equal(monitor.usage.currentThreadId, null);
+    const delayed = structuredClone(usage);
+    delayed.sources.official.metrics.find(item => item.id === "secondaryRemaining").value = "43%";
+    delayed.sources.session.metrics.push({ id: "turnOutputSpeed", value: "77 tok/s" });
+    monitor.updateUsage(delayed);
+    assert.equal(summary("currentTaskTokens"), "--", "late sample must not bring the old task back");
+    assert.equal(summary("secondaryRemaining"), "43%", "global usage still updates");
+    const values = monitor.host.shadowRoot.querySelectorAll('.usage-column[data-source="session"] .usage-detail-value');
+    assert.ok(values.length > 0 && [...values].every(item => item.textContent === "--"));
+    await showHome(false);
+    assert.equal(summary("currentTaskTokens"), "3822万", "restore the same task before the next backend poll");
+    assert.equal(resume().disabled, false);
+    await showHome(true);
+    input.setAttribute("aria-label", "Ask anything");
+    assert.ok(monitor.ensure(), "home does not depend on a translated prompt");
+    const find = () => target.__CODEX_USAGE_MONITOR_MODULES__.placement.findPlacement("codex-usage-monitor").composer;
+    for (const [node, attribute, value] of [
+      [home, "data-app-shell-active-page", "false"], [home.firstElementChild, "data-app-shell-main-pane", null],
+      [root, "data-codex-composer-root", null], [root, "data-composer-placement", null],
+      [input, "data-codex-composer", null], [root, "data-chatgpt-composer", ""],
+      [root, "data-merged-composer-mode", "chat"], [input, "aria-label", "给 ChatGPT 发送消息"],
+      [root, "data-dot-composer", ""], [root, "data-tab-id", "orbit-activity:foo"],
+      [root, "data-tab-id", "sidechat:other"], [root, "data-app-shell-focus-area", "right-panel"],
+      [root, "data-right-panel-composer-overlay-content", ""], [root, "inert", ""],
+    ]) {
+      const before = node.getAttribute(attribute);
+      if (value == null) node.removeAttribute(attribute);
+      else node.setAttribute(attribute, value);
+      assert.equal(find(), null, `reject lookalike home with ${attribute}=${value}`);
+      if (before == null) node.removeAttribute(attribute);
+      else node.setAttribute(attribute, before);
+    }
+    assert.ok(find());
+    root.setAttribute("data-chatgpt-composer", "");
+    root.setAttribute("data-thread-find-composer", "true");
+    assert.equal(find(), null, "ChatGPT can share a thread-find marker on Home");
+    input.setAttribute("aria-label", "Work with ChatGPT");
+    assert.ok(find(), "explicit Work label remains supported");
+    root.removeAttribute("data-chatgpt-composer");
+    root.removeAttribute("data-thread-find-composer");
+    input.setAttribute("aria-label", "随心输入");
+    const task = thread.querySelector("[data-codex-composer-root]");
+    task.firstElementChild.removeAttribute("data-above-composer-conversation-id");
+    for (const attr of ["data-above-composer-conversation-id", "data-conversation-id", "data-thread-id"]) {
+      const marker = attr === "data-above-composer-conversation-id" ? task.firstElementChild : task;
+      marker.setAttribute(attr, "local:" + otherThreadId.toUpperCase());
+      monitor.updateUsage(delayed);
+      await showHome(false);
+      assert.equal(summary("currentTaskTokens"), "--", "a new task must not borrow the old total");
+      monitor.updateUsage(delayed);
+      assert.equal(summary("currentTaskTokens"), "--", attr);
+      assert.equal(resume().disabled, true);
+      monitor.updateUsage({ ...usage, currentThreadId: otherThreadId, sources: { ...usage.sources,
+        session: toSessionUsageSource({ currentThreadId: otherThreadId, currentTaskTokens: 49000 }) } });
+      assert.equal(summary("currentTaskTokens"), "5万");
+      await showHome(true);
+      marker.removeAttribute(attr);
+    }
+    assert.equal(JSON.stringify(monitor.getSettings()), settings);
+    monitor.cleanup();
+  } finally {
+    target.close();
+  }
+}
+
 // The desktop leaves side tabs mounted. Even a higher-scoring side composer
 // must never become the anchor for the main conversation.
 {

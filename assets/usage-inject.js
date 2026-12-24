@@ -1729,6 +1729,7 @@
     setMetricTitle(value, metric.id === "lastModel" && text !== "--"
       ? `${text}\n${hint}` : hint || metric.detail || value.textContent);
   }
+  const emptySession = normalizeSource({ id: "session", label: "本会话", accountType: "session", status: "unavailable" }, "session");
   const render = (host, value, forceColumns = false, { refresh, threadChanged } = {}) => {
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
@@ -1751,7 +1752,7 @@
     const apiKeySource = Object.values(usage.sources).find((item) => item.accountType === "api-key")
       || normalizeSource({ id: "api-key", label: "API Key", accountType: "api-key", status: "unavailable", error: "未配置 API key" }, "api-key");
     const sources = [
-      usage.sources.session || normalizeSource({ id: "session", label: "本会话", accountType: "session", status: "unavailable" }, "session"),
+      usage.sources.session || emptySession,
       usage.sources.official || normalizeSource({ id: "official", label: "官方订阅", accountType: "subscription", status: "unavailable" }, "official"),
       usage.sources["reset-forecast"] || normalizeSource({ id: "reset-forecast", label: "重置概率预测（仅供参考）", accountType: "forecast", status: "unavailable", error: "重置概率预测接口暂不可用" }, "reset-forecast"),
       usage.sources["api-account"] || normalizeSource({ id: "api-account", label: "API 账户", accountType: "api-account", status: "unavailable", error: "未配置 API 账户令牌" }, "api-account"),
@@ -2499,10 +2500,31 @@
     return host;
   };
 
-  const ensure = () => {
+  let waitingForThread = false;
+  const ensure = (refresh = false) => {
     const state = window[STATE_KEY];
     const settings = loadSettings();
-    const host = placeHost(state, findPlacement(HOST_ID, state.composer), settings);
+    const placement = findPlacement(HOST_ID, state.composer);
+    // Page switches can precede the next backend sample. Keep account readings
+    // live on Home, but never expose the previous task or its resume controls.
+    const latest = window[USAGE_KEY];
+    const previous = state.usage;
+    if (placement.home) waitingForThread = true;
+    else if (waitingForThread && placement.composer) {
+      // A fast round trip can happen entirely between backend polls.
+      const id = modules.placement.composerThreadId(placement.editable);
+      waitingForThread = id ? id !== latest.currentThreadId : !refresh;
+    }
+    if (!waitingForThread) state.usage = latest;
+    else if (refresh || previous === latest) {
+      state.usage = { ...latest, currentThreadId: null, autoResume: null,
+        sources: { ...latest.sources, session: emptySession } };
+    }
+    const existing = state.host;
+    const host = placeHost(state, placement, settings);
+    if (!refresh && host && host === existing && previous !== state.usage) {
+      render(host, state.usage, false, { refresh: true, threadChanged: true });
+    }
     for (const [id, view] of sideChats) {
       placeHost(view, findSidePlacement(view.hostId, view.composer, id), settings);
     }
@@ -2528,6 +2550,7 @@
     if ((preferredComposer && !preferredComposer.isConnected) ||
       (sideChats.size && [...sideChats.values()].some(view => view.composer && !view.composer.isConnected)) ||
       records.some(({ attributeName }) => attributeName === "data-app-shell-active-page" || attributeName === "data-tab-id"
+        || attributeName === "data-composer-placement"
         || (sideChats.size && attributeName === "data-above-composer-conversation-id"))) {
       ensure();
     } else {
@@ -2540,6 +2563,8 @@
     attributeFilter: ["class", "aria-label", "placeholder", "data-placeholder", "hidden", "inert",
       "aria-hidden", "contenteditable", "data-testid", "data-tab-id",
       "data-app-shell-active-page", "data-right-panel-composer-overlay-content", "data-composer-placement", "data-thread-find-composer",
+      "data-codex-composer", "data-codex-composer-root", "data-app-shell-main-pane", "data-app-shell-focus-area",
+      "data-chatgpt-composer", "data-dot-composer", "data-merged-composer-mode",
       "data-above-composer-conversation-id", "data-conversation-id", "data-thread-id"],
   });
   const timer = setInterval(() => {
@@ -2625,12 +2650,12 @@
       return true;
     },
     updateUsage(value) {
-      const usage = preserveMetricsWhileLoading(this.usage, normalizeUsage(value));
-      const threadChanged = this.usage.currentThreadId !== usage.currentThreadId;
-      this.usage = usage;
+      const usage = preserveMetricsWhileLoading(window[USAGE_KEY], normalizeUsage(value));
+      const previousThread = this.usage.currentThreadId;
       window[USAGE_KEY] = usage;
       updateSideChats(usage, value?.sideChats);
-      ensure();
+      ensure(true);
+      const threadChanged = previousThread !== this.usage.currentThreadId;
       forEachHost((host, reading) => render(host, reading, false, { refresh: true, threadChanged: host === this.host && threadChanged }));
       return true;
     },
