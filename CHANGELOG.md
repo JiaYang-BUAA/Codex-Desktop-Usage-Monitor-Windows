@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.11 - 2026-12-24
+
+- 修复多个会话延迟上报旧余额后，「今日消耗 Credits」可能持续显示 `--` 的问题。当天账户归属明确、账户接口余额未回升且有净下降时，可按账户快照估算今日消耗并标注「估」。本会话消耗仍单独核算。
+- 新增用量暂时没有对应余额时，暂停显示今日消耗，保留最近一次可信的账户余额和采样时间，避免跳回较旧的会话读数。悬停「剩余 Credits」可查看采样时间，支持中英文。
+- 感谢 [@Cheap-Cheer](https://github.com/Cheap-Cheer) 在 [#24](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/issues/24) 提供复现记录，并在 [PR #25](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/25) 完成修复和回归测试。
+
 ## 3.5.10 - 2026-12-24
 
 - 综合输出速度只相加当前正在生成且有有效读数的主 Agent 和子 Agent。子 Agent 列也只相加正在生成的子 Agent。等待工具或已结束的 Agent 不参与求和，全部暂停或结束时保留最近的有效读数并淡化。监视条、展开面板和侧栏「用量统计」同步更新。

@@ -29,7 +29,7 @@
 | **综合输出速度怎么算？** | 只相加正在生成且有有效读数的 Agent 速度。只有主 Agent 生成时，综合速度就等于主 Agent 速度。全部等待或结束时，保留最后的有效读数并淡化。单批生成时间不足 1 秒时跳过测速，用量照常统计。 |
 | **回答慢在哪里？** | 「首字延迟」显示开始输出前等了多久。「正文输出速度」估算主会话生成文字的速度。「输出速度」还计入推理和工具调用指令的生成，排除工具执行等等待时间。 |
 | **额度最近降得快吗？** | 在监视条展开面板中点「历史」，回看近 30 天的用量和额度变化。 |
-| **Credits 还剩多少？** | 在「官方订阅」看余额和今日消耗，在「本会话」看当前对话消耗。今日消耗标「估」时可能漏计首笔，余额回升或读数冲突时显示 `--`。悬停可看未舍入的数值和[计算依据](docs/data-sources.md#credits-的采样与归属)。 |
+| **Credits 还剩多少？** | 在「官方订阅」看余额和今日消耗，悬停余额可看未舍入的数值和采样时间。会话延迟上报旧余额时，符合条件的账户快照可用于估算今日消耗，标「估」的数值可能漏计采样区间外的消耗。「本会话」仍只显示能归属当前对话的消耗。详见[计算依据](docs/data-sources.md#credits-的采样与归属)。 |
 | **哪些时段最忙？** | 看面板底部的「小时活跃度」，悬停或用方向键查看每小时的 Token 用量。点左右箭头切换四张图表。 |
 | **额度用完了怎么办？** | 为长任务开启[额度恢复续跑](#3-额度恢复续跑什么时候触发)，恢复后自动向原对话发送「继续」或自定义消息。 |
 
@@ -147,7 +147,7 @@
         <strong>@Cheap-Cheer</strong>
       </a><br>
       修复 Dot 输入框遮挡<br>改进 Credits 显示与估算<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/22">PR #22</a>
+      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/22">PR #22</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/25">PR #25</a>
     </td>
     <td align="center" valign="top" width="25%">
       <a href="https://github.com/Peytonlukm">
