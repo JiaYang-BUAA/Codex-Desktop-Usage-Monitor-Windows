@@ -1541,6 +1541,7 @@ try {
       assert.ok(summaryPin(id).title.includes(raw + " Credits"));
     }
     assert.match(summaryPin("todayCredits").title, /缺少今天首次用量前的余额/);
+    assert.match(summaryPin("todayCredits").title, /其他设备.*充值或赠送/);
     agentInput("mainThreadTokens").click();
     agentInput("currentTaskTokens").click();
     assert.ok(summaryPin("mainThreadTokens") && summaryPin("currentTaskTokens"));
@@ -1558,6 +1559,7 @@ try {
   preview.applySettings({ unifiedMetricsVersion: 2, englishUi: true, minimalMode: true, metrics: { session: [], official: ["todayCredits"] } });
   assert.equal(summaryPin("todayCredits").textContent, "Est.0.26");
   assert.match(summaryPin("todayCredits").title, /No reading preceded the first usage/);
+  assert.match(summaryPin("todayCredits").title, /other devices.*Top-ups or grants/);
   mockCredits.sources.official = toOfficialUsageSource({ todayCredits: "0.26" });
   preview.updateUsage(mockCredits);
   assert.equal(summaryPin("todayCredits").textContent, "0.26");
