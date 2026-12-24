@@ -128,6 +128,17 @@ export class CreditLedger {
     this.revision++;
   }
 
+  accountEstimate() {
+    const first = this.readings[0], last = this.readings.at(-1);
+    if (!this.key || this.unlimited || this.since !== this.dayStart
+      || !first || first.at >= last.at || first.balance === last.balance) return null;
+    for (let i = 1; i < this.readings.length; i++) {
+      const previous = this.readings[i - 1], current = this.readings[i];
+      if (current.at <= previous.at || subtract(previous.balance, current.balance) === null) return null;
+    }
+    return subtract(first.balance, last.balance);
+  }
+
   summary(providers) {
     if (this.cache?.revision === this.revision && this.cache.providers === providers) return this.cache;
     const rows = [...this.local.values()].filter(row => providers.has(row.provider));
@@ -145,17 +156,21 @@ export class CreditLedger {
       else if (subtract(a.balance, b.balance) === null) invalidAt = b.at;
       else drops.push(b.at);
     }
-    // A missing opening balance can yield a partial estimate. A later debit
-    // without a balance, a conflicting sample or any increase cannot.
-    const covered = first?.at < last?.at && invalidAt === null && !rows.some(row => row.last > last.at);
+    // A later debit without a balance invalidates both estimates.
+    const covered = first?.at < last?.at && !rows.some(row => row.last > last.at);
     const missingOpening = covered && rows.some(row => row.last >= this.since && row.todayFirst <= first.at);
-    const drop = covered ? subtract(first.balance, last.balance) : null;
+    const drop = covered && invalidAt === null ? subtract(first.balance, last.balance) : null;
     const todayCredits = missingOpening ? null : drop;
-    const dailyNet = missingOpening && this.since === this.dayStart ? drop : null;
+    // Delayed per-thread snapshots can move backwards in time relative to account polls.
+    // Only fall back to an independently monotone series, never for per-chat charges.
+    const pollDrop = invalidAt !== null && conflictAt === null ? this.accountEstimate() : null;
+    const dailyNet = covered ? (pollDrop ?? (missingOpening && this.since === this.dayStart ? drop : null)) : null;
+    const point = conflictAt === last?.at ? null : pollDrop !== null ? this.readings.at(-1) : last;
     return this.cache = {
       dailyNet,
       revision: this.revision, providers, rows, points, invalidAt, drops, todayCredits,
-      creditsBalance: conflictAt === last?.at ? null : last?.balance ?? null,
+      creditsBalance: point?.balance ?? null,
+      balanceObservedAt: point?.at ?? null,
     };
   }
 

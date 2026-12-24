@@ -2052,6 +2052,28 @@ try {
   ledger.bind(cli("10", start + 2, "account-a", day));
   assert.equal(daily().value, "--", "a grant matching the debit must not report zero spend");
   ledger.reset(day, null, [], clock);
+  ledger.bind(cli("100", start, "account-a", day));
+  ledger.bind(cli("90", start + 1, "account-a", day));
+  ledger.observe("openai", first, start + 2, { credits: { balance: "99" } }, true);
+  ledger.bind(cli("80", start + 3, "account-a", day));
+  ledger.observe("openai", first, start + 4, { credits: { balance: "95" } }, true);
+  assert.equal(ledger.summary(providers).creditsBalance, "80");
+  assert.equal(daily().value, "20.00");
+  assert.equal(daily().estimated, true);
+  assert.equal(ledger.session(first, providers, new Map()), null);
+  ledger.observe("openai", first, start + 5, null, true);
+  assert.equal(daily().value, "--", "a newer debit needs a balance");
+  assert.equal(ledger.summary(providers).creditsBalance, "80", "missing balance must not revive the stale 95");
+  assert.equal(ledger.summary(providers).balanceObservedAt, start + 3);
+  ledger.bind(cli("80", start + 6, "account-a", day));
+  assert.equal(ledger.summary(providers).creditsBalance, "80");
+  assert.equal(ledger.summary(providers).balanceObservedAt, start + 6);
+  assert.equal(daily().estimated, true);
+  assert.equal(daily().value, "20.00");
+  ledger.bind(cli("85", start + 7, "account-a", day));
+  assert.equal(daily().value, "--", "rebound in account polls invalidates the estimate");
+
+  ledger.reset(day, null, [], clock);
   ledger.bind(cli("10", start, "account-a", day));
   ledger.observe("openai", first, start + 1, { credits: { balance: "9" } }, true);
   ledger.observe("openai", first, start + 2, null, true);

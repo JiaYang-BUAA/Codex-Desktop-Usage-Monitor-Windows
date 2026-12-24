@@ -1513,7 +1513,7 @@ try {
   assert.equal(persistedPayloads.at(-1).showUsageDashboard, true, "older settings default to the dashboard being visible");
   const preview = window.__CODEX_USAGE_MONITOR_STATE__;
   const mockCredits = structuredClone(withAgents);
-  mockCredits.sources.official = toOfficialUsageSource({ creditsBalance: "12345.604", dailyNet: "0.257" });
+  mockCredits.sources.official = toOfficialUsageSource({ creditsBalance: "12345.604", balanceObservedAt: new Date(2026, 0, 1, 12, 34, 56).getTime(), dailyNet: "0.257" });
   mockCredits.sources.session = toSessionUsageSource({ ...agentView, sessionCredits: "0.008" });
   const summaryPin = id => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
   preview.updateUsage(mockCredits);
@@ -1540,7 +1540,9 @@ try {
       if (minimalMode) assert.equal(summaryPin(id).textContent, expected);
       assert.ok(summaryPin(id).title.includes(raw + " Credits"));
     }
+    assert.match(summaryPin("creditsBalance").title, /余额采样时间 · 12:34:56/);
     assert.match(summaryPin("todayCredits").title, /缺少今天首次用量前的余额/);
+    assert.match(summaryPin("todayCredits").title, /其他设备.*充值或赠送/);
     agentInput("mainThreadTokens").click();
     agentInput("currentTaskTokens").click();
     assert.ok(summaryPin("mainThreadTokens") && summaryPin("currentTaskTokens"));
@@ -1555,9 +1557,11 @@ try {
     assert.ok(!agentInput("currentTaskTokens").checked && agentInput("mainThreadTokens").checked);
     assert.match(summaryPin("mainThreadTokens").title, /2,614,206 Token/);
   }
-  preview.applySettings({ unifiedMetricsVersion: 2, englishUi: true, minimalMode: true, metrics: { session: [], official: ["todayCredits"] } });
+  preview.applySettings({ unifiedMetricsVersion: 2, englishUi: true, minimalMode: true, metrics: { session: [], official: ["todayCredits", "creditsBalance"] } });
+  assert.match(summaryPin("creditsBalance").title, /Balance sampled at 12:34:56/);
   assert.equal(summaryPin("todayCredits").textContent, "Est.0.26");
   assert.match(summaryPin("todayCredits").title, /No reading preceded the first usage/);
+  assert.match(summaryPin("todayCredits").title, /other devices.*Top-ups or grants/);
   mockCredits.sources.official = toOfficialUsageSource({ todayCredits: "0.26" });
   preview.updateUsage(mockCredits);
   assert.equal(summaryPin("todayCredits").textContent, "0.26");
