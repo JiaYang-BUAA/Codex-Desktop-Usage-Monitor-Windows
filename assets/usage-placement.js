@@ -290,7 +290,8 @@
     const columnCount = Math.max(columnWidths.length, Number.parseInt(host.dataset.columnCount, 10) || 0);
     while (columnWidths.length < columnCount) columnWidths.push(230);
     const columnWidthTotal = columnWidths.reduce((total, width) => total + width, 0);
-    const historyOpen = host.dataset.historyOpen === "true";
+    const ledgerOpen = host.dataset.ledgerOpen === "true";
+    const historyOpen = ledgerOpen || host.dataset.historyOpen === "true";
     const viewportWidth = Math.max(1, window.innerWidth - 24);
     const barTop = Math.round(placementY);
     const barBottom = barTop + hostHeight;
@@ -298,7 +299,7 @@
     const above = barTop - panelGap - 12;
     const below = window.innerHeight - 12 - barBottom - panelGap;
     const availableHeight = Math.max(1, above, below);
-    const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
+    const naturalWidth = ledgerOpen ? 646 : historyOpen ? 450 : columnWidthTotal + 40;
     const minColumnWidth = 155;
     const comparisonMinimum = 252;
     const comparisonExtra = historyOpen ? 0 : comparisonMinimum - minColumnWidth;
@@ -380,6 +381,7 @@
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
     host.dataset.anchor = inlineInputs.length ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
+    host.dataset.ledgerWrap = String(available < 385);
     host.dataset.compact = String(available < 210);
     host.dataset.tight = String(tight && !inlineInputs.length);
     host.hidden = available < MIN_BAR_WIDTH;

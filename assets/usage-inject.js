@@ -201,6 +201,7 @@
       nextRefreshAt: finiteNumber(source.nextRefreshAt)
         ? Number(source.nextRefreshAt)
         : finiteNumber(source.fetchedAt) ? Number(source.fetchedAt) + REFRESH_INTERVAL_MS : null,
+      turnLedger: id === "session" ? source.turnLedger ?? null : null,
       latestActivity: normalizeLatestActivity(source.latestActivity),
       resetMethod: ["banked", "forced"].includes(source.resetMethod) ? source.resetMethod : "unknown",
       metrics: (Array.isArray(source.metrics) ? source.metrics : []).map(normalizeMetric).filter(Boolean).slice(0, 16),
@@ -1848,9 +1849,11 @@
       refreshRing.hidden = !settings.countdownVisualization;
       refreshRing.title = t("refreshHint");
     }
+    const ledgerItems = modules.ledgerPanel?.render(host, usage.currentThreadId && usage.sources.session?.turnLedger,
+      () => renderAll(true), t.language);
     const summaryRoot = shadow.querySelector(".usage-summary-items");
     if (summaryRoot) {
-      const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
+      const items = ledgerItems || (selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }]);
       const reusable = refresh && !threadChanged && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
         summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
       const renderedItems = items.map(({ source, metric }, index) => {
@@ -1880,7 +1883,7 @@
           toggleInput.disabled = !usage.currentThreadId;
         } else if (metric.id === "primaryReset") {
           item.dataset.resetAt = metric.resetsAt || 0;
-        } else setText(item, summaryDisplay(metric, settings.minimalMode, host.dataset.density));
+        } else setText(item, ledgerItems ? metric.display : summaryDisplay(metric, settings.minimalMode, host.dataset.density));
         if (source) {
           if (!reusable) {
             item.dataset.source = source.id;
@@ -1894,7 +1897,9 @@
       });
       if (!reusable) summaryRoot.replaceChildren(...renderedItems);
     }
-    shadow.querySelector(".usage-summary")?.setAttribute("aria-label", t("displayedItems", { count: selected.length }));
+    shadow.querySelector(".usage-summary")?.setAttribute("aria-label", ledgerItems
+      ? [t("summaryDetails"), ...ledgerItems.map(item => item.metric.display)].join(" · ")
+      : t("displayedItems", { count: selected.length }));
     shadow.querySelector(".usage-popover")?.setAttribute("aria-label", t("displaySettings"));
     const columns = shadow.querySelector(".usage-columns");
     const editing = shadow.activeElement?.closest?.(".usage-config-form,.usage-auto-resume-field");
@@ -2633,6 +2638,11 @@
     ensure,
     diagnose() { return { ...this.health }; },
     getSettings() { return loadSettings(); },
+    applyPricing(value, id, error) {
+      modules.pricingStore.apply(value, id, error);
+      if (!error) renderAll(true);
+      return true;
+    },
     applySettings(value, ack) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return false;
       if (arguments.length > 1 && settingsSequence && (ack?.writer !== settingsWriter || ack.seq < settingsSequence)) return false;

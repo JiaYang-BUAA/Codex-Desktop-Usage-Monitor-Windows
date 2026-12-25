@@ -966,7 +966,10 @@ try {
     record(713, "invalid", -2));
   const updated = await tracker.refresh();
   assert.equal(updated.currentTaskTokens, 82, "response-only compaction and ID-less records count once");
-  assert.deepEqual(updated, { ...base, currentTaskTokens: 82 },
+  assert.deepEqual(updated.turnLedger.total, [{
+    model: "未知模型", input: 25, cached: 10, output: 7, reasoning: 0, requests: 3, incomplete: true, unclassified: 50,
+  }], "two matched snapshots classify 32 tokens, leaving the 50-token compaction unclassified");
+  assert.deepEqual(updated, { ...base, currentTaskTokens: 82, turnLedger: updated.turnLedger },
     "cumulative corrections do not affect last turn, timing, cache rates or subscription counters");
   const childHeader = sessionMeta(at + 200, child, "openai", {
     source: { subagent: { thread_spawn: { parent_thread_id: root, agent_nickname: "Alpha" } } },
@@ -974,6 +977,8 @@ try {
   append(child, childHeader, header, record(800, "copied", 50), record(801, "inherited", 60, child),
     turnContext(at + 900, own), record(901, "one", 8, child, own));
   const pending = await tracker.refresh();
+  assert.equal(pending.turnLedger.unassigned, 8, "unknown parent turn stays out of current round");
+  assert.deepEqual(pending.turnLedger.current, updated.turnLedger.current);
   assert.equal(pending.subagents[0].tokens, 8, "response preceding its snapshot belongs only to this child");
   assert.equal(pending.todayTokens, 32);
   append(child, tokenCount(at + 902, 8), record(903, "two", 8, child, own));
@@ -987,7 +992,20 @@ try {
   await tracker.stop();
   const restart = new LocalCodexTokenTracker(options);
   restart.setCurrentThreadId(root);
-  assert.equal(combined(await restart.refresh()), 98);
+  const replayed = await restart.refresh();
+  assert.equal(combined(replayed), 98);
+  assert.deepEqual(replayed.turnLedger, view.turnLedger);
+  assert.equal(replayed.turnLedger.unassigned, 16);
+  const linked = JSON.parse(record(950, "linked", 5, child, own));
+  linked.payload.root_turn_id = turn;
+  append(child, JSON.stringify(linked));
+  const attributed = (await restart.refresh()).turnLedger;
+  assert.equal(attributed.unassigned, 0);
+  assert.deepEqual(attributed.current, attributed.total);
+  const interrupted = uuidAt(at + 2000);
+  append(root, taskStarted(at + 2000, interrupted), timedReasoning(interrupted, at + 2100, at + 3100),
+    tokenCountWithCache(at + 3100, 82, 50, 50, 10, 25, 0, 25), turnAborted(at + 3200, interrupted));
+  assert.equal((await restart.refresh()).turnLedger.averageSpeed, 25);
   await restart.stop();
 } finally { rmSync(recordsRoot, { recursive: true, force: true }); }
 
@@ -2316,6 +2334,12 @@ try {
     timedReasoning(uuidAt(t + 400, 26), t + 700, t + 1700),
     tokenCountWithCache(t + 1700, 27, 15, 3, 0, 3, 0, 12));
   const answered = await tracker.refresh();
+  const countLedger = rows => rows.reduce((sum, r) => sum + r.input + r.output + (r.unclassified || 0), 0);
+  assert.equal(countLedger(answered.turnLedger.current), 165, "five descendants including a nested child");
+  assert.equal(countLedger(answered.turnLedger.childCurrent), 65);
+  assert.equal(answered.turnLedger.averageSpeed, (20 + 1 + 7 + 3 + 12 + 12) / 7);
+  assert.equal(countLedger(answered.turnLedger.total), answered.currentTaskTokens +
+    answered.subagents.reduce((n, a) => n + (a.tokens ?? 0), 0));
   assert.equal(answered.lastTurnTokens, 100);
   assert.equal(answered.lastTurnCacheHitRate, 50);
   assert.equal(answered.turnOutputSpeed, 10, "parent generated 20 tokens in two seconds despite the five-second task");
@@ -2347,6 +2371,10 @@ try {
   assert.equal(mainOnly.subagentActive, false, "an unsampled agent has no speed to contribute");
   append(child, timedReasoning(uuidAt(t + 10100, 27), t + 10400, t + 11400),
     tokenCountWithCache(t + 11400, 522_760, 5, 314, 110, 4, 0, 1));
+  const family = (await tracker.refresh()).turnLedger;
+  assert.equal(family.averageSpeed, 13, "two agents generate 26 tokens over two agent-seconds");
+  assert.equal(countLedger(family.current), 55);
+  assert.equal(countLedger(family.history[1].rows), 165);
   const allReady = metrics(await tracker.refresh()).turnOutputSpeed;
   assert.equal(allReady.speedBreakdown.combinedRate, 26);
   assert.equal(allReady.speedBreakdown.subagentRate, 1);

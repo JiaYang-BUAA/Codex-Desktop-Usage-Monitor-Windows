@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
 import { dashboardSnapshot, disposeDashboard } from "./dashboard-stats.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
+import { createPricingStore } from "./pricing-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "./auto-resume.mjs";
@@ -19,6 +20,8 @@ const usageAssets = [
   "usage-placement.js",
   "usage-history.js",
   "usage-dashboard.js",
+  "usage-pricing.cjs",
+  "usage-ledger.js",
   "usage-inject.js",
 ].map((name) => path.join(root, "assets", name));
 const HOST_ID = "codex-usage-monitor";
@@ -536,7 +539,8 @@ async function installRenderer(session, settingsStore) {
   // Read the current asset for every renderer load so an updated package is never replaced by stale source.
   if (settingsStore) await session.evaluate(settingsSeedExpression(settingsStore.current));
   await session.evaluate(configurationSeedExpression(await readConfigurationSummary()));
-  const result = await session.evaluate(await readUsagePayload());
+  const seed = await session.pricingStore.seed();
+  const result = await session.evaluate(seed + await readUsagePayload());
   if (settingsStore && !settingsStore.current) {
     const rendererSettings = await session.evaluate(readSettingsExpression());
     if (rendererSettings && !settingsStore.current) await settingsStore.save(rendererSettings);
@@ -580,6 +584,7 @@ export async function runOnce(options) {
   const deadline = Date.now() + options.timeoutMs;
   const targets = await waitForTargets(options.port, options.timeoutMs);
   const settingsStore = ["remove", "verify"].includes(options.mode) ? null : await createUiSettingsStore();
+  const pricingStore = settingsStore && await createPricingStore(settingsStore.filePath);
   const inspectTarget = async (target) => {
     if (!isMonitorTarget(target)) return { targetId: target.id, auxiliary: true, skipped: true };
     const verifying = options.mode === "verify";
@@ -598,6 +603,7 @@ export async function runOnce(options) {
       }
       if (options.mode === "remove") return { targetId: target.id, removed: await removeFromSession(session) };
       await registerSettingsBinding(session, settingsStore);
+      await pricingStore.attach(session);
       const applied = await applyMonitor(session, null, settingsStore);
       if (options.screenshot) await capture(session, options.screenshot);
       const verified = await verifySession(session);
@@ -680,6 +686,7 @@ async function runWatch(options) {
   const inFlight = new Set();
   let activeIds = new Set();
   const settingsStore = await createUiSettingsStore();
+  const pricingStore = await createPricingStore(settingsStore.filePath, () => [...sessions.values()].map(entry => entry.session));
   const autoResumeStore = await createAutoResumeStateStore();
   const autoUpdater = createAutoUpdater({ root, port: options.port, settingsStore });
   const recovery = createDesktopRecovery(options.port);
@@ -788,6 +795,7 @@ async function runWatch(options) {
         await Promise.all([resumeChange, Promise.allSettled([...sessions.values()].map((entry) =>
           entry.session.evaluate(settingsApplyExpression(value, entry.session.settingsAck))))]);
       });
+      await pricingStore.attach(session);
       await registerConfigurationBinding(session, options.port);
       await applyMonitor(session, usageForEntry(entry), settingsStore);
       autoUpdater.settingsChanged(settingsStore.current);
@@ -815,6 +823,7 @@ async function runWatch(options) {
     await autoResumeController.stop().catch(() => {});
     await usageClient.stop().catch(() => {});
     await settingsStore.flush().catch(() => {});
+    await pricingStore.flush();
     await closeSessions(sessions);
   };
   process.once("SIGINT", () => { stop().finally(() => process.exit(0)); });

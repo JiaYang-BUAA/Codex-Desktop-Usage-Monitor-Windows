@@ -4,7 +4,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 
 const payload = (await Promise.all([
   "usage-constants.js", "usage-i18n.js", "usage-placement.js", "usage-history.js",
-  "usage-dashboard.js", "usage-inject.js",
+  "usage-dashboard.js", "usage-pricing.cjs", "usage-ledger.js", "usage-inject.js",
 ].map(name => fs.readFile(new URL("../assets/" + name, import.meta.url), "utf8")))).join("\n");
 const thread = "12345678-abcd-1234-abcd-123456789abc";
 const other = "12345678-abcd-1234-abcd-123456789def";
@@ -66,8 +66,67 @@ window.Element.prototype.getBoundingClientRect = function () {
 try {
   window.__CODEX_USAGE_MONITOR__ = { currentThreadId: thread };
   assert.equal(window.eval(payload).installed, true);
+  let pricing = null;
+  const configured = {
+    rules: [{ model: "*", name: "测试渠道", input: "4", cached: "1", output: "6", reasoning: "7", active: true }],
+    fields: ["number", "turn", "turnCost", "total", "cost"],
+    enabled: true,
+  };
+  window.__CODEX_USAGE_MONITOR_MODULES__.pricingStore = {
+    read: () => pricing,
+    error: () => "",
+    async save(settings) { pricing = settings; },
+  };
   const state = window.__CODEX_USAGE_MONITOR_STATE__;
   const monitor = byId("codex-usage-monitor");
+  const rows = [{ model: "test", input: 1000000, cached: 0, output: 0, reasoning: 0, requests: 1 }];
+  const turnLedger = { number: 7, current: rows, total: rows, history: [{ number: 7, rows }] };
+  const sampleSpeed = value => state.updateUsage({ currentThreadId: thread, sources: { session: {
+    id: "session", status: "ready", turnLedger: { ...turnLedger, averageSpeed: parseFloat(value) }, metrics: [
+      { id: "turnOutputSpeed", value: "30.0 tok/s", running: true, subagentActive: true,
+        speedBreakdown: { combinedRate: 66.5, subagentRate: 24, combinedActive: true } },
+      { id: "lastOutputSpeed", value: "37.2 tok/s" },
+    ],
+  } } });
+  sampleSpeed("42.5 tok/s");
+  const shadow = monitor.shadowRoot;
+  shadow.querySelector(".usage-summary").click();
+  const clickLabel = text => [...shadow.querySelectorAll(".tm button")].find(b => b.textContent === text).click();
+  const barText = () => shadow.querySelector(".usage-summary").textContent;
+  assert.equal(shadow.querySelectorAll(".tm nav button").length, 4);
+  assert.equal(monitor.dataset.ledgerOpen, "false");
+  assert.equal(monitor.dataset.ledgerBar, "false");
+  assert.doesNotMatch(barText(), /第 7 轮|¥/);
+  clickLabel("用量与费用");
+  assert.match(shadow.querySelector(".tm-main").textContent, /1,000,000 Token/);
+  assert.doesNotMatch(shadow.querySelector(".tm-main").textContent, /¥|费用/);
+  clickLabel("计费设置");
+  const optIn = shadow.querySelector(".tm-main input[type=checkbox]");
+  assert.equal(optIn.checked, false);
+  optIn.click();
+  clickLabel("保存并重算");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pricing.enabled, true);
+  assert.match(barText(), /第 7 轮/);
+  assert.doesNotMatch(barText(), /¥/);
+  pricing = configured;
+  sampleSpeed("42.5 tok/s");
+  assert.doesNotMatch(barText(), /tok\/s/);
+  clickLabel("计费设置");
+  clickLabel("Token 输出速度");
+  clickLabel("保存并重算");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pricing.fields.at(-1), "speed");
+  assert.match(barText(), /42\.5 tok\/s/);
+  assert.doesNotMatch(barText(), /66\.5|37\.2/);
+  sampleSpeed("51.0 tok/s");
+  assert.match(barText(), /51\.0 tok\/s/);
+  assert.match(barText(), /第 7 轮.*¥4\.0000/);
+  state.updateUsage({ currentThreadId: other });
+  assert.doesNotMatch(monitor.shadowRoot.querySelector(".usage-summary").textContent, /第 7 轮/);
+  assert.doesNotMatch(barText(), /51\.0 tok\/s/);
+  shadow.querySelector(".usage-summary").click();
+  state.updateUsage({ currentThreadId: thread });
   const nav = () => byId("codex-usage-dashboard-nav");
   const toggle = () => monitor.shadowRoot.querySelector('[data-setting="showUsageDashboard"]');
   const view = () => byId("codex-usage-dashboard-page");

@@ -75,6 +75,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Backend heartbeat verification tests failed.' 
 if ($LASTEXITCODE -ne 0) { throw 'Slow startup recovery tests failed.' }
 & $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\desktop-recovery.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop update recovery tests failed.' }
+foreach ($suite in 'turn-ledger', 'pricing', 'pricing-settings', 'ledger-panel') {
+  & $node (Join-Path $root "tests\$suite.test.mjs")
+  if ($LASTEXITCODE -ne 0) { throw "$suite tests failed." }
+}
 & $node (Join-Path $root 'tests\usage-client.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Usage client tests failed.' }
 & $node (Join-Path $root 'tests\usage-history.mjs')
@@ -383,8 +387,9 @@ if (-not $SkipPackageTest) {
     $expectedItems = @()
     foreach ($item in $manifest) { $expectedItems += ([string]$item).Replace('/', '\') }
     $expected = @($expectedItems | Sort-Object)
+    if ($actual -match '(^|[\\/])(?:turn-)?pricing\.json$') { throw 'Personal pricing settings must not be packaged.' }
     if (Compare-Object $expected $actual) { throw 'Release archive content differs from the allowlist.' }
-    $text = ($actual | Where-Object { $_ -match '\.(?:js|mjs|json|md|ps1|txt)$' } | ForEach-Object {
+    $text = ($actual | Where-Object { $_ -match '\.(?:js|cjs|mjs|json|md|ps1|txt)$' } | ForEach-Object {
       Get-Content -LiteralPath (Join-Path $packageRoot.FullName $_) -Raw
     }) -join "`n"
     foreach ($pattern in @('C:\\Users\\yang', 'E:\\codex', 'sk-[A-Za-z0-9_-]{20,}', 'Bearer\s+[A-Za-z0-9._-]{16,}')) {
