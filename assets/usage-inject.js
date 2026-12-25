@@ -220,9 +220,12 @@
     if (finiteNumber(source.lifetimeTokens)) metrics.push({ id: "lifetimeTokens", label: "累计 token", display: `累计 ${formatTokens(Number(source.lifetimeTokens))}`, detail: `累计 token：${formatTokens(Number(source.lifetimeTokens))}`, value: String(Math.max(0, Math.round(Number(source.lifetimeTokens)))), defaultVisible: false });
     return normalizeSource({ id: "official", label: "官方订阅", accountType: "subscription", status: source.status, error: source.error, fetchedAt: source.fetchedAt, metrics }, "official");
   };
+  const agentSummary = a => a && [a.count, a.days, a.peak].every(n => tokenCount(n) !== null)
+    ? { count:a.count, days:a.days, peak:a.peak } : null;
   const normalizeUsage = (value) => {
     const source = value && typeof value === "object" ? value : {};
-    const agents = source.weeklyAgents;
+    const agents = agentSummary(source.weeklyAgents);
+    if (agents && source.weeklyAgents.previous) agents.previous = agentSummary(source.weeklyAgents.previous);
     const sources = {};
     if (source.sources && typeof source.sources === "object") {
       for (const [id, item] of Object.entries(source.sources)) {
@@ -241,8 +244,7 @@
     return {
       schemaVersion: finiteNumber(source.schemaVersion) ? Number(source.schemaVersion) : 1,
       usageHistory: source.usageHistory && typeof source.usageHistory === "object" ? source.usageHistory : null,
-      weeklyAgents: agents && [agents.count, agents.days, agents.peak].every(n => tokenCount(n) !== null)
-        ? { count: agents.count, days: agents.days, peak: agents.peak } : null,
+      weeklyAgents: agents,
       currentThreadId: THREAD_ID_PATTERN.test(String(source.currentThreadId || ""))
         ? String(source.currentThreadId).toLowerCase()
         : null,

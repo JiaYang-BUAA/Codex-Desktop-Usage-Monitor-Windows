@@ -222,10 +222,11 @@ try {
   await client.refresh();
   assert.equal(client.view.quotaObservedAt,null,'cached quota must not become a new observation on read failure');
 
-  const dom=new JSDOM('<div id="host"></div>',{runScripts:'outside-only',pretendToBeVisual:true});
+  const dom=new JSDOM('<div id="host"></div>',{runScripts:'outside-only',pretendToBeVisual:true,url:'https://codex.local/'});
   const w=dom.window,host=w.document.getElementById('host');
   host.attachShadow({mode:'open'}).innerHTML='<div class="usage-popover"><div class="usage-columns"><div class="usage-column-meta"><button class="usage-settings-trigger" data-toggle-settings>设置</button></div></div></div>';
-  w.eval(await fs.readFile(new URL('../assets/usage-history.js',import.meta.url),'utf8'));
+  const historyScript = await fs.readFile(new URL('../assets/usage-history.js',import.meta.url),'utf8');
+  w.eval(historyScript);
   const today=new Date();today.setHours(1,0,0,0);const sampleTime=Math.min(+today,Date.now()-60000);
   const data={updatedAt:now,tokenBuckets:[{start:sampleTime,totalTokens:500}],quotaSamples:[{at:sampleTime,secondaryRemaining:0,secondaryResetsAt:1},{at:sampleTime+1000,secondaryRemaining:100,secondaryResetsAt:2}]};
   const render=w.__CODEX_USAGE_MONITOR_MODULES__.history.render;
@@ -298,8 +299,10 @@ try {
   const bucket = (day, hour, totalTokens = 10) => ({start: +new Date(2026, 11, 14 + day, hour), totalTokens});
   const repeated = (days, hours) => days.flatMap(day => hours.map(h => bucket(day,h)));
   const titleNodes = () => [...host.shadowRoot.querySelectorAll('.usage-activity-footer [data-title]')];
+  const badgeKey = 'codex-usage-monitor-badges-v1';
   let revision = 0;
   const profileTitles = (tokenBuckets, english = false, profile) => {
+    w.localStorage.removeItem(badgeKey);
     renderCharts(host, {updatedAt: ++revision, tokenBuckets}, english, true, profile);
     return titleNodes().map(node => node.textContent.trim());
   };
@@ -366,6 +369,7 @@ try {
     assert.equal(profileTitles(week,false,{agents:{count,days:peak ? count / peak : 0,peak}})[3],name);
   }
   assert.equal(profileTitles(week,false,{agents:null})[3],'探索中');
+  w.localStorage.removeItem(badgeKey);
   const sameHistory = {updatedAt:revision, tokenBuckets:week};
   titleNodes()[3].focus();
   renderCharts(host,sameHistory,false,true,profile);
@@ -376,6 +380,125 @@ try {
   renderCharts(host,sameHistory,false,true,{...profile,lifetime:1e8});
   host.shadowRoot.querySelector('[data-history-close]').click();
   assert.match(titleNodes()[2].textContent,/Token 富豪/);
+
+  // Pick the strongest qualifying time band, but keep the runner-up in the tooltip.
+  assert.equal(titles(repeated(five,[9,10,11,14,15,16,22,23]))[0], '标准打工人');
+  assert.match(tipFor(titleNodes()[0]).textContent, /夜猫子/);
+  assert.deepEqual(titles(repeated(allDays,[13,14,15,16,17,22])), ['午后起飞','连招大师']);
+  assert.equal(titles(repeated(five,[8,9]))[0], '早八战士');
+  assert.equal(titles(repeated(five,[6,22]))[0], '早晚双修');
+  assert.equal(titles(Array.from({length:24},(_,h)=>bucket(h%7,h)))[0], '钟点收集家');
+  assert.equal(titles(repeated(five,[10,11,17,18]))[1], '梅开二度');
+  const relay = [...repeated([0,2,4,6],[23]), ...repeated([1,3,5],[0])];
+  assert.equal(titles(relay)[1], '跨日接力');
+  assert.notEqual(titles([...relay.slice(0,-1),bucket(5,1)])[1], '跨日接力', '01:00 is not adjacent to 23:00');
+
+  const dailyHundredM = allDays.map(day => bucket(day,14,1e8));
+  const company = {lifetime:1e10, agents:{count:192,days:7,peak:66}};
+  assert.deepEqual(profileTitles(dailyHundredM,false,company).slice(2), ['日更一亿','一人公司']);
+  assert.match(tipFor(titleNodes()[2]).textContent, /Token 黑洞/);
+  assert.deepEqual(profileTitles(dailyHundredM,true,company).slice(2), ['100M a day','One-person firm']);
+  const nearMiss = [...dailyHundredM.slice(0,-1),bucket(6,14,1e8-1)];
+  assert.equal(profileTitles(nearMiss,false,company)[2], '亿级暴击');
+  assert.match(tipFor(titleNodes()[2]).textContent,/12\/14 14:00/);
+  for (const [amount,name] of [[1e8,'亿点点'],[5e8,'算力巨鳄'],[1e9,'十亿吞金兽']]) {
+    const spread = Array.from({length:20},(_,i)=>bucket(i%5,9+Math.floor(i/5),amount/20));
+    assert.equal(profileTitles(spread,false,company)[2],name);
+  }
+  const burst = n => [bucket(0,12,n), ...repeated([1,2],[10,11,12]).map(b=>({...b,totalTokens:100_000}))];
+  assert.equal(profileTitles(burst(900_000))[2],'一发入魂');
+  assert.notEqual(profileTitles(burst(899_999))[2],'一发入魂');
+  for (const [count,days,peak,name] of [
+    [100,5,25,'百团大战'], [90,3,50,'撒豆成兵'], [1000,6,200,'千军万马'], [7,7,1,'每日一召'],
+    [12,3,9,'一键摇人'], [2,1,2,'左右护法'], [3,1,3,'三剑客'],
+  ]) {
+    assert.equal(profileTitles(week,false,{agents:{count,days,peak}})[3], name);
+  }
+
+  // Keep the same browser-local history through refreshes, renderer replacement
+  // and new side panels. All fixtures below use local dates, not elapsed hours.
+  const rolling = Array.from({length:19},(_,i)=>i).flatMap(day =>
+    [13,14,15,16,17,22].map(h => bucket(day,h,h === 14 ? 2e8 : 10)));
+  const show = (day, tokenBuckets, profile, {hour=23,english=false,panel=host}={}) => {
+    w.Date.now = () => +new Date(2026,11,14 + day,hour,30);
+    w.__CODEX_USAGE_MONITOR_MODULES__.history.renderCharts(panel,{updatedAt:++revision,tokenBuckets},english,true,profile);
+    return [...panel.shadowRoot.querySelectorAll('[data-title]')].map(n=>n.textContent.trim());
+  };
+  const tip = index => tipFor(titleNodes()[index]).textContent;
+  w.localStorage.removeItem(badgeKey);
+  const initial = show(6,rolling,company);
+  assert.deepEqual(initial,['午后起飞','连招大师','日更一亿','一人公司']);
+  assert.ok(w.localStorage.getItem(badgeKey));
+  assert.match(tip(1),/全勤劳模/);
+  assert.doesNotMatch(tip(1),/马拉松选手/);
+  for (const title of ['亿级暴击','十亿吞金兽','Token 黑洞']) assert.ok(tip(2).includes(title),title);
+  assert.doesNotMatch(tip(2),/算力巨鳄|亿点点|Token 巨鲸|亿万富翁|Token 富豪/);
+  for (const title of ['撒豆成兵','百团大战']) assert.ok(tip(3).includes(title),title);
+  assert.doesNotMatch(tip(3),/项目经理|Agent 军团指挥官|AI 工厂厂长|多线程大脑/);
+  assert.deepEqual(show(6,rolling,company),initial);
+  assert.deepEqual(show(7,rolling,company,{english:true}).slice(2),['100M a day','One-person firm']);
+  const side = w.document.body.appendChild(w.document.createElement('div'));
+  side.dataset.open = 'true';
+  side.dataset.sideChat = 'true';
+  side.attachShadow({mode:'open'}).innerHTML = '<div class="usage-columns"></div>';
+  assert.deepEqual(show(8,rolling,company,{panel:side}),initial);
+  const thirdDay = show(8,rolling,company);
+  assert.deepEqual(thirdDay,initial);
+  const next = show(9,rolling,company,{hour:22});
+  assert.notEqual(next[3],initial[3],'three local dates elapsed even before 72 hours');
+  w.eval(historyScript);
+  assert.deepEqual(show(9,rolling,company,{panel:side}),next);
+  assert.deepEqual(show(10,rolling,company),next);
+  const third = show(12,rolling,company);
+  assert.deepEqual(new Set([initial[3],next[3],third[3]]),new Set(['一人公司','撒豆成兵','百团大战']));
+  const fourth = show(15,rolling,company);
+  assert.equal(fourth[3],initial[3],'after every candidate has appeared, display the least recent one');
+  assert.deepEqual(new Set([initial,next,third,fourth].map(a=>a[2])),new Set(['日更一亿','亿级暴击','十亿吞金兽','Token 黑洞']));
+  assert.equal(show(15,rolling,{agents:{count:2,days:1,peak:2}})[3],'左右护法','switch immediately on lost eligibility');
+  side.remove();
+
+  const complete = rolling.filter(b => b.start <= chartNow);
+  const six = {count:126,days:6,peak:30};
+  w.localStorage.removeItem(badgeKey);
+  show(6,complete,company);
+  const midnight = show(7,complete,{agents:{...six,previous:company.agents}},{hour:0});
+  assert.deepEqual(midnight.slice(1),['连招大师','日更一亿','一人公司']);
+  for(const i of [1,2,3]) assert.match(tip(i),/截至昨日/);
+  assert.equal(host.shadowRoot.querySelectorAll('[data-activity-slot]').length,168);
+  assert.equal(host.shadowRoot.querySelectorAll('[data-activity-slot]:not([data-level="missing"]):not([data-level="future"])').length,36,
+    'the grace window never adds an eighth day to the live heatmap');
+  const expired = show(8,complete,{agents:{count:105,days:5,peak:30,previous:six}},{hour:0});
+  for(const i of [1,2,3]) assert.notEqual(expired[i],midnight[i],'missing yesterday expires the grace period');
+
+  w.localStorage.removeItem(badgeKey);
+  const dailyAgent = {count:7,days:7,peak:1};
+  show(6,week,{agents:dailyAgent});
+  const sixAgents = {count:6,days:6,peak:1};
+  const grace = show(7,week,{agents:{...sixAgents,previous:dailyAgent}},{hour:0});
+  assert.equal(grace[1],'全勤劳模');
+  assert.equal(grace[3],'每日一召');
+  for(const i of [1,3]) assert.match(tip(i),/截至昨日/);
+  const back = show(7,[...week,bucket(7,1)],{agents:{...dailyAgent,previous:dailyAgent}},{hour:1});
+  for(const i of [1,3]) {
+    assert.equal(back[i],grace[i]);
+    assert.doesNotMatch(tip(i),/截至昨日/,'today now qualifies in its own right');
+  }
+  const missed = show(9,[...week,bucket(7,1)],{agents:{count:5,days:5,peak:1,previous:sixAgents}},{hour:0});
+  for(const i of [1,3]) assert.notEqual(missed[i],grace[i]);
+
+  // An existing value can remain readable while writes fail due to a full store.
+  w.localStorage.removeItem(badgeKey);
+  const write = w.Storage.prototype.setItem;
+  w.Storage.prototype.setItem = () => { throw new w.DOMException('Full','QuotaExceededError'); };
+  try {
+    assert.equal(show(6,rolling,company)[3], '一人公司');
+    const alternate = show(9,rolling,company)[3];
+    assert.notEqual(alternate, '一人公司');
+    assert.equal(show(10,rolling,company)[3], alternate);
+  } finally { w.Storage.prototype.setItem = write; }
+  show(12,rolling,company);
+  assert.ok(w.localStorage.getItem(badgeKey));
+
   renderCharts(host, null, false, false);
   assert.equal(titleNodes().length,0);
   w.Date.now = Date.now;

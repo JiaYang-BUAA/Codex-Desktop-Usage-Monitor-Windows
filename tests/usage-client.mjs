@@ -889,6 +889,7 @@ const weeklyRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-weekly-agents
 try {
   let clock = new Date(2026, 11, 20, 12).getTime(), changed = 0;
   const first = new Date(2026, 11, 14).getTime();
+  const previousFirst = new Date(2026, 11, 13).getTime();
   const v7 = at => uuidAt(at).replace("-0000-0000-", "-7000-8000-");
   const root = v7(first - 2), child = v7(first), nested = v7(first + 1);
   const spawned = parent => ({ source: { subagent: { thread_spawn: { parent_thread_id: parent } } } });
@@ -897,19 +898,23 @@ try {
   write("main", root);
   write("fork", v7(clock), { forked_from_id: root });
   write("old", v7(first - 1), spawned(root));
+  write("expired", v7(previousFirst - 1), spawned(root));
   write("self", v7(clock - 1), spawned(v7(clock - 1)));
   const tracker = new LocalCodexTokenTracker({ sessionRoot: weeklyRoot, counterPath: null,
     now: () => clock, onUpdate: () => { changed++; } });
   assert.equal((await tracker.refresh()).weeklyAgents, null, "partial header discovery is not a zero count");
   tracker.setCurrentThreadId(root);
-  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 0, days: 0, peak: 0 });
+  assert.deepEqual((await tracker.refresh()).weeklyAgents,
+    { count: 0, days: 0, peak: 0, previous: { count: 1, days: 1, peak: 1 } });
   write("child", child, spawned(root));
   write("rotated", child, spawned(root));
   write("nested", nested, spawned(child));
   write("other-project", uuidAt(first - 1000), spawned("another-parent"));
   write("future", v7(clock + 1000), spawned(root));
   const view = await tracker.refresh();
-  assert.deepEqual(view.weeklyAgents, { count: 3, days: 2, peak: 2 });
+  const previous = { count: 3, days: 2, peak: 2 };
+  assert.deepEqual(view.weeklyAgents, { count: 3, days: 2, peak: 2, previous },
+    "both windows count the nested agent but ignore the duplicate header");
   assert.equal((await tracker.refresh()).weeklyAgents, view.weeklyAgents, "reuse the discovery summary");
   const history = { days: [] };
   let published;
@@ -920,10 +925,18 @@ try {
   assert.deepEqual(published.weeklyAgents, view.weeklyAgents);
   const before = changed;
   clock += 1000;
-  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 4, days: 2, peak: 2 });
+  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 4, days: 2, peak: 2, previous });
   assert.equal(changed, before + 1, "agent-only changes reach open windows");
+  write("late-previous", v7(previousFirst), spawned(root));
+  assert.deepEqual((await tracker.refresh()).weeklyAgents,
+    { count: 4, days: 2, peak: 2, previous: { count: 4, days: 2, peak: 2 } });
+  assert.equal(changed, before + 2, "an update to the previous window alone reaches open windows");
   clock = new Date(2026, 11, 21).getTime();
-  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 2, days: 1, peak: 2 });
+  const yesterday = { count: 4, days: 2, peak: 2 };
+  assert.deepEqual((await tracker.refresh()).weeklyAgents, { count: 2, days: 1, peak: 2, previous: yesterday });
+  write("midnight", v7(clock), spawned(child));
+  assert.deepEqual((await tracker.refresh()).weeklyAgents,
+    { count: 3, days: 2, peak: 2, previous: yesterday }, "new midnight activity only enters the current window");
 } finally { rmSync(weeklyRoot, { recursive: true, force: true }); }
 
 const recordsRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-responses-"));

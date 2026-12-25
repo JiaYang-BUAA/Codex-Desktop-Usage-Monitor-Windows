@@ -74,29 +74,34 @@
     .usage-activity-sample{display:inline-block;width:8px;height:8px}.usage-activity-sample[data-level="missing"]{margin-left:4px}
     .usage-titles{position:relative;display:grid;grid-template-columns:repeat(4,max-content);justify-items:end;
       gap:6px;margin-left:auto;text-align:left}
-    .usage-title-pair{display:flex}
-    .usage-title{--ink:#6341a2;display:inline-flex;align-items:center;gap:4px;cursor:help;white-space:nowrap;
+    .usage-title-pair{display:flex;--ink:#6341a2}
+    .usage-title{display:inline-flex;align-items:center;gap:4px;cursor:help;white-space:nowrap;
       font:inherit;font-size:10px;font-weight:600;line-height:16px;padding:1px 7px;border-radius:6px;
       color:var(--ink);background:color-mix(in srgb,currentColor 9%,transparent)}
-    .usage-title[data-title="rhythm"]{--ink:#087263}
-    .usage-title[data-title="tokens"]{--ink:#955108}
-    .usage-title[data-title="agents"]{--ink:#205caa}
+    .usage-title-pair[data-kind="rhythm"]{--ink:#087263}
+    .usage-title-pair[data-kind="tokens"]{--ink:#955108}
+    .usage-title-pair[data-kind="agents"]{--ink:#205caa}
     .usage-title svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
     .usage-title:hover,.usage-title:focus-visible{outline:1px solid currentColor;outline-offset:1px}
     .usage-title-tip{display:none;position:absolute;z-index:2;left:50%;transform:translateX(-50%);bottom:calc(100% + 5px);pointer-events:none;
       box-sizing:border-box;width:min(256px,96cqi);padding:8px 10px;border-radius:8px;font-size:11px;line-height:1.55;
       color:CanvasText;background:Canvas;border:1px solid color-mix(in srgb,currentColor 18%,transparent);
       box-shadow:0 3px 12px rgba(0,0,0,.14);overflow-wrap:anywhere}
-    .usage-title-tip strong{display:block;margin-bottom:2px}.usage-title-tip small{display:block;opacity:.72;font-size:10px;margin-top:3px}
+    .usage-title-tip strong{display:block;margin-bottom:3px;color:var(--ink)}
+    .usage-title-tip small{display:block;opacity:.8;font-size:10px;margin-top:4px}
+    .usage-earned{display:block;margin-top:6px;padding-top:5px;border-top:1px solid color-mix(in srgb,currentColor 14%,transparent);font-size:10px}
+    .usage-earned b{color:var(--ink)}.usage-earned>span{display:flex;gap:6px;justify-content:space-between}
+    .usage-earned>span>span:last-child{text-align:right;opacity:.8;font-variant-numeric:tabular-nums}
     .usage-title:hover + .usage-title-tip,.usage-titles:not(:has(.usage-title:hover)) .usage-title:focus-visible + .usage-title-tip{display:block}
     @container (max-width:440px){
       .usage-title{padding-inline:4px;gap:3px}
       .usage-titles{gap:4px}
       .usage-title-tip{left:auto;right:0;transform:none}
     }
+    @container (max-width:410px){.usage-titles[lang="en"]{grid-template-columns:repeat(2,max-content)}}
     @container (max-width:369px){.usage-titles{grid-template-columns:repeat(2,max-content)}}
-    @media(prefers-color-scheme:dark){.usage-title{--ink:#cbb3ff}.usage-title[data-title="rhythm"]{--ink:#78dbc7}
-      .usage-title[data-title="tokens"]{--ink:#ffbf70}.usage-title[data-title="agents"]{--ink:#8fc0ff}}
+    @media(prefers-color-scheme:dark){.usage-title-pair{--ink:#cbb3ff}.usage-title-pair[data-kind="rhythm"]{--ink:#78dbc7}
+      .usage-title-pair[data-kind="tokens"]{--ink:#ffbf70}.usage-title-pair[data-kind="agents"]{--ink:#8fc0ff}}
     @media(forced-colors:active){.usage-title{outline:1px solid CanvasText}}
     .usage-activity-detail{margin:5px 0 0;font-size:10px;font-variant-numeric:tabular-nums}
     @media(prefers-color-scheme:dark){.usage-activity{--activity-0:#353041;--activity-1:#52446f;--activity-2:#7960a5;
@@ -107,8 +112,8 @@
 
   function dailyRows(data, now) {
     const today = new Date(now);
-    const rows = Array.from({ length: 7 }, (_, index) => ({
-      day: new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6 + index),
+    const rows = Array.from({ length: 8 }, (_, index) => ({
+      day: new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7 + index),
       values: Array(24).fill(null),
       buckets: [],
     }));
@@ -126,10 +131,44 @@
     return rows;
   }
 
-  // Count occupied clock hours, not hours spent at the keyboard. A night
-  // spanning midnight counts once. No additional history query is needed.
-  function activityTitles(rows, english, text, { lifetime, agents } = {}) {
-    const days = rows.map(({day, values}) => {
+  // All windows share one local record of badge IDs and local calendar dates.
+  // Read it when rendering the heatmap, and write once only when a choice changes.
+  const rotationKey = "codex-usage-monitor-badges-v1";
+  let unsavedRotation = null;
+  function badgeRotation(day, visible) {
+    const today = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate()) / 86400000;
+    let state;
+    try { state = unsavedRotation || JSON.parse(localStorage.getItem(rotationKey) || "{}"); }
+    catch { state = {}; }
+    if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
+    let changed = false;
+    function choose(key, options) {
+      if (!options.length) return null;
+      const old = state[key];
+      const seen = old?.seen && typeof old.seen === "object" ? old.seen : {};
+      const current = options.find(item => item.id === old?.id);
+      const valid = n => Number.isInteger(n) && n > 0 && n <= today;
+      if (current && valid(old.since) && (today - old.since < 3 || options.length === 1)) return current;
+      const last = item => valid(seen[item.id]) ? seen[item.id] : -1;
+      const pool = options.filter(item => item !== current || options.length === 1);
+      const pick = pool.reduce((best,item) => last(item) < last(best) ? item : best);
+      if (visible) {
+        state[key] = { id:pick.id, since:today, seen:{ ...seen, [pick.id]:today } };
+        changed = true;
+      }
+      return pick;
+    }
+    function save() {
+      if (!changed) return;
+      try { localStorage.setItem(rotationKey, JSON.stringify(state)); unsavedRotation = null; }
+      catch { unsavedRotation = state; }
+    }
+    return { choose, save };
+  }
+
+  function activityTitles(rows, previousDay, visible, english, text, { lifetime, agents } = {}) {
+    // Count occupied clock hours. The extra date is used only for streaks.
+    function summarize({ day, values }) {
       const hours = activityHours.filter(h => values[h] > 0);
       let run = 0, longest = 0;
       for (const h of activityHours) {
@@ -137,34 +176,47 @@
         longest = Math.max(longest, run);
       }
       return { hours, longest, weekday: day.getDay() !== 0 && day.getDay() !== 6,
-        tokens: hours.reduce((n, h) => n + values[h], 0) };
-    });
+        tokens: hours.reduce((n,h) => n + values[h], 0) };
+    }
+    const rotation = badgeRotation(rows[6].day, visible);
+    const days = rows.map(summarize);
+    const prior = [summarize(previousDay), ...days.slice(0,6)];
     const active = days.filter(d => d.hours.length);
     const slots = active.reduce((n,d) => n + d.hours.length, 0);
     const count = test => active.filter(test).length;
-    const pct = n => Math.round(100 * n / slots) + "%";
+    const pct = n => Math.round(100*n/slots) + "%";
     const enough = active.length >= 3 && slots >= 6;
-    const pending = [text("探索中", "Exploring"), text(
-      `近 7 天有 ${active.length} 天、${slots} 个小时记录到用量。至少需要 3 天、6 个不同的小时才能判断。`,
-      `Usage in ${slots} hourly slots across ${active.length} days. At least 6 slots across 3 days are needed.`)];
+    const pending = text(`近 7 天有 ${active.length} 天、${slots} 个小时记录到用量。至少需要 3 天、6 个不同的小时才能判断。`,
+      `Usage in ${slots} hourly slots across ${active.length} days. At least 6 slots across 3 days are needed.`);
+    const grace = text("截至昨日的 7 天", "7 days through yesterday");
+    const amount = n => tokenDetail(n, english).replace(/\.00亿$/, "亿");
+    const item = (id, name, detail, fact, symbol, note) => ({id, name, detail, fact, symbol, note});
+    const dayCount = n => text(`${n} 天`, `${n} days`);
+
     function schedule() {
-      if (!enough) return pending;
+      const choices = [];
+      if (!enough) return choices;
+      if (new Set(active.flatMap(d => d.hours)).size === 24) choices.push(item("clock", text("钟点收集家","Clock collector"),
+        text("把近 7 天的记录叠在一起，24 个钟点全都点亮了。","All 24 hours of the clock lit up across the week."), "24/24"));
       const full = count(d => d.hours.length >= 16);
-      if (full >= 3) return [text("全天候选手", "All-rounder"), text(
-        `有 ${full} 天的用量分布在至少 16 个不同小时，早晚都很活跃。`,
-        `Usage spanned at least 16 distinct hours on ${full} days.`)];
+      if (full >= 3) choices.push(item("full", text("全天候选手","All-rounder"),
+        text(`有 ${full} 天的用量分布在至少 16 个不同小时。`,`Usage spanned at least 16 distinct hours on ${full} days.`), dayCount(full)));
+      const split = count(d => d.hours.some(h => h >= 5 && h < 9) && d.hours.at(-1) >= 22);
+      if (split >= 4) choices.push(item("split", text("早晚双修","Dawn to dusk"),
+        text(`有 ${split} 天在 05:00–09:00 和 22:00 以后都有记录。`,`Active at 05:00–09:00 and from 22:00 on ${split} days.`), dayCount(split)));
       const periods = [
         [22, 6, .60, text("美式作息", "Night shift")],
         [2, 5, .20, text("修仙选手", "Up till dawn")],
         [22, 2, .20, text("夜猫子", "Night owl")],
+        [8, 10, .40, text("早八战士", "8 AM club"), false, 4],
         [5, 9, .30, text("晨型选手", "Early bird")],
         [12, 14, .25, text("午休卷王", "Lunch sprinter")],
+        [13, 18, .40, text("午后起飞", "Afternoon ace"), false, 4],
         [18, 22, .35, text("下班才是开始", "After hours")],
         [9, 18, .55, text("标准打工人", "Office regular"), true],
       ];
-      for (const [from, to, share, name, weekdays] of periods) {
-        // Reserve the broad night-shift title for usage on both sides of
-        // 02:00. A narrow late-evening or pre-dawn peak has its own title.
+      const matches = [];
+      for (const [from, to, share, name, weekdays, minimum = 3] of periods) {
         if (from === 22 && to === 6 && (count(d => d.hours.some(h => h >= 22 || h < 2)) < 3
           || count(d => d.hours.some(h => h >= 2 && h < 6)) < 3)) continue;
         const dates = new Set();
@@ -178,111 +230,182 @@
             }
           }
         });
-        if (dates.size < 3 || hits / slots < share) continue;
+        if (dates.size < minimum || hits / slots < share) continue;
         const range = [from, to].map(h => String(h).padStart(2, "0") + ":00").join("–");
         const unit = weekdays ? "个工作日" : from > to ? "个夜间时段" : "天";
-        return [name, text(
+        const symbol = from === 22 || from === 2 ? "moon" : from === 13 ? "plane" : from === 5 || from === 8 ? "sun" : null;
+        matches.push({ hits, choice:item(`period-${from}-${to}`, name, text(
           `${range} 的用量覆盖 ${dates.size} ${unit}。共 ${slots} 个小时有记录，其中 ${hits} 个在这个时段，占 ${pct(hits)}。`,
-          `Usage during ${range} on ${dates.size} ${weekdays ? "weekdays" : from > to ? "nights" : "days"}. That’s ${hits} of ${slots} active hours (${pct(hits)}).`)];
+          `Usage during ${range} on ${dates.size} ${weekdays ? "weekdays" : from > to ? "nights" : "days"}. That’s ${hits} of ${slots} active hours (${pct(hits)}).`),
+          `${range} · ${pct(hits)}`, symbol) });
       }
-      return [text("随缘玩家", "Free spirit"), text(
-        `${active.length} 天内有 ${slots} 个小时记录到用量，尚无固定的高频时段。`,
-        `${slots} active hours across ${active.length} days, with no clear time of day.`)];
+      choices.push(...matches.sort((a,b) => b.hits - a.hits).map(m => m.choice));
+      if (!choices.length) choices.push(item("free", text("随缘玩家","Free spirit"),
+        text(`${active.length} 天有 ${slots} 个小时记录到用量，尚无固定的高频时段。`,`${slots} active hours across ${active.length} days, with no clear time of day.`)));
+      return choices;
     }
+
     function rhythm() {
-      if (!enough) return pending;
+      const choices = [];
+      if (!enough) return choices;
       const weekend = active.filter(d => !d.weekday);
-      const weekendSlots = weekend.reduce((n,d) => n + d.hours.length, 0);
-      if (weekend.length === 2 && weekendSlots >= slots / 2) return [text("周末战士", "Weekend warrior"), text(
-        `周六、周日都有用量。共 ${slots} 个小时有记录，其中 ${weekendSlots} 个在周末，占 ${pct(weekendSlots)}。`,
-        `Both weekend days were active and accounted for ${pct(weekendSlots)} of active hours (${weekendSlots}/${slots}).`)];
+      const weekendSlots = weekend.reduce((n,d) => n+d.hours.length, 0);
+      if (weekend.length === 2 && weekendSlots >= slots/2) choices.push(item("weekend", text("周末战士","Weekend warrior"),
+        text(`周六、周日都有用量，周末占全部活跃小时的 ${pct(weekendSlots)}。`,`Both weekend days were active and accounted for ${pct(weekendSlots)} of active hours.`),pct(weekendSlots)));
       const longDays = count(d => d.hours.some(h => h >= 6 && h <= 9) && d.hours.at(-1) >= 21);
-      if (longDays >= 5 && active.length >= 6) return [text("996 选手", "Long days"), text(
-        `${active.length} 天有用量，其中 ${longDays} 天在 06:00–10:00 和 21:00 以后都有记录。`,
-        `Active on ${active.length} days, with usage during 06:00–10:00 and after 21:00 on ${longDays} of them.`)];
-      if (active.length === 7) return [text("全勤劳模", "Perfect week"), text(
-        "连续 7 天都有用量，工作日和周末都没缺席。", "Usage was recorded on all 7 days, including the weekend.")];
+      if (longDays >= 5 && active.length >= 6) choices.push(item("996",text("996 选手","Long days"),
+        text(`${active.length} 天有用量，其中 ${longDays} 天在 06:00–10:00 和 21:00 以后都有记录。`,`Active on ${active.length} days, with morning and late evening usage on ${longDays}.`),dayCount(longDays)));
+      const relays = days.slice(1).filter((d,i) => days[i].hours.at(-1) === 23 && d.hours[0] === 0).length;
+      if (relays >= 3) choices.push(item("relay",text("跨日接力","Midnight relay"),
+        text(`有 ${relays} 次连亮了 23 点和次日 0 点两格。`,`The 23:00 and following 00:00 slots both lit up on ${relays} nights.`),text(`${relays} 次`,`${relays} nights`)));
+      const all = active.length === 7;
+      const priorAll = prior.every(d => d.hours.length);
+      const combos = week => week.filter(d => d.longest >= 5).length;
+      const comboWeek = all && combos(days) >= 4 ? days : priorAll && combos(prior) >= 4 ? prior : null;
+      if (comboWeek) {
+        const best = Math.max(...comboWeek.map(d => d.longest));
+        const hits = combos(comboWeek);
+        choices.push(item("combo", text("连招大师","Combo master"),text(
+          `连续 7 天全勤，其中 ${hits} 天至少连亮 5 格。单日最长连击为 ${best} 格。`,
+          `Active all 7 days. ${hits} days with runs of 5+ slots. Best run: ${best} slots.`),
+          comboWeek === prior ? grace : text(`${hits} 天连亮 5 格以上`,`${hits} days with 5+ slots`),"bolt",comboWeek === prior ? grace : null));
+      }
+      const breaks = count(d => d.hours.some((h,i,a) => h >= 16 && a[i-1] >= 5 && a[i-1] < 12));
+      if (breaks >= 4) choices.push(item("breaks",text("梅开二度","Second wind"),
+        text(`有 ${breaks} 天上午就有记录，12:00–16:00 留白，到了 16 点后又有一波。`,`On ${breaks} days, activity resumed at or after 16:00 following a midday break.`),dayCount(breaks)));
+      if (all || priorAll) choices.push(item("perfect", text("全勤劳模","Perfect week"),
+        text("连续 7 天都有用量，工作日和周末都没缺席。","Usage was recorded on all 7 days, including the weekend."),all ? dayCount(7) : grace,null,all ? null : grace));
       const office = count(d => d.weekday && d.hours.every(h => h >= 9 && h < 18));
-      if (office >= 4 && weekendSlots === 0) return [text("朝九晚五", "Nine to five"), text(
-        `${office} 个工作日的用量全部集中在 09:00–18:00，周末暂无用量记录。`,
-        `Usage stayed within 09:00–18:00 on ${office} weekdays, with no weekend usage recorded.`)];
-      const longRuns = count(d => d.longest >= 4);
-      if (longRuns >= 3) return [text("马拉松选手", "Marathoner"), text(
-        `有 ${longRuns} 天出现连续 4 小时或更长的用量记录。`,
-        `Usage was recorded in at least 4 consecutive hourly slots on ${longRuns} days.`)];
+      if (office >= 4 && !weekendSlots) choices.push(item("office",text("朝九晚五","Nine to five"),
+        text(`${office} 个工作日的用量全部集中在 09:00–18:00，周末暂无用量记录。`,`Usage stayed within 09:00–18:00 on ${office} weekdays with no weekend usage.`),dayCount(office)));
+      const runs = count(d => d.longest >= 4);
+      if (!comboWeek && runs >= 3) choices.push(item("marathon",text("马拉松选手","Marathoner"),
+        text(`有 ${runs} 天出现连续 4 小时或更长的用量记录。`,`At least 4 consecutive hourly slots on ${runs} days.`),dayCount(runs)));
       const volumes = active.map(d => d.tokens).sort((a,b) => b-a);
       const top = (volumes[0] + volumes[1]) / volumes.reduce((a,b) => a+b);
-      if (active.length >= 4 && top >= .7) return [text("爆发型选手", "Sprinter"), text(
-        `用量最高的两天贡献了近 7 天 ${Math.round(top * 100)}% 的 Token。`,
-        `The busiest two days accounted for ${Math.round(top * 100)}% of recorded tokens.`)];
+      if (active.length >= 4 && top >= .7) choices.push(item("sprint",text("爆发型选手","Sprinter"),
+        text(`用量最高的两天贡献了近 7 天 ${Math.round(top*100)}% 的 Token。`,`The busiest two days accounted for ${Math.round(top*100)}% of recorded tokens.`),`${Math.round(top*100)}%`));
       const scattered = count(d => d.weekday && d.hours.length >= 2 && d.longest === 1);
-      if (scattered >= 3) return [text("摸鱼大师", "Quick breaks"), text(
-        `有 ${scattered} 个工作日分多次出现用量，记录间都隔了至少一个小时。`,
-        `On ${scattered} weekdays, usage appeared in several separate, non-adjacent hours.`)];
-      if (slots <= 2 * active.length) return [text("佛系玩家", "Easygoing"), text(
-        `${active.length} 天共 ${slots} 个小时有记录，平均每个活跃日不超过 2 个小时。`,
-        `${slots} active hours across ${active.length} days, averaging at most 2 per active day.`)];
-      return [text("稳步推进", "Steady pace"), text(
-        `近 7 天中有 ${active.length} 天出现用量，共覆盖 ${slots} 个小时。`,
-        `Usage covered ${slots} hourly slots across ${active.length} of the last 7 days.`)];
+      if (scattered >= 3) choices.push(item("scattered",text("摸鱼大师","Quick breaks"),
+        text(`有 ${scattered} 个工作日分多次出现用量，记录间都隔了至少一个小时。`,`Usage appeared in non-adjacent hours on ${scattered} weekdays.`),dayCount(scattered)));
+      if (slots <= 2 * active.length) choices.push(item("easy",text("佛系玩家","Easygoing"),
+        text(`${active.length} 天共 ${slots} 个小时有记录，平均每个活跃日不超过 2 个小时。`,`${slots} slots across ${active.length} days, at most 2 per day on average.`),text(`日均 ${(slots/active.length).toFixed(1)} 格`,`${(slots/active.length).toFixed(1)} slots/day`)));
+      if (!choices.length) choices.push(item("steady",text("稳步推进","Steady pace"),
+        text(`近 7 天中有 ${active.length} 天出现用量，共覆盖 ${slots} 个小时。`,`Usage covered ${slots} hourly slots across ${active.length} of the last 7 days.`)));
+      return choices;
     }
+
     function volume() {
-      const week = active.reduce((sum, d) => sum + d.tokens, 0);
-      const amount = n => tokenDetail(n, english).replace(/\.00亿$/, "亿");
-      const weekly = week ? text(`本机近 7 天记录了 ${amount(week)} Token。`, `Locally recorded in 7 days · ${amount(week)} tokens`)
-        : text("本机近 7 天暂无用量记录。", "No local usage recorded in the last 7 days.");
-      const tiers = [
-        [1e10, text("Token 黑洞", "Token vortex")],
-        [1e9, text("亿万富翁", "Billionaire")],
-        [1e8, text("Token 富豪", "Token tycoon")],
-      ];
-      for (const [limit, name] of tiers) {
-        if (lifetime >= limit) return [name, text(
-          `官方订阅累计使用 ${amount(lifetime)} Token，已达到 ${amount(limit)} 的门槛。`,
-          `Your subscription total of ${amount(lifetime)} tokens reached the ${amount(limit)} tier.`), weekly];
+      const choices = [];
+      const week = active.reduce((sum, d) => sum+d.tokens, 0);
+      const weekly = text(`本机近 7 天记录了 ${amount(week)} Token。`,`Locally recorded in 7 days · ${amount(week)} tokens`);
+      const daily = days.every(d => d.tokens >= 1e8) ? days : prior.every(d => d.tokens >= 1e8) ? prior : null;
+      if (daily) {
+        const minimum = amount(Math.min(...daily.map(d => d.tokens)));
+        const total = amount(daily.reduce((sum,d) => sum+d.tokens,0));
+        choices.push(item("daily",text("日更一亿","100M a day"),text(
+          `连续 7 天每天至少 1 亿 Token，合计 ${total}。最少的一天也有 ${minimum}。`,
+          `At least 100M tokens on each of 7 days. Total: ${total}. Quietest day: ${minimum}.`),
+          daily === prior ? grace : text(`最低 ${minimum}`,`Min. ${minimum}`),"medal",daily === prior ? grace : null));
       }
-      if (!week) return [text("探索中","Exploring"), weekly, text(
-        "近 7 天有用量记录或官方订阅累计达到 1 亿 Token 后显示称号。",
-        "Requires local usage in the last 7 days or 100M lifetime subscription tokens.")];
-      const [name, range] = week >= 5e7 ? [text("Token 巨鲸","Token whale"), text("达到 5000 万","50M or more")]
-        : week >= 1e7 ? [text("火力全开","Full throttle"), text("达到 1000 万","10M or more")]
-        : week >= 1e6 ? [text("精打细算","Token saver"), text("达到 100 万","1M or more")]
-        : [text("初出茅庐","Getting started"), text("不足 100 万","under 1M")];
-      return [name, weekly, text(`按本机近 7 天用量评定，本档${range} Token。`, `7-day local usage tier · ${range} tokens.`)];
+      const peak = Math.max(0,...rows.flatMap(row => row.values));
+      if (peak >= 1e8 || (enough && week >= 1e6 && peak / week >= .6)) {
+        const row = rows.find(r => r.values.includes(peak));
+        const time = `${row.day.getMonth()+1}/${row.day.getDate()} ${String(row.values.indexOf(peak)).padStart(2,"0")}:00`;
+        const big = peak >= 1e8;
+        choices.push(item(big ? "burst":"hit",big ? text("亿级暴击","100M burst") : text("一发入魂","One big hit"),text(
+          `${time} 这一格就用了 ${amount(peak)} Token，占近 7 天 ${amount(week)} 的 ${Math.round(100*peak/week)}%。`,
+          `The ${time} slot alone recorded ${amount(peak)} tokens, ${Math.round(100*peak/week)}% of the 7-day total (${amount(week)}).`),
+          text(`单小时 ${amount(peak)}`,`${amount(peak)} in one hour`),"bolt"));
+      }
+      const tier = [[1e9,"十亿吞金兽","Billion club"],[5e8,"算力巨鳄","Half a billion"],[1e8,"亿点点","Just 100M"],
+        [5e7,"Token 巨鲸","Token whale"],[1e7,"火力全开","Full throttle"],[1e6,"精打细算","Token saver"],[1,"初出茅庐","Getting started"]].find(([n]) => week >= n);
+      const lifetimeTier = [[1e10,"Token 黑洞","Token vortex"],[1e9,"亿万富翁","Billionaire"],[1e8,"Token 富豪","Token tycoon"]].find(([n]) => lifetime >= n);
+      if (tier) {
+        const [n,zh,en] = tier;
+        const name = text(zh,en);
+        const rule = n === 1 ? text("不足 100 万 Token。","Under 1M tokens.") : text(`本档至少 ${amount(n)} Token。`,`This tier starts at ${amount(n)} tokens.`);
+        choices.push(item(`week-${n}`,name,weekly,text(`7 天 ${amount(week)}`,`${amount(week)} in 7 days`),null,rule));
+      }
+      if (lifetimeTier) {
+        const [n,zh,en] = lifetimeTier;
+        const award = item(`lifetime-${n}`,text(zh,en),text(
+          `官方订阅累计使用 ${amount(lifetime)} Token，已达到 ${amount(n)} 的门槛。`,
+          `Your subscription total of ${amount(lifetime)} tokens reached the ${amount(n)} tier.`),
+          text(`累计 ${amount(lifetime)}`,`${amount(lifetime)} lifetime`),null,week ? weekly : null);
+        if (week < 1e8 && !daily && peak < 1e8 && choices.length <= 1) choices.unshift(award);
+        else choices.push(award);
+      }
+      return choices;
     }
     function teamwork() {
-      if (!agents || (!agents.count && !enough)) return [text("探索中","Exploring"), text(
-        "还没有足够的本机会话记录来判断子 Agent 的使用习惯。", "More local session records are needed to assess agent use.")];
-      const { count: n, days, peak } = agents;
-      if (!n) return [text("独行侠","Solo pilot"), text(
-        "近期有用量，但没有记录到新建的子 Agent。", "Recent activity, with no new subagents recorded."),
-        text("仅统计近 7 天本机可读的未归档会话。", "Based on local, unarchived sessions over 7 days.")];
-      const [name, rule] = n >= 30 ? [text("Agent 军团指挥官","Agent chief"),text("一周至少 30 个","30+ in a week")]
-        : n >= 12 ? [text("AI 工厂厂长","AI foreman"),text("一周至少 12 个","12+ in a week")]
-        : peak >= 5 ? [text("多线程大脑","Multitasker"),text("单日至少 5 个","5+ in a day")]
-        : n >= 4 ? [text("项目经理","Project lead"),text("一周至少 4 个","4+ in a week")]
-        : [text("团队协作","Team player"),text("一周 1–3 个","1–3 in a week")];
-      return [name, text(
-        `近 7 天新建 ${n} 个子 Agent，分布在 ${days} 天，单日最多 ${peak} 个。`,
-        `${n} new subagents across ${days} of the last 7 days, with up to ${peak} in one day.`),
-        text(`${rule} · 本机未归档会话去重，含嵌套任务。`, `${rule} · Distinct local, unarchived agents including nested ones.`)];
+      const choices = [];
+      if (!agents) return choices;
+      const {count:n, days:used, peak, previous} = agents;
+      const company = a => a?.days === 7 && a.count >= 100;
+      const daily = a => a?.days === 7 && a.count === 7;
+      function add(id,zh,en,rule,summary,source = agents,symbol) {
+        const {count,days,peak} = source;
+        const past = source !== agents;
+        const note = (past ? grace+" · " : "") + rule + text(" · 本机未归档会话去重，含嵌套任务。"," · Distinct local, unarchived agents including nested ones.");
+        choices.push(item(id,text(zh,en),text(
+          `7 天新建 ${count} 个子 Agent，分布在 ${days} 天，单日最多 ${peak} 个。`,
+          `${count} new subagents across ${days} of 7 days, with up to ${peak} in one day.`),past ? grace : summary,symbol,note));
+      }
+      const total = text(`7 天 ${n} 个`,`${n} in 7 days`);
+      const high = text(`单日 ${peak} 个`,`${peak} in one day`);
+      if (n >= 1000) add("thousand","千军万马","Legion",text("一周至少 1000 个","1,000+ in a week"),total);
+      if (company(agents) || company(previous)) add("company","一人公司","One-person firm",text("每天都在招人，一周至少 100 个","Hiring daily, 100+ in a week"),total,company(agents) ? agents : previous,"office");
+      if (peak >= 50) add("army","撒豆成兵","Instant army",text("单日至少 50 个","50+ in a day"),high);
+      if (n >= 100 && n < 1000) add("hundred","百团大战","Century club",text("一周至少 100 个","100+ in a week"),total);
+      if (daily(agents) || (daily(previous) && used === 6 && n === 6)) add("summon","每日一召","Daily summon",text("每天恰好 1 个","Exactly one a day"),dayCount(7),daily(agents) ? agents : previous);
+      if (n >= 12 && peak/n >= .75) add("rally","一键摇人","All hands",text("一周至少 12 个，至少四分之三集中在同一天","12+ in a week, 75% or more in one day"),`${Math.round(100*peak/n)}%`);
+      if (n >= 30 && n < 100) add("chief","Agent 军团指挥官","Agent chief",text("一周至少 30 个","30+ in a week"),total);
+      if (n >= 12 && n < 30) add("factory","AI 工厂厂长","AI foreman",text("一周至少 12 个","12+ in a week"),total);
+      if (peak >= 5 && peak < 50) add("multi","多线程大脑","Multitasker",text("单日至少 5 个","5+ in a day"),high);
+      if (n >= 4 && n < 12) add("lead","项目经理","Project lead",text("一周至少 4 个","4+ in a week"),total);
+      if (n === 3 && used === 1) add("trio","三剑客","Three musketeers",text("一周 3 个，同一天集齐","All three on the same day"),high);
+      else if (n === 2 && used === 1) add("duo","左右护法","Dynamic duo",text("一周 2 个，同一天集齐","Both on the same day"),high);
+      else if (n > 0 && n <= 3) add("team","团队协作","Team player",text("一周 1–3 个","1–3 in a week"),total);
+      if (!choices.length && !n && enough) choices.push(item("solo",text("独行侠","Solo pilot"),
+        text("近期有用量，但没有记录到新建的子 Agent。","Recent activity, with no new subagents recorded."),null,null,
+        text("仅统计近 7 天本机可读的未归档会话。","Based on local, unarchived sessions over 7 days.")));
+      return choices;
     }
-    function badge(key, label, [name, detail, note], icon) {
-      const title = esc(label + " · " + name);
-      return `<span class="usage-title-pair"><span class="usage-title" role="img" tabindex="0" data-title="${key}" aria-label="${title}" aria-describedby="usage-tip-${key}">
-          <svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>${esc(name)}</span>
+    const symbols = {
+      moon: '<path d="M20.8 13.2A9 9 0 0 1 10.8 3.2a9 9 0 1 0 10 10Z"/>',
+      sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+      plane: '<path d="M2 10 22 2l-8 20-3-9-9-3Zm9 3L22 2"/>',
+      bolt: '<path d="M14 2 4 14h7l-1 8 10-12h-7l1-8Z"/>',
+      medal: '<circle cx="12" cy="9" r="6.5"/><path d="m7 14-2 8 7-3 7 3-2-8"/>',
+      office: '<path d="M3 21h18M5 21V3h10v18m0-13h4v13M9 7h2m-2 4h2m-2 4h2"/>',
+    };
+    function badge(key, label, options, icon) {
+      const chosen = rotation.choose(key, options);
+      const fallback = key === "agents"
+        ? text("还没有足够的本机会话记录来判断子 Agent 的使用习惯。","More local session records are needed to assess agent use.")
+        : key === "tokens" ? text("本机近 7 天暂无用量记录，且暂无累计成就。","No local usage over 7 days or lifetime milestone yet.") : pending;
+      const { name, detail, note, symbol } = chosen || {name:text("探索中","Exploring"), detail:fallback};
+      const title = esc(label+" · "+name);
+      const others = options.filter(o => o !== chosen);
+      const more = others.length ? `<span class="usage-earned"><b>${text("同时达成","Also earned")}</b>${others.map(o =>
+        `<span><span>${esc(o.name)}</span><span>${esc(o.fact)}</span></span>`).join("")}</span>` : "";
+      return `<span class="usage-title-pair" data-kind="${key}"><span class="usage-title" role="img" tabindex="0" data-title="${key}" aria-label="${title}" aria-describedby="usage-tip-${key}">
+          <svg viewBox="0 0 24 24" aria-hidden="true">${symbols[symbol] || icon}</svg>${esc(name)}</span>
         <span class="usage-title-tip" id="usage-tip-${key}" role="tooltip"><strong>${title}</strong>${esc(detail)}
-          ${note ? `<small>${esc(note)}</small>` : ""}</span></span>`;
+          ${note ? `<small>${esc(note)}</small>` : ""}${more}</span></span>`;
     }
-    return `<div class="usage-titles" role="group" aria-label="${text("用量称号","Usage badges")}">
+    const markup = `<div class="usage-titles" role="group" lang="${text("zh-CN","en")}" aria-label="${text("用量称号","Usage badges")}">
       ${badge("schedule", text("作息习惯","Time of day"), schedule(), '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>')}
       ${badge("rhythm", text("工作节奏","Work rhythm"), rhythm(), '<path d="M2 12h5l3-8 4 16 3-8h5"/>')}
       ${badge("tokens", text("Token 消耗","Token usage"), volume(), '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/>')}
       ${badge("agents", text("Agent 使用习惯","Agent use"), teamwork(), '<rect x="9" y="2" width="6" height="6" rx="1.5"/><path d="M12 8v4M5 16v-4h14v4"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/>')}
     </div>`;
+    rotation.save();
+    return markup;
   }
 
-  function heatmap(rows, now, english, text, formatDay, selectedIndex, profile) {
+  function heatmap(rows, now, english, text, formatDay, selectedIndex, titles) {
     const recorded = rows.flatMap(row => row.values).filter(value => value !== null);
     const max = Math.max(1, ...recorded);
     const axis = activityHours.map(hour => `<span>${hour % 6 === 0 || hour === 23 ? hour : ""}</span>`).join("");
@@ -320,7 +443,7 @@
             <i class="usage-activity-sample" data-level="missing"></i>${text("无记录", "No record")}</div>
           <p class="usage-activity-detail" aria-live="polite">${hint}</p>
         </div>
-        ${activityTitles(rows,english,text,profile)}
+        ${titles}
       </div>`;
   }
 
@@ -438,7 +561,12 @@
       card.addEventListener("keydown", navigateActivity);
       for (const button of card.querySelectorAll("[data-chart-step]")) {
         button.addEventListener("click", () => {
-          selectChart(card, Number(card.dataset.chart) + Number(button.dataset.chartStep));
+          const previous = Number(card.dataset.chart);
+          selectChart(card, previous + Number(button.dataset.chartStep));
+          if (previous !== 0 && card.dataset.chart === "0") {
+            card.dataset.signature = "";
+            renderCharts(host, host._usageHistory?.data, host._usageHistory?.english, true, host._usageProfile);
+          }
           window.__CODEX_USAGE_MONITOR_STATE__?.ensure?.();
         });
       }
@@ -454,9 +582,9 @@
     const selectedHour = card.querySelector('[data-activity-slot][tabindex="0"]')?.dataset.activitySlot || "0";
     const formatDay = new Intl.DateTimeFormat(english ? "en" : "zh-CN", { month: "numeric", day: "numeric" }).format;
     const formatTokens = value => tokenDetail(value, english);
-    const rows = dailyRows(data, now);
+    const [previousDay, ...rows] = dailyRows(data, now);
     const markup = [
-      heatmap(rows, now, english, text, formatDay, selectedHour, profile),
+      heatmap(rows, now, english, text, formatDay, selectedHour, activityTitles(rows,previousDay,index === 0,english,text,profile)),
       dailyChart(rows, text, formatDay, formatTokens),
       compositionChart(rows.flatMap(row => row.buckets), text, formatTokens),
       cacheChart(rows, text, formatDay),

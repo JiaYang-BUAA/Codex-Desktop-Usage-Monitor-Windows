@@ -868,8 +868,11 @@ function weeklyAgentStarts(discovery, now, date) {
   const { headers, agentSummary: cached } = discovery;
   if (cached && cached.date === date && cached.size === headers.size
     && now >= cached.at && now < cached.next) return cached.value;
-  const first = new Date(localStartOfDay(now));
-  first.setDate(first.getDate() - 6);
+  // Both seven-day windows share six dates. Count the eight local dates
+  // once, then drop the oldest date or today for the respective window.
+  const first = new Date(now);
+  first.setDate(first.getDate() - 7);
+  first.setHours(0, 0, 0, 0);
   const starts = new Map();
   let known = false;
   for (const { sessionId, agentParent, timestamp } of headers.values()) {
@@ -881,19 +884,30 @@ function weeklyAgentStarts(discovery, now, date) {
     if (Number.isFinite(created) && created < (starts.get(sessionId) ?? Infinity)) starts.set(sessionId, created);
   }
   const daily = new Map();
-  let count = 0, peak = 0, next = Infinity;
+  let next = Infinity;
   for (const at of starts.values()) {
     if (at < first.getTime()) continue;
     if (at > now) { next = Math.min(next, at); continue; }
     const day = localDateKey(at);
-    const total = (daily.get(day) || 0) + 1;
-    daily.set(day, total);
-    peak = Math.max(peak, total);
-    count++;
+    daily.set(day, (daily.get(day) || 0) + 1);
   }
-  const value = known ? { count, days: daily.size, peak } : null;
+  const summarize = excluded => {
+    let count = 0, days = 0, peak = 0;
+    for (const [day, total] of daily) {
+      if (day === excluded) continue;
+      count += total;
+      days++;
+      peak = Math.max(peak, total);
+    }
+    return { count, days, peak };
+  };
+  const value = known ? { ...summarize(localDateKey(first)), previous: summarize(date) } : null;
   discovery.agentSummary = { date, size: headers.size, at: now, next, value };
   return value;
+}
+
+function sameAgentCounts(a, b) {
+  return a?.count === b?.count && a?.days === b?.days && a?.peak === b?.peak;
 }
 
 function sessionDirectoriesChanged(discovery, root, now) {
@@ -1357,9 +1371,8 @@ export class LocalCodexTokenTracker {
       && this.creditsRevision === this.credits.revision
       && this.view.tokenAccountKey === view.tokenAccountKey
       && this.view.dailyDate === view.dailyDate
-      && this.view.weeklyAgents?.count === view.weeklyAgents?.count
-      && this.view.weeklyAgents?.days === view.weeklyAgents?.days
-      && this.view.weeklyAgents?.peak === view.weeklyAgents?.peak
+      && sameAgentCounts(this.view.weeklyAgents, view.weeklyAgents)
+      && sameAgentCounts(this.view.weeklyAgents?.previous, view.weeklyAgents?.previous)
       && this.view.todayTokens === view.todayTokens
       && this.view.last7DaysTokens === view.last7DaysTokens
       && this.view.lifetimeTokens === view.lifetimeTokens
@@ -3732,7 +3745,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.5.12" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.6.0" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
