@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { JSDOM } from "jsdom";
+
+const { window } = new JSDOM('<div id="monitor"></div>', { url: "https://codex.local/", runScripts: "outside-only" });
+try {
+  for (const name of ["usage-pricing.cjs", "usage-ledger.js"]) {
+    window.eval(await fs.readFile(new URL("../assets/" + name, import.meta.url), "utf8"));
+  }
+  let stored = null, readError = "", pending;
+  window.__CODEX_USAGE_MONITOR_MODULES__.pricingStore = {
+    read: () => stored,
+    error: () => readError,
+    async save(settings) {
+      await pending;
+      stored = settings;
+    },
+  };
+  const host = window.document.querySelector("#monitor");
+  const shadow = host.attachShadow({ mode: "open" });
+  shadow.innerHTML = '<div class="usage-columns"></div>';
+  host.dataset.open = "true";
+  const rows = [{ model: "test", input: 1000000, cached: 0, output: 100, reasoning: 0, requests: 2 }];
+  let data = { current: rows, total: rows, history: [{ number: 7, rows }], number: 7, running: true };
+  let language = "zh";
+  const render = () => window.__CODEX_USAGE_MONITOR_MODULES__.ledgerPanel.render(host, data, render, language);
+  const el = selector => shadow.querySelector(selector);
+  const click = text => [...shadow.querySelectorAll("button")].find(node => node.textContent === text).click();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const save = async () => { click("保存并重算"); await settle(); };
+  const fields = () => Array.from(render(), item => item.metric.id);
+  const tokensOnly = () => {
+    assert.deepEqual(fields(), ["number", "turn", "total"]);
+    assert.doesNotMatch(el(".tm-main").textContent, /费用|¥|补充价格|通用价/);
+  };
+  assert.equal(render(), null);
+  assert.equal(host.dataset.ledgerOpen, "false");
+  assert.equal(el("nav [aria-pressed=true]").textContent, "用量概览");
+  click("计费设置");
+  assert.equal(el(".tm-main input[type=checkbox]").checked, false);
+  el(".tm-main input[type=checkbox]").click();
+  await save();
+  assert.equal(stored.enabled, true);
+  assert.equal(render()[0].metric.display, "第 7 轮");
+  tokensOnly();
+  assert.match(el(".tm-card").textContent, /1,000,100 Token.*2 次请求/);
+  click("轮次明细");
+  assert.equal(el("td").textContent, "7");
+  tokensOnly();
+  readError = "无法读取计费设置";
+  click("计费设置");
+  assert.match(el(".tm-main").textContent, /无法读取计费设置/);
+  click("取消");
+  readError = "";
+  click("计费设置");
+  assert.equal(el(".tm-row"), null);
+  assert.match(el(".tm-main").textContent, /尚未添加/);
+  click("＋ 添加价格");
+  for (const [field, value] of Object.entries({ name: "测试渠道", model: "*", cached: "1", output: "3", reasoning: "5" })) {
+    el("[name=" + field + "]").value = value;
+  }
+  el("[name=input]").value = "-1";
+  click("保存并重算");
+  assert.ok(el(".error").textContent);
+  el("[name=input]").value = "1.25";
+  render();
+  assert.equal(el("[name=input]").value, "1.25");
+  const beforeSave = stored;
+  let reject;
+  pending = new Promise((_, fail) => { reject = fail; });
+  click("保存并重算");
+  assert.equal(el(".primary").disabled, true);
+  assert.equal(stored, beforeSave);
+  assert.deepEqual(fields(), ["number", "turn", "total"]);
+  reject(new Error("保存失败，请检查目录权限。"));
+  await settle();
+  assert.equal(el(".error").textContent, "保存失败，请检查目录权限。");
+  assert.equal(el("[name=input]").value, "1.25");
+  pending = null;
+  await save();
+  assert.deepEqual(fields(), ["number", "turn", "turnCost", "total", "cost"]);
+  assert.equal(render()[2].metric.display, "¥1.2503");
+  assert.match(el(".tm-main").textContent, /¥1.250300/);
+  click("计费设置");
+  const previous = stored;
+  stored = { ...stored, rules: [{ ...stored.rules[0], input: "9" }] };
+  render();
+  assert.equal(el("[name=input]").value, "9", "pristine form follows the other window");
+  el("[name=input]").value = "8";
+  stored = previous;
+  render();
+  assert.equal(el("[name=input]").value, "8", "unsaved draft survives a broadcast");
+  await save();
+  assert.match(el(".error").textContent, /其他窗口/);
+  assert.equal(stored, previous);
+  click("取消");
+  click("轮次明细");
+  assert.match(el(".tm-main").textContent, /估算费用.*¥1.250300/);
+  click("计费设置");
+  click("＋ 添加价格");
+  const rule = shadow.querySelectorAll(".tm-row")[1];
+  for (const [field, value] of Object.entries({ model: "*", name: "第二渠道", input: "2", output: "0", reasoning: "0", cached: "0" })) {
+    rule.querySelector("[name=" + field + "]").value = value;
+  }
+  click("保存并重算");
+  assert.match(el(".error").textContent, /只启用一个渠道/);
+  el("[name=active]").click();
+  await save();
+  assert.equal(render()[2].metric.display, "¥2.0000");
+  click("计费设置");
+  assert.equal(el("[name=active]").checked, false);
+  assert.equal(shadow.querySelectorAll(".tm-row").length, 2);
+  click("取消");
+  click("计费设置");
+  el("[name=model]").value = "child";
+  el("[name=active]").click();
+  await save();
+  const child = [{ model: "child", input: 1000000, cached: 0, output: 0, reasoning: 0, requests: 1 }];
+  const combined = [...rows, ...child];
+  data = { ...data, current: combined, total: combined, childCurrent: child, childTotal: child, averageSpeed: 12.5 };
+  assert.equal(render()[2].metric.display, "¥3.2500");
+  assert.match(el(".tm-main").textContent, /子任务小计.*¥1.250000.*12\.5 tok\/s/);
+  click("计费设置");
+  for (const active of shadow.querySelectorAll("[name=active]")) active.click();
+  await save();
+  tokensOnly();
+  assert.match(el(".tm-main").textContent, /子任务小计.*1,000,000.*12\.5 tok\/s/);
+  click("计费设置");
+  assert.equal(shadow.querySelectorAll(".tm-row").length, 2);
+  el("[name=active]").click();
+  await save();
+  assert.match(el(".tm-main").textContent, /补充价格.*test/);
+  click("计费设置");
+  el("[name=active]:not(:checked)").click();
+  await save();
+  assert.equal(render()[2].metric.display, "¥3.2500");
+  rows[0].incomplete = true;
+  assert.equal(render()[2].metric.display, "—");
+  assert.match(el(".tm-main").textContent, /本轮 —/);
+  assert.equal(el("td:nth-child(2)").textContent, "—");
+  click("计费设置");
+  click("移除");
+  click("移除");
+  assert.match(el(".tm-main").textContent, /尚未添加/);
+  // Keep the user's cost-only selection while falling back to token totals.
+  click("1 · 轮次");
+  click("1 · 本轮");
+  click("2 · 累计");
+  await save();
+  assert.equal(stored.rules.length, 0);
+  assert.deepEqual([...stored.fields], ["turnCost", "cost"]);
+  tokensOnly();
+  click("计费设置");
+  click("Token 输出速度");
+  await save();
+  assert.deepEqual(fields(), ["speed"]);
+  assert.equal(render()[0].metric.display, "12.5 tok/s");
+  data = null;
+  assert.equal(render(), null);
+  assert.equal(el(".tm-main").textContent, "等待当前会话的用量记录…");
+  click("用量概览");
+  assert.equal(host.dataset.ledgerOpen, "false");
+  language = "en";
+  data = { current: rows, total: rows, number: 7, history: [{ number: 7, rows }] };
+  render();
+  assert.equal(el("nav [aria-pressed=true]").textContent, "Overview");
+  click("Usage & costs");
+  assert.match(el(".tm-main").textContent, /Turn 7/);
+  click("Turn history");
+  assert.doesNotMatch(shadow.textContent, /\p{Script=Han}/u);
+  readError = "无法读取计费设置";
+  click("Pricing");
+  assert.doesNotMatch(shadow.textContent, /\p{Script=Han}/u);
+  assert.match(el(".error").textContent, /read/i);
+  readError = "";
+  el(".tm-main input[type=checkbox]").click();
+  click("Save & recalculate");
+  await settle();
+  assert.equal(stored.enabled, false);
+  assert.equal(render(), null);
+  assert.equal(host.dataset.ledgerOpen, "false");
+  console.log("PASS: ledger navigation, empty channels, save errors, repricing and session reset");
+} finally {
+  window.close();
+}

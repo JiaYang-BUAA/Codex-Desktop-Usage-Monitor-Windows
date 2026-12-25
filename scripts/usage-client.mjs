@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { buildTurnLedger, familyLedger, modelName } from "./turn-ledger.mjs";
 import { UsageHistory, quotaWindowId } from "./usage/history.mjs";
 import { CreditLedger, creditBalance, creditMetric } from "./usage/credits.mjs";
 import {
@@ -366,11 +367,13 @@ export function parseLocalTokenContextEvent(line) {
   }
   if (item?.type === "turn_context") {
     const turnId = normalizeLocalId(item?.payload?.turn_id ?? item?.payload?.turnId);
+    const model = modelName(item.payload?.model);
     return turnId ? {
       kind: "turn",
       timestamp: Number.isFinite(timestamp) ? timestamp : null,
       turnId,
       ...turnAttribution(item.payload),
+      ...(model && { model }),
     } : null;
   }
   if (item?.type === "event_msg" && item?.payload?.type === "thread_settings_applied") {
@@ -570,6 +573,9 @@ function parseResponseUsage(line) {
   if (!Number.isFinite(timestamp) || !Number.isSafeInteger(total) || total < 0) return null;
   const turnId = normalizeLocalId(p.turn_id ?? p.turnId);
   return { timestamp, turnId, threadId: normalizeLocalId(p.thread_id ?? p.threadId), total,
+    ...turnAttribution(p), model: modelName(p.model),
+    inputTokens: readTokenField(p.usage, "inputTokens", "input_tokens"),
+    cachedInputTokens: readTokenField(p.usage, "cachedInputTokens", "cached_input_tokens"),
     outputTokens: readTokenField(p.usage, "outputTokens", "output_tokens"),
     reasoningOutputTokens: readTokenField(p.usage, "reasoningOutputTokens", "reasoning_output_tokens"),
     key: String(p.response_id || p.responseId || `${turnId}:${timestamp}:${total}`) };
@@ -1378,6 +1384,7 @@ export class LocalCodexTokenTracker {
       && this.view.lifetimeTokens === view.lifetimeTokens
       && this.view.currentThreadId === view.currentThreadId
       && this.view.currentTaskTokens === view.currentTaskTokens
+      && JSON.stringify(this.view.turnLedger) === JSON.stringify(view.turnLedger)
       && JSON.stringify(this.view.subagents) === JSON.stringify(view.subagents)
       && JSON.stringify(this.view.lastTurnSubagents) === JSON.stringify(view.lastTurnSubagents)
       && this.view.lastTurnIncomplete === view.lastTurnIncomplete
@@ -1517,8 +1524,9 @@ export class LocalCodexTokenTracker {
     const tokens = this.taskTokenView(threadId, active);
     const speeds = active ? liveTurnSpeeds(active, tokens.live, now) : tokens;
     const mainSamples = (active ? tokens.live?.samples : tokens.completedSamples) || [];
+    const ledger = familyLedger(tokens, this.threadExecutions.get(threadId), outputRate);
     const { cache, lastCache, priorRates, pendingAgentAt, subagentActive, ...agents } =
-      this.agentUsage(threadId, active, now, mainSamples, speeds.turnOutputSpeed, tokens);
+      this.agentUsage(threadId, active, now, mainSamples, speeds.turnOutputSpeed, tokens, ledger);
     if (active) {
       speeds.liveSpeed.waitingForTool = active.waitingForTool;
       speeds.liveSpeed.subagentActive = Boolean(subagentActive);
@@ -1554,6 +1562,7 @@ export class LocalCodexTokenTracker {
       currentThreadId: threadId,
       sessionCredits: this.credits.session(threadId, this.officialModelProviders, this.threadExecutions),
       currentTaskTokens: tokens.tokens,
+      turnLedger: ledger.finish(),
       ...agents,
       lastTurnTokens: tokens.lastTokens,
       lastTurnCacheHitRate: tokens.lastCache?.incomplete ? null : cacheRate(tokens.lastCache),
@@ -1572,7 +1581,7 @@ export class LocalCodexTokenTracker {
     };
   }
 
-  agentUsage(threadId, active, now, mainSamples, mainRate, tokens) {
+  agentUsage(threadId, active, now, mainSamples, mainRate, tokens, ledger) {
     const result = { subagents: [], lastTurnSubagents: [], lastTurnIncomplete: false,
       cache: emptyCacheUsage(), lastCache: emptyCacheUsage(), priorRates: { combinedRate: tokens.turnOutputSpeed }, speedBreakdown: null };
     if (!threadId || !this.sessionDiscovery?.children.has(threadId)) return result;
@@ -1589,6 +1598,7 @@ export class LocalCodexTokenTracker {
     for (const { id, name } of descendants(this.sessionDiscovery.children, [threadId])) {
       const stats = this.turnCacheStats.get(id);
       const child = stats?.dirty ? this.taskTokenView(id) : stats?.view;
+      ledger.add(child, this.threadExecutions.get(id));
       result.subagents.push({ name, tokens: child?.tokens ?? null });
       addCacheUsage(result.cache, child?.cache);
       if (!speed) continue;
@@ -1762,6 +1772,11 @@ export class LocalCodexTokenTracker {
     }
     if (event.rootTurnId) turn.rootTurnId = event.rootTurnId;
     if (event.parentTurnId) turn.parentTurnId = event.parentTurnId;
+    // A turn boundary can be visible before the first billable response.
+    if (kind === "start" || kind === "context" || kind === "abort" || kind === "complete") {
+      const stats = this.turnCacheStats.get(executionThreadId);
+      if (stats) stats.dirty = true;
+    }
     if (kind === "context") turn.contextAt ??= event.timestamp;
     if (kind === "start" && turn.startAt === null) turn.startAt = event.timestamp;
     if (kind === "complete" || kind === "abort") {
@@ -1839,13 +1854,15 @@ export class LocalCodexTokenTracker {
       }
       stats.messages.set(turnId, messages);
     } else if (kind === "record") {
-      // Response IDs survive rollout rotation. Retain only timing and counts.
+      // Response IDs survive rollout rotation. Retain attribution, timing and counts.
       stats.responseIds ??= new Set();
       if (stats.responseIds.has(event.key)) return;
       stats.responseIds.add(event.key);
       stats.records ??= new Map();
       if (!stats.records.has(turnId)) stats.records.set(turnId, []);
-      stats.records.get(turnId).push({ tokens: event.total, timestamp: event.timestamp,
+      stats.records.get(turnId).push({ ...turnAttribution(event), tokens: event.total, timestamp: event.timestamp,
+        model: event.model || (turnId === activeTurn ? state.currentModel : null),
+        inputTokens: event.inputTokens, cachedInputTokens: event.cachedInputTokens,
         outputTokens: event.outputTokens, reasoningOutputTokens: event.reasoningOutputTokens });
     } else {
       // A rotated child rollout can replay a whole sequence with new outer
@@ -1859,7 +1876,7 @@ export class LocalCodexTokenTracker {
         // events or move a snapshot's timestamp without moving its slot.
         if (prior ? event.timestamp !== prior.timestamp : event.timestamp < stats.lastUsageAt) stats.unordered = true;
         if (!prior) stats.lastUsageAt = event.timestamp;
-        stats.events.set(key, { ...event, turnId });
+        stats.events.set(key, { ...event, turnId, model: turnId === activeTurn ? state.currentModel : null });
       }
     }
     stats.dirty = true;
@@ -1868,8 +1885,11 @@ export class LocalCodexTokenTracker {
 
   taskTokenView(threadId, active) {
     const stats = this.turnCacheStats.get(threadId);
-    if (!stats) return { tokens: null, cache: null, lastTokens: null, lastCache: null };
-    if (!stats.dirty && stats.activeId === active?.id) return stats.view;
+    if (stats && !stats.dirty && stats.activeId === active?.id) return stats.view;
+    const turns = this.threadExecutions.get(threadId);
+    const ledgerIndex = { numbers: new Map(), batches: stats?.agent ? new Map() : null };
+    if (!stats) return { tokens: null, cache: null, lastTokens: null, lastCache: null, ledgerIndex,
+      turnLedger: buildTurnLedger(turns, new Map(), null, mergeTokenRecords, active?.id, ledgerIndex) };
     let previousTotal = null, tokens = 0;
     const cache = emptyCacheUsage(), lastCache = emptyCacheUsage();
     const last = stats.lastCompletion;
@@ -1906,10 +1926,13 @@ export class LocalCodexTokenTracker {
     for (const [id, records] of stats.records || []) {
       for (const row of mergeTokenRecords(records, usageByTurn.get(id) || [], "tokens")) tokens += row.tokens;
     }
+    const turnLedger = buildTurnLedger(turns, usageByTurn, stats.records, mergeTokenRecords, active?.id, ledgerIndex);
+    // An interrupted turn remains the latest ledger entry.
+    const latestId = [...ledgerIndex.numbers.keys()].at(-1);
     const samplesByTurn = new Map();
     let shortBatch = false;
     for (const [id, m] of stats.messages) {
-      if (!stats.agent && id !== last?.turnId && id !== active?.id) continue;
+      if (!stats.agent && id !== latestId && id !== last?.turnId && id !== active?.id) continue;
       samplesByTurn.set(id, generationSamples(m.timing, stats.records?.get(id) || [], usageByTurn.get(id) || [],
         id === last?.turnId ? () => { shortBatch = true; } : null));
     }
@@ -1917,8 +1940,9 @@ export class LocalCodexTokenTracker {
     const completed = (samplesByTurn.get(last?.turnId) || []).filter(s => s.timestamp <= last.timestamp);
     stats.view = { tokens: (stats.events.size || stats.records?.size) && Number.isSafeInteger(tokens) ? tokens : null,
       cache: stats.events.size ? cache : null,
+      ledgerIndex, turnLedger,
       usageByTurn: stats.agent ? usageByTurn : null,
-      samplesByTurn: stats.agent ? samplesByTurn : null,
+      samplesByTurn,
       lastTokens: turn.lastUsage ? turn.tokens : null,
       lastCache: turn.lastUsage ? lastCache : null,
       live, shortOnly: shortBatch && !completed.length,
@@ -2029,6 +2053,8 @@ export class LocalCodexTokenTracker {
             // Retire the previous quota wait and attribute early usage to this turn.
             const start = context || parseLocalTaskStartedEvent(line);
             if (start) {
+              if (state.currentTurnId !== start.turnId) state.currentModel = null;
+              if (start.model) state.currentModel = start.model;
               state.currentTurnId = start.turnId;
               state.currentStatus = "running";
               state.quotaExceeded = null;
@@ -2367,6 +2393,7 @@ export function mergeOfficialLocalUsage(officialView, localView, now = new Date(
     autoResumeTasks: localView?.autoResumeTasks && typeof localView.autoResumeTasks === "object"
       ? localView.autoResumeTasks : {},
     currentThreadId: typeof localView?.currentThreadId === "string" ? localView.currentThreadId : null,
+    turnLedger: localView?.turnLedger ?? null,
     currentTaskTokens: Number.isSafeInteger(localView?.currentTaskTokens) && localView.currentTaskTokens >= 0 ? localView.currentTaskTokens : null,
     subagents: Array.isArray(localView?.subagents) ? localView.subagents : [],
     lastTurnSubagents: Array.isArray(localView?.lastTurnSubagents) ? localView.lastTurnSubagents : [],
@@ -2629,6 +2656,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
     id: "session",
     label: "本会话",
     accountType: "session",
+    turnLedger: ready ? view.turnLedger ?? null : null,
     status: ready ? "ready" : "unavailable",
     error: ready ? null : "未识别当前会话",
     fetchedAt: view?.fetchedAt || now,
