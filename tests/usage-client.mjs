@@ -654,7 +654,7 @@ assert.equal(explicitZeroToday.last7DaysTokens, 0);
 assert.equal(toOfficialUsageSource(explicitZeroToday, now.getTime()).metrics.find((item) => item.id === "todayTokens").value, "0");
 
 const tokenEventLine = JSON.stringify({
-  timestamp: "2026-07-22T04:00:00.000Z",
+  timestamp: now.toISOString(),
   type: "event_msg",
   payload: {
     type: "token_count",
@@ -890,7 +890,8 @@ try {
   let clock = new Date(2026, 11, 20, 12).getTime(), changed = 0;
   const first = new Date(2026, 11, 14).getTime();
   const previousFirst = new Date(2026, 11, 13).getTime();
-  const v7 = at => uuidAt(at).replace("-0000-0000-", "-7000-8000-");
+  // The timestamp itself can end in -0000 at local midnight (e.g. Dec 13 UTC).
+  const v7 = at => uuidAt(at).slice(0, 13) + "-7000-8000-000000000001";
   const root = v7(first - 2), child = v7(first), nested = v7(first + 1);
   const spawned = parent => ({ source: { subagent: { thread_spawn: { parent_thread_id: parent } } } });
   const write = (file, id, extra, at = clock) => writeFileSync(path.join(weeklyRoot, file + ".jsonl"),
