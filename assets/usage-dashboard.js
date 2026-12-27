@@ -14,6 +14,13 @@
   }
   const full = n => Number.isFinite(n)?n.toLocaleString("zh-CN"):"—";
   const day = t => {const d=new Date(t);return [d.getFullYear(),d.getMonth()+1,d.getDate()].map((v,i)=>String(v).padStart(i?2:4,"0")).join("-");};
+  function countTurns(row,first) {
+    let count = row.mainTurns ?? row.turns ?? 0;
+    for (const [previous, n] of Object.entries(row.continued || {})) {
+      if (previous < first) count += n;
+    }
+    return count;
+  }
   function summarize(u,range,now=Date.now()){
     if(!ranges.some(([id])=>id===range))range=30;
     const start=new Date(now);
@@ -45,18 +52,22 @@
         totals.input+=b.inputTokens;totals.cached+=b.cachedInputTokens;totals.output+=b.outputTokens;
       }else totals.partsKnown=false;
     }
+    const first=day(start);
     const stats=u?.dashboardStats, projects=new Map(), models=new Map(), tools=new Map(), sessions=[];
     const byProject=new Map();
     let turns=0,calls=0;
     for(const session of stats?.sessions??[]){
       let tokens=0,agentTokens=0,count=0,sessionTools=0,lastDate="";
+      const billing=[];
       for(const d of session.days??[]){
         if (!daily.has(d.date) || !(d.tokens || d.turns || Object.keys(d.tools ?? {}).length)) continue;
         const bucket=daily.get(d.date);
         if(d.tokens>0){bucket.known=true;bucket.total+=d.tokens;totals.total+=d.tokens;totals.known++;
           for(let h=0;h<24;h++)bucket.hours[h]+=d.hours?.[h]||0;
           if(d.partsKnown&&[d.input,d.cached,d.output].every(Number.isFinite)){totals.input+=d.input;totals.cached+=d.cached;totals.output+=d.output;}else totals.partsKnown=false;}
-        tokens+=d.tokens||0;agentTokens+=d.agentTokens||0;count+=d.turns||0;lastDate=d.date>lastDate?d.date:lastDate;
+        tokens+=d.tokens||0;agentTokens+=d.agentTokens||0;count+=countTurns(d,first);lastDate=d.date>lastDate?d.date:lastDate;
+        turns+=d.turns||0;
+        for(const item of d.billing||[])billing.push(item);
         if(d.tokens>0){
           if(!byProject.has(session.project))byProject.set(session.project,new Map());
           const breakdown=byProject.get(session.project);
@@ -72,9 +83,9 @@
         for(const [name,n] of Object.entries(d.tools??{})){tools.set(name,(tools.get(name)||0)+n);sessionTools+=n;}
       }
       if(!tokens&&!count&&!sessionTools)continue;
-      sessions.push({id:session.id,title:session.title,project:session.project,tokens,agentTokens,turns:count,tools:sessionTools,date:lastDate});
+      sessions.push({id:session.id,title:session.title,project:session.project,tokens,agentTokens,turns:count,tools:sessionTools,date:lastDate,billing});
       if (tokens) projects.set(session.project,(projects.get(session.project)||0)+tokens);
-      turns+=count;calls+=sessionTools;
+      calls+=sessionTools;
     }
     const rank=m=>[...m].sort((a,b)=>b[1]-a[1]);
     return {...totals,range,first:day(start),last:day(now),daily:[...daily.values()],stats,sessions,turns,calls,projects:rank(projects),models:rank(models),tools:rank(tools),byProject};
@@ -418,7 +429,7 @@
     '.wrap,.controls{min-width:0}.controls{max-width:100%}.search{max-width:100%;min-width:0}.legendrow{overflow-wrap:anywhere}.plot{position:relative}.plot .bar-label{position:absolute;bottom:0}.barcol{padding-bottom:20px}.table td:first-child{max-width:240px;overflow:hidden;text-overflow:ellipsis}',
     '@container (max-width:740px){.seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}.header .controls,.seg{width:100%}}@container (max-width:310px){.seg button[data-range]{font-size:11px}}',
     '@container (max-width:520px){.composition{flex-direction:column;align-items:stretch}.donut{align-self:center}.wrap{padding:10px}.panel,.card{padding:10px}.heat{gap:2px}.legendrow{flex-wrap:wrap}.seg button{padding:6px}.plot .bar-label{font-size:9px}.header .controls{width:100%}.seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}.seg button{padding:6px 1px;font-size:12px}}'
-  ].join("")+dashboardTheme;
+  ].join("")+dashboardTheme+(registry.details?.css||"");
 
   const glyphs={
     "用量统计":"M3 3v18h18 M7 15l5-6 4 3 5-7 M16 5h5v5",
@@ -437,7 +448,7 @@
     window[key]?.dispose?.();
     let navButton=null, host=null, range=30, filter="", order="tokens", page=0;
     let summary=null, lastUsage=null, lastDay=null, disposed=false;
-    let scope=null, calendarPage=0, flowGroups=[];
+    let scope=null, calendarPage=0, flowGroups=[], details=null;
     let yearRequested=false, yearObserver=null, yearSnapshot=null, yearDay=null;
     const extendedRange=()=>range==="all"||range>30;
     const needsAllTime=()=>Boolean(host && (extendedRange()||yearRequested));
@@ -498,16 +509,9 @@
         const d=days.find(d=>d.date===scope.date);
         if(!d)continue;
         const tools=Object.values(d.tools??{}).reduce((a,b)=>a+b,0);
-        if(d.tokens||d.turns||tools)result.push({id,title,project,date:d.date,tokens:d.tokens||0,agentTokens:d.agentTokens||0,turns:d.turns||0,tools});
+        if(d.tokens||d.turns||tools)result.push({id,title,project,date:d.date,tokens:d.tokens||0,agentTokens:d.agentTokens||0,turns:countTurns(d,d.date),tools,billing:d.billing});
       }
       return result;
-    }
-    function sessionRow({project,id,title,tokens,agentTokens,turns,tools,date}){
-      const suffix=esc(id.slice(-12));
-      const name=title?'<span class="session-title" dir="auto" title="'+esc(title)+'">'+esc(title)+'</span> <span class="muted">'+suffix+'</span>':suffix;
-      const exact=agentTokens>0?'综合 '+full(tokens)+' Token\n主 Agent '+full(tokens-agentTokens)+' Token\n子 Agent '+full(agentTokens)+' Token':full(tokens)+' Token';
-      return '<tr><td title="'+esc(project)+'">'+esc(project)+'</td><td title="'+esc(id)+'">'+name+'</td>'+
-        '<td title="'+esc(exact)+'">'+fmt(tokens)+'</td><td>'+full(turns)+'</td><td>'+full(tools)+'</td><td>'+esc(date)+'</td></tr>';
     }
     function rows(reset=false){
       if(reset)page=0;
@@ -525,7 +529,7 @@
       page=Math.max(0,Math.min(page,pages-1));
       const table=query(".tablewrap"), start=page*pageSize;
       const scroll=reset?0:table.scrollTop;
-      query("tbody").innerHTML=found.length?found.slice(start,start+pageSize).map(sessionRow).join(""):'<tr><td colspan="6" class="empty">暂无匹配会话</td></tr>';
+      details.update(found,found.slice(start,start+pageSize),scope?.date||summary.first,scope?.date||summary.last,summary.stats,reset);
       table.scrollTop=scroll;
       query(".pager").hidden=pages<=1;
       query(".pager span").textContent=(page+1)+" / "+pages;
@@ -654,6 +658,11 @@
         '<section class="panel sub"><div class="panelhead"><h2>会话明细 <span class="muted"></span></h2><div class="controls"><input class="search" placeholder="搜索名称、项目或 ID" value="'+esc(filter)+'" aria-label="搜索名称、项目或会话 ID"><select class="search" aria-label="排序">'+[["tokens","Token 用量"],["date","最近活跃"],["tools","工具调用"],["turns","轮次"]].map(([v,t])=>'<option value="'+v+'" '+(order===v?"selected":"")+'>'+t+'</option>').join("")+'</select></div></div><div class="tablewrap"><table class="table"><thead><tr><th>项目</th><th>会话名称 / ID</th><th>Token</th><th>轮次</th><th>工具调用</th><th>最近活跃</th></tr></thead><tbody></tbody></table></div><div class="pager" hidden><button class="prev">上一页</button><span></span><button class="next">下一页</button></div></section>'+
           '<div class="year-slot" hidden></div><footer class="foot"></footer></main>';
         query("h1").insertAdjacentHTML("afterbegin",glyph("用量统计"));
+        query(".sub .controls").insertAdjacentHTML("afterbegin",'<button type="button" class="cost-button" data-cost aria-pressed="false" title="按相同 Token 用量折算人民币">¥ 费用估算</button>');
+        query(".table thead th:nth-child(3)").insertAdjacentHTML("afterend",'<th data-cost-column hidden>API 估算</th>');
+        query(".table thead th:nth-child(5)").title="主会话轮数。跨日轮次的用量按发生日期归属，子 Agent 不另算一轮。";
+        query(".tablewrap").insertAdjacentHTML("beforebegin",'<div class="cost-overview" hidden></div>');
+        details=registry.details.mount(host.shadowRoot,{esc,full,fmt});
         query(".tablewrap").insertAdjacentHTML("beforebegin",'<div class="scope" hidden><span></span><button data-clear-scope>取消筛选 ×</button></div>');
         query("[data-clear-scope]").onclick=()=>{setScope(null);rows(true);};
         host.shadowRoot.querySelectorAll("[data-range]").forEach(b=>b.onclick=()=>{range=b.dataset.range==="all"?"all":Number(b.dataset.range);render();});
@@ -674,6 +683,7 @@
           query(".year-slot").hidden=true;
           query(".foot").textContent="";
         }
+        details.reset();
         summary=null;
         return;
       }
@@ -703,7 +713,7 @@
       bindMap(query(".hour-map"));
       renderYear(stats);
       if(mapFocus)query(mapFocus[0]+' [data-spot="'+mapFocus[1]+'"]')?.focus({preventScroll:true});
-      query(".foot").textContent="Token、排行与会话来自同一批本机可读日志。订阅额度以官方账户数据为准。未估算 API 费用。"+(stats.skipped?" · "+stats.skipped+" 个日志暂不可读":"");
+      query(".foot").textContent="用量按本机可读日志统计。订阅额度以官方账户数据为准。"+(stats.skipped?" · "+stats.skipped+" 个日志暂不可读":"");
       live(u??{});
       rows(reset);
       host.scrollTop=scroll;
@@ -757,6 +767,7 @@
     }
     function close(){
       if(!host)return;
+      details?.reset();details=null;
       releaseYear();
       host.remove();host=null;
       if(state()?.analytics)state().analytics.dashboardStats=null;
@@ -805,6 +816,7 @@
     const timer=setInterval(sync,900);
     window[key]={
       dispose(){
+        details?.reset();details=null;
         releaseYear();
         if(disposed)return;
         disposed=true;
@@ -818,6 +830,7 @@
         host=navButton=summary=lastUsage=null;
         delete window[key];
       },
+      acceptTurns:(ticket,data)=>details?.acceptTurns(ticket,data)??false,
       render,sync,show,close,summarize,needsAllTime,isOpen:()=>Boolean(host?.isConnected)
     };
     sync();

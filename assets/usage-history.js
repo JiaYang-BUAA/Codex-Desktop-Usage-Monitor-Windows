@@ -22,7 +22,7 @@
     .usage-history-empty{padding:26px 4px;opacity:.7;text-align:center}.usage-history-reset{stroke:currentColor;opacity:.45;stroke-dasharray:3 3}
     :host([data-history-open="true"]) .usage-activity{display:none}
     .usage-activity{--activity-0:#eee9f8;--activity-1:#d4c8ee;--activity-2:#ad97db;--activity-3:#8163b9;--activity-4:#50318a;
-      --activity-missing:#e8e6ee;--activity-stripe:#d1cedc;box-sizing:border-box;width:min(100%,720px);margin-top:10px;
+      --activity-missing:#e8e6ee;--activity-stripe:#d1cedc;box-sizing:border-box;width:100%;margin-top:10px;
       padding:9px 10px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:8px;font-size:11px;line-height:1.5}
     .usage-chart-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
     .usage-chart-nav{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
@@ -56,7 +56,7 @@
     .usage-activity-grid{display:grid;gap:3px;margin-top:5px;padding:3px 2px}
     .usage-activity-row{display:grid;grid-template-columns:28px repeat(24,minmax(0,1fr));align-items:center;gap:2px}
     .usage-activity-axis{font-size:9px;text-align:center;opacity:.72}
-    .usage-activity-axis span:nth-child(2){text-align:left}.usage-activity-axis span:last-child{text-align:right}
+    .usage-activity-axis span:nth-child(2){text-align:left}.usage-activity-axis span:last-child{justify-self:end}
     .usage-activity-day{font-size:10px;font-variant-numeric:tabular-nums}
     .usage-activity-cell,.usage-activity-sample{border-radius:2px;border:0}
     .usage-activity-cell{appearance:none;width:100%;min-width:0;height:11px;padding:0;cursor:pointer}

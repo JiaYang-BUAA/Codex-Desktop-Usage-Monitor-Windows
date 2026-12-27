@@ -11,6 +11,7 @@ import {
   ApiAccountUsageClient,
   ApiUsageClient,
   ResetForecastClient,
+  DailyNewsClient,
   TIBO_ACTIVITY_REFRESH_MS,
   LocalCodexTokenTracker,
   CombinedUsageClient,
@@ -2549,6 +2550,10 @@ const delayedSource = toOfficialUsageSource(delayedOfficial, trackerDate.getTime
 assert.equal(delayedSource.metrics.find((item) => item.id === "todayTokens").value, "90");
 assert.ok(!delayedSource.metrics.some((item) => ["currentTaskTokens", "lastTurnTokens", "contextCompactions"].includes(item.id)));
 const delayedSessionSource = toSessionUsageSource(delayedOfficial, trackerDate.getTime());
+for (const currentStatus of ["running", "paused", "quota-paused", "completed", "invalid"]) {
+  const item = toSessionUsageSource({ ...delayedOfficial, currentStatus }).metrics.find(row => row.id === "executionTime");
+  assert.equal(item.statusCode, currentStatus === "invalid" ? null : currentStatus);
+}
 assert.equal(delayedSessionSource.label, "本会话");
 assert.equal(delayedSessionSource.metrics.find((item) => item.id === "executionTime").value, "11分31秒");
 assert.equal(delayedSessionSource.metrics.find((item) => item.id === "executionTime").durationMs, 691323);
@@ -3106,6 +3111,266 @@ assert.equal(normalizeResetForecastView(changedTiboPayload, { previous: forecast
 assert.equal(normalizeResetForecastView(changedTiboPayload, { previous: forecastView, now: 1000 + TIBO_ACTIVITY_REFRESH_MS }).latestActivity.text, "A newer Tibo post.");
 assert.equal(normalizeResetForecastView({ ...forecastPayload, latestTiboActivity: { ...forecastPayload.latestTiboActivity, sourceUrl: "https://example.com/post" } }, { now: 1000 }).latestActivity, null);
 assert.equal(normalizeResetForecastView({ schemaVersion: "bad" }, { previous: forecastView, now: 2000 }).status, "stale");
+// Hot topics are fetched on demand, independently of the daily edition.
+{
+  const root = mkdtempSync(path.join(os.tmpdir(), "monitor-topics-"));
+  try {
+    let now = Date.parse("2026-12-27T01:00Z"), ids = ["a","b","c"], status = 200;
+    const requests = [];
+    const fallback = "https://aihot.news/items/abcdef";
+    const options = { now: () => now, topicsPath: path.join(root, "topics.json"),
+      fetchImpl: async (url, init) => {
+        requests.push([url, init.headers["If-None-Match"]]);
+        if (status !== 200) return new Response(null, { status, headers: { "Retry-After": "900" } });
+        return Response.json({ schemaVersion: 1, items: ids.map((title,i) => ({
+          title, rank: i+1, id: "article"+i, storyPublicId: title,
+          links: { original: "https://x.com.evil.test/story", aihot: fallback },
+          sourceNames: ["Source"], latestAt: "2026-12-27T00:30Z"
+        })).reverse() }, { headers: { etag: '"top"', "cache-control": "s-maxage=85" } });
+      } };
+    const feed = new DailyNewsClient(options);
+    assert.equal(requests.length, 0);
+    await Promise.all([feed.refreshTopics(), feed.refreshTopics(true)]);
+    assert.deepEqual(requests, [["https://aihot.news/api/v1/hot-topics", undefined]]);
+    const rows = feed.topics.items;
+    assert.equal(rows[0].url, fallback);
+    assert.deepEqual(rows.map(r => r.change), [null,null,null]);
+    assert.equal(feed.view.items.length, 0);
+    now += 84999;
+    await feed.refreshTopics(true);
+    now += 215000;
+    await feed.refreshTopics();
+    assert.equal(requests.length, 1);
+    now++;
+    ids = ["b","a","d"];
+    await feed.refreshTopics();
+    assert.equal(requests[1][1], '"top"');
+    assert.deepEqual(feed.topics.items.map(r=>r.change), [1,-1,"new"]);
+    const restored = new DailyNewsClient(options);
+    assert.deepEqual(restored.topics, feed.topics);
+    const saved = restored.topics.items;
+    for (status of [304,200]) {
+      now += 85000;
+      await restored.refreshTopics(true);
+      assert.equal(restored.topics.items, saved);
+    }
+    status = 429;
+    now += 85000;
+    await restored.refreshTopics(true);
+    assert.equal(restored.topics.stale, true);
+    assert.equal(restored.topics.items, saved);
+    now += 300000;
+    const blocked = new DailyNewsClient(options);
+    await blocked.refreshTopics();
+    assert.equal(requests.length, 5);
+    now += 86400000;
+    await blocked.refreshTopics();
+    assert.deepEqual(blocked.topics.items, []);
+    status = 200;
+    now += 901000;
+    const pending = blocked.refreshTopics();
+    blocked.stop();
+    await pending;
+    assert.deepEqual(blocked.topics.items, []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+// News is shared, low-frequency and independent of quota and forecast data.
+{
+  const root = mkdtempSync(path.join(os.tmpdir(), "codex-news-test-"));
+  try {
+    let now = Date.parse("2026-12-25T16:40:00Z");
+    const interval = 8 * 3600000;
+    const source = "Example";
+    const url = "https://mp.weixin.qq.com/s/ExampleNews";
+    const primaryUrl = "https://daily.ai225.com/api/v1/daily/latest.json";
+    const backupUrl = "https://60s.viki.moe/v3/ai-news";
+    const hotUrl = "https://aihot.news/api/v1/dailies/latest";
+    const picks = "https://aihot.news/api/v1/items?mode=selected&window=24h&limit=100";
+    {
+      let clock = Date.parse("2026-12-26T01:00Z");
+      const log = [];
+      const post = "https://x.com/example/status/1234567890";
+      const entry = { id: "post", title: "Top", links: { original: post }, source: { name: "Example" } };
+      const hotOptions = { now: () => clock, cachePath: path.join(root, "hot.json"),
+        fetchImpl: async (endpoint, init) => {
+          log.push([endpoint, init.headers["If-None-Match"]]);
+          if (log.length > 2) return new Response(null, { status: 304 });
+          return Response.json({ schemaVersion: 1, ...(endpoint === hotUrl ? { report: {
+            date: "2026-12-26", sections: [{ label: "Models", items: [entry, { title: "Daily",
+              links: { original: "https://x.com.evil.example/blog", aihot: "https://aihot.news/items/abcdef012" } }] }],
+            flashes: [{ title: "Flash" }], highlights: [{ title: "Highlight" }, entry],
+          } } : { items: [{ ...entry, category: "tip", score: 82, reason: "Useful" }] }) },
+          { headers: { etag: '"fresh"' } });
+        } };
+      const hot = new DailyNewsClient(hotOptions);
+      await hot.refresh();
+      assert.equal(hot.view.provider, "AIHOT");
+      assert.deepEqual(hot.view.items.map(row => row.title), ["Top", "Daily", "Flash", "Highlight"]);
+      assert.equal(hot.view.items[0].reason, "Useful");
+      assert.equal(hot.view.items[0].url, post);
+      assert.equal(hot.view.items[1].url, "https://aihot.news/items/abcdef012");
+      const resumed = new DailyNewsClient(hotOptions);
+      await resumed.refresh({ force: true });
+      clock += 7200000;
+      await resumed.refresh();
+      assert.deepEqual(resumed.view, hot.view);
+      assert.deepEqual(log, [[hotUrl, undefined], [picks, undefined], [picks, '"fresh"']]);
+      clock = Date.parse("2026-12-27T00:01Z");
+      resumed.fetchImpl = async endpoint => endpoint === hotUrl ? new Response(null, { status: 429, headers: { "Retry-After": "900" } })
+        : Response.json({ api_version: "v1", date: "2026-12-27", items: [{ title: "Backup" }] });
+      await resumed.refresh();
+      assert.equal(resumed.view.provider, "AI225");
+      assert.equal(resumed.hot.blocked, clock + 900000);
+    }
+    const options = {
+      cachePath: path.join(root, "feed.json"), now: () => now,
+      fetchImpl: async (endpoint, init) => {
+        calls.push(endpoint);
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.credentials, "omit");
+        assert.deepEqual(init.headers, { Accept: "application/json" });
+        if (endpoint === primaryUrl) return Response.json({ api_version: "v1", date: "2026-12-26", items: [] });
+        return Response.json(endpoint.includes("?date=")
+          ? { date: "2026-12-26", news: [] }
+          : { date: "2026-12-25", news: [
+            { title: "One", url, source }, { title: " One ", url }, { title: "Two", url: "https://evil.example/" },
+            { title: "   " }, { title: "Bad date", date: "2024-01-01" },
+          ] });
+      },
+    };
+    const calls = [];
+    const feed = new DailyNewsClient(options);
+    await Promise.all([feed.refresh(), feed.refresh()]);
+    assert.deepEqual(calls, [hotUrl, primaryUrl, backupUrl + "?date=2026-12-26", backupUrl]);
+    assert.equal(feed.view.date, "2026-12-25");
+    assert.deepEqual(feed.view.items, [{ title: "One", url, source }, { title: "Two", url: null, source: "" }]);
+    const reloaded = new DailyNewsClient(options);
+    now += interval - 1;
+    await reloaded.refresh();
+    assert.deepEqual(reloaded.view, feed.view);
+    assert.equal(calls.length, 4);
+    now++;
+    reloaded.fetchImpl = async () => Response.json({ date: "2026-12-26", news: [{title: "Today", url, source}] });
+    await reloaded.refresh();
+    assert.equal(reloaded.view.date, "2026-12-26");
+    const articleUrl = "https://www.qbitai.com/2026/12/519455.html";
+    const primaryCalls = [];
+    const primaryOptions = {
+      now: () => now, cachePath: path.join(root, "primary.json"),
+      fetchImpl: async endpoint => {
+        primaryCalls.push(endpoint);
+        return Response.json({ api_version: "v1", date: "2026-12-26", items: [
+          { title: "First", source: "Qbit", url: articleUrl, summary: "First   story", category: "研究", importance: 4 },
+          { title: " First ", importance: 2 },
+          { title: "Second", importance: 4, url: "https://www.qbitai.com.evil.test/story" },
+          { title: "Low", importance: 1 }, { title: "Priority", importance: 5 },
+          ...Array.from({ length: 22 }, (_, i) => ({ title: "Item " + i, importance: 3 })),
+        ] });
+      },
+    };
+    // An existing 12-title cache from a previous build must be immediately refreshed.
+    writeFileSync(primaryOptions.cachePath, JSON.stringify({
+      checkedAt: now, date: "2026-12-26", provider: "AI225", failures: 3,
+      items: Array.from({ length: 12 }, (_, i) => ({ title: "Old " + i })),
+    }));
+    const primaryFeed = new DailyNewsClient(primaryOptions);
+    assert.equal(primaryFeed.view.items.length, 12);
+    await primaryFeed.refresh();
+    assert.deepEqual(primaryCalls, [hotUrl, primaryUrl], "a current AI225 edition skips 60s");
+    assert.equal(primaryFeed.view.provider, "AI225");
+    assert.equal(primaryFeed.view.stale, false);
+    assert.equal(primaryFeed.view.items.length, 26);
+    assert.deepEqual(primaryFeed.view.items.slice(0, 3), [
+      { title: "Priority", importance: 5, url: null, source: "" },
+      { title: "First", source: "Qbit", url: articleUrl, summary: "First story", category: "研究", importance: 4 },
+      { title: "Second", importance: 4, url: null, source: "" },
+    ]);
+    assert.equal(primaryFeed.view.items.at(-1).title, "Low");
+    const savedFeed = new DailyNewsClient(primaryOptions);
+    await savedFeed.refresh();
+    assert.deepEqual(primaryCalls, [hotUrl, primaryUrl], "a new cache observes its own refresh schedule");
+    assert.deepEqual(savedFeed.view, primaryFeed.view);
+    savedFeed.fetchImpl = async endpoint => endpoint === primaryUrl
+      ? Response.json({ api_version: "v1", date: "2026-12-25", items: [{ title: "Older" }] })
+      : Response.json({ date: "2026-12-26", news: [] });
+    await savedFeed.refresh({ force: true });
+    assert.equal(savedFeed.view.items[0].title, "Priority", "do not replace a newer cache with yesterday's edition");
+    for (const replacement of [true, false]) {
+      const seen = [];
+      const yesterday = new DailyNewsClient({ now: () => now, fetchImpl: async endpoint => {
+        seen.push(endpoint);
+        if (endpoint === primaryUrl) return Response.json({ api_version: "v1", date: "2026-12-25", items: [{ title: "Older" }] });
+        return Response.json({ date: "2026-12-26", news: replacement ? [{ title: "Today", url, source }] : [] });
+      } });
+      await yesterday.refresh();
+      assert.deepEqual(seen, [hotUrl, primaryUrl, backupUrl + "?date=2026-12-26"]);
+      assert.equal(yesterday.view.items[0].title, replacement ? "Today" : "Older");
+      assert.equal(yesterday.view.date, replacement ? "2026-12-26" : "2026-12-25");
+      assert.equal(yesterday.view.provider, replacement ? "60s" : "AI225");
+    }
+    for (const fail of [
+      () => { throw Error("offline"); },
+      () => Response.json({ date: "2026-12-01", news: [{ title: "Outdated" }] }),
+      () => new Response("x".repeat(132000), { headers: { "content-type": "application/json" } }),
+    ]) {
+      now += interval;
+      reloaded.fetchImpl = fail;
+      await reloaded.refresh();
+      assert.equal(reloaded.view.stale, true);
+      assert.equal(reloaded.view.items[0].title, "Today");
+    }
+    const offline = new DailyNewsClient({ fetchImpl: async () => new Response("", { status: 500 }) });
+    await offline.refresh();
+    assert.equal(offline.view.stale, true);
+    assert.deepEqual(offline.view.items, []);
+    // A timed-out first lookup can still show yesterday. A restart cannot
+    // lose the retry deadline, and success restores the regular interval.
+    const retryPath = path.join(root, "retry.json");
+    const requests = [];
+    const retry = new DailyNewsClient({ now: () => now, cachePath: retryPath,
+      fetchImpl: async (endpoint, { signal }) => {
+        requests.push(signal);
+        if (endpoint.includes("?date=")) throw new DOMException("timeout", "TimeoutError");
+        return Response.json({ date: "2026-12-26", news: [{ title: "Yesterday" }] });
+      },
+    });
+    await retry.refresh();
+    assert.equal(requests.length, 4);
+    assert.notEqual(requests[0], requests[1]);
+    assert.equal(retry.view.items[0].title, "Yesterday");
+    assert.equal(retry.nextCheck, now + 15 * 60000);
+    const again = new DailyNewsClient({ now: () => now, cachePath: retryPath, fetchImpl: async () => {
+      requests.push(null);
+      return Response.json({ date: "2026-12-27", news: [{ title: "Recovered" }] });
+    } });
+    now += 15 * 60000 - 1;
+    await again.refresh();
+    assert.equal(requests.length, 4);
+    now++;
+    await again.refresh();
+    assert.equal(again.view.items[0].title, "Recovered");
+    assert.equal(again.view.stale, false);
+    assert.equal(again.nextCheck, now + interval);
+    let limitedCalls = 0;
+    const limited = new DailyNewsClient({ now: () => now, fetchImpl: async endpoint => {
+      if (endpoint.startsWith(backupUrl)) limitedCalls++;
+      return new Response(null, { status: 429 });
+    } });
+    for (const minutes of [15, 60, 240, 480, 480]) {
+      await limited.refresh();
+      now += minutes * 60000;
+      assert.equal(limited.nextCheck, now);
+    }
+    assert.equal(limitedCalls, 5, "do not send a second request when rate limited");
+    const stopped = new DailyNewsClient({ now: () => now, fetchImpl: async () => Response.json({ date: "2026-12-27", news: [{title:"Late"}] }) });
+    const pending = stopped.refresh();
+    stopped.stop();
+    await pending;
+    assert.deepEqual(stopped.view.items, []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
 let forecastRequests = 0;
 const forecastUpdates = [];
 const forecastClient = new ResetForecastClient({
@@ -3131,6 +3396,52 @@ await offlineForecast.start();
 assert.equal(offlineForecast.view.status, "unavailable");
 assert.ok(offlineForecast.view.metrics.every(metric => metric.value === "--"));
 await offlineForecast.stop();
+
+{
+  const dir = mkdtempSync(path.join(os.tmpdir(), "codex-forecast-"));
+  try {
+    let now = Date.parse("2026-12-26T09:00:00Z");
+    const cachePath = path.join(dir, "forecast.json");
+    const options = { managed: true, cachePath, now: () => now,
+      fetchImpl: async () => Response.json({ ...forecastPayload, ignored: "do not persist",
+        viewModel: { ...forecastPayload.viewModel, activeWindow: { active: true, kind: "official", noticeKind: "forced" } },
+      }) };
+    const fresh = new ResetForecastClient(options);
+    assert.equal(fresh.view.status, "loading");
+    await fresh.start();
+    const stored = readFileSync(cachePath, "utf8");
+    assert.doesNotMatch(stored, /do not persist/);
+    const restored = new ResetForecastClient({ ...options, fetchImpl: () => { throw Error("offline"); } });
+    assert.equal(restored.view.status, "stale");
+    assert.equal(restored.view.resetMethod, "forced");
+    assert.equal(restored.view.latestActivity.text, forecastView.latestActivity.text);
+    await restored.start();
+    assert.deepEqual(restored.view.metrics, fresh.view.metrics);
+    assert.equal(readFileSync(cachePath, "utf8"), stored);
+    restored.fetchImpl = async () => Response.json(changedTiboPayload);
+    await restored.refresh({ force: true });
+    assert.equal(restored.view.latestActivity.text, "A newer Tibo post.");
+    restored.fetchImpl = async () => Response.json({ ...forecastPayload, latestTiboActivity: null });
+    await restored.refresh({ force: true });
+    assert.equal(restored.view.latestActivity.stale, true);
+    now += 86400000;
+    assert.equal(new ResetForecastClient(options).view.status, "loading");
+    now -= 86400000;
+    writeFileSync(cachePath, stored.replace("0.335", "1000"));
+    assert.equal(new ResetForecastClient(options).view.status, "loading");
+    await fresh.stop();
+    await restored.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+{
+  const calls = [];
+  const mock = kind => ({ refresh: async ({ force }) => calls.push([kind, force]) });
+  const client = Object.assign(Object.create(CombinedUsageClient.prototype), {
+    forecast: mock("forecast"), dailyNews: mock("news"), feedRequests: { forecast: 0, news: 0 }, emit() {},
+  });
+  for (const key of ["news", "news", "bad", "forecast", "forecast"]) client.refreshFeed(key);
+  assert.deepEqual(calls, [["news", true], ["forecast", true]]);
+}
 
 console.log("PASS: official usage, reset forecast, API account aggregation, generic API mapping, provider validation, CCTQ compatibility, and sparse updates.");
 

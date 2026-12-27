@@ -15,9 +15,9 @@
 
 ## 点开监视条，查看用量和速度
 
-![v3.5.7 展开面板，对比主 Agent 和子 Agent 的用量，同时显示两个周期的重置倒计时、近 7 天小时活跃度和四个称号](docs/images/monitor-expanded.png)
+![v3.7.0 展开面板，对比主 Agent 和子 Agent 的用量，查看重置倒计时、Tibo 动态、AI 日报和近 7 天小时活跃度](docs/images/monitor-expanded.png)
 
-*本页使用 v3.5.7 在 Windows 上渲染的界面截图。输入框为模拟环境，账号用量、预测、项目和会话均为演示数据。面板勾选的六项与上方极简监视条一一对应。*
+*展开面板使用 v3.7.0，其余截图沿用 v3.5.7。截图在 Windows 模拟环境中渲染，用量、预测、动态、资讯和会话均为演示数据。面板勾选的六项与上方极简监视条一一对应。*
 
 **怎么看重置倒计时？** 图中 5 小时额度还剩 75%，再过 `4h30m` 重置。7 天额度还剩 64%，再过 `2d5h` 重置。悬停可查看本地日期和时刻。单独勾选「距重置」时，优先显示 5 小时窗口的倒计时，缺少该时间时显示 7 天窗口的倒计时。
 
@@ -52,6 +52,10 @@
 点击「插件」或「自动化」下方的 **用量统计**，查看 Token 趋势、小时热力图、项目与模型排行、订阅额度和会话明细。再次点击或按 Esc 关闭。入口默认显示，可在监视条的「设置 → 用量统计面板」中关闭。
 
 **会话明细** 支持按会话名称、项目或 ID 搜索。每个主会话包含它发起的子 Agent 用量，悬停 Token 可查看精确总量和主、子 Agent 小计。要和监视条的会话累计对照，请选择「全部」并清除日期筛选。
+
+点击会话行可展开所选日期内的逐轮用量，最近一轮在前，每页 20 轮。再点某一轮可查看各模型的普通输入、缓存读取、普通输出、推理及可用的平均输出速度。缺少可靠归属的消耗单列，仍计入会话总量。
+
+点 **¥ 费用估算** 可按当前筛选结果查看同等 Token 用量的人民币参考金额，默认收起。在「计价依据」里可核对模型、标准 API 价格和汇率。星号表示仅统计有可靠单价及分类的部分，估算与实际订阅、Credits 扣费分开。
 
 在 **项目 → 模型** 图上悬停，能看到每个模型用了该项目多少 Token。点击项目或 **活跃日历** 中的日期，下方明细会切换到相应的会话。选中日期后，表中只统计当天的 Token、轮次和工具调用，顶部总数仍覆盖所选周期。
 
@@ -125,7 +129,10 @@
 <summary>更多数据源与读数说明</summary>
 
 - **官方订阅**　「今日 Token」统计本机订阅用量，「近7天 Token」和累计值以官方汇总为基准。Pro 的 5 小时项显示 `--`，请看 7 天窗口。红灯表示本次读取失败，显示的可能是上次成功值。
-- **社区预测**　[Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 提供重置概率、预告和 Tibo 动态（`latestTiboActivity`），仅供参考。动态在预测栏内放不下时才会折叠，可点「展开」阅读全文或打开原帖。
+- **社区预测**　[Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 提供重置概率、预告和 Tibo 动态（`latestTiboActivity`），仅供参考。动态标题右侧显示发布时间，正文下方可打开 X 原帖。点击标题旁的 ↻ 同时刷新预测和动态。重启时先显示最近 24 小时内保存的数据。
+- **AI 日报与实时热点**　在预测栏下方点击标题切换，监视器记住上次选择。点击双箭头进入展开阅读，日报在上、热点在下，两份列表可独立滚动。点返回或按 Esc 回到原位置。
+  - 日报优先使用 [AIHOT](https://aihot.news/about) 每天北京时间 8 点发布的内容，每 2 小时补充滚动精选。当期不可用时依次尝试 [AI225](https://daily.ai225.com/about) 和 [60s API](https://60s.viki.moe/)。悬停日期查看数据源，悬停标题查看摘要、分类、重要性、推荐理由等已有信息。
+  - 实时热点按 [AIHOT 热点榜](https://aihot.news/hot) 显示前 10 名。仅在查看热点时每 5 分钟检查一次。悬停可查看排名变化、来源和最新动态时间，点击可打开经校验的原文或 AIHOT 详情页。
 - **第三方 API**　默认隐藏。在「设置」中打开「API 栏」，点击对应栏目的「配置」。API 账户可查账户余额和请求日志，首次配置需服务地址、数字用户 ID、访问令牌和累计 Token 基准。API Key 可查单个密钥的限额、到期时间和请求状态，取决于服务商接口。请在[本机配置面板](docs/images/configure-api-key.png)填写密钥，由 Windows DPAPI 加密保存，切勿发到聊天里。
 
 </details>
@@ -168,6 +175,26 @@
       改进 PowerShell 7 下的<br>商店版 Codex 检测<br>
       <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7">PR #7</a>
     </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <a href="https://github.com/gussuri">
+        <img src="https://avatars.githubusercontent.com/u/212500155?s=128" width="64" height="64" alt="gussuri"><br>
+        <strong>@gussuri</strong>
+      </a><br>
+      社区预测数据
+    </td>
+    <td colspan="3" valign="middle">
+      特别感谢 <a href="https://github.com/gussuri/codex-reset-observatory"><strong>Codex Reset Observatory</strong></a> 项目提供公开接口。监视器通过该接口展示额度重置概率、重置预告和 Tibo 的最新动态。
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://github.com/Zaltana86"><strong>@Zaltana86</strong></a><br>逐轮统计与费用估算</td>
+    <td colspan="3">感谢 <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/26">PR #26</a> 提供逐轮用量、子任务归属和分项计价实现。本项目在用量统计中整合了这些能力。</td>
+  </tr>
+  <tr>
+    <td align="center"><strong>AI 日报与热点</strong><br>资讯来源</td>
+    <td colspan="3">感谢数字生命卡兹克的 <a href="https://aihot.news/agent?tab=api"><strong>AIHOT</strong></a> 提供日报、滚动精选和热点榜，感谢 <a href="https://daily.ai225.com/about"><strong>AI225</strong></a> 提供中文日报、摘要与重要性信息，感谢 <a href="https://github.com/vikiboss"><strong>@vikiboss</strong></a> 维护的 <a href="https://github.com/vikiboss/60s"><strong>60s API</strong></a> 提供备用资讯接口。原文归各作者和发布方所有。</td>
   </tr>
 </table>
 

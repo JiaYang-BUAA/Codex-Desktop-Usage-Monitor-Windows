@@ -3,8 +3,9 @@ import fs from "node:fs/promises";
 import { JSDOM, VirtualConsole } from "jsdom";
 
 const payload = (await Promise.all([
+  "usage-news-link.cjs",
   "usage-constants.js", "usage-i18n.js", "usage-placement.js", "usage-history.js",
-  "usage-dashboard.js", "usage-inject.js",
+  "usage-pricing.cjs", "usage-details.js", "usage-dashboard.js", "usage-inject.js",
 ].map(name => fs.readFile(new URL("../assets/" + name, import.meta.url), "utf8")))).join("\n");
 const thread = "12345678-abcd-1234-abcd-123456789abc";
 const other = "12345678-abcd-1234-abcd-123456789def";

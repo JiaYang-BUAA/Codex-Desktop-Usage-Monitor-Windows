@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import newsLink from "../assets/usage-news-link.cjs";
 import { UsageHistory, quotaWindowId } from "./usage/history.mjs";
 import { CreditLedger, creditBalance, creditMetric } from "./usage/credits.mjs";
 import {
@@ -145,12 +146,12 @@ function validateRequestCredential(value, label) {
   return value;
 }
 
-async function readLimitedResponseText(response, label) {
+async function readLimitedResponseText(response, label, limit = MAX_RESPONSE_BYTES) {
   const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) throw new Error(`${label} 响应过大`);
+  if (Number.isFinite(declaredLength) && declaredLength > limit) throw new Error(`${label} 响应过大`);
   if (!response.body?.getReader) {
     const body = new Uint8Array(await response.arrayBuffer());
-    if (body.byteLength > MAX_RESPONSE_BYTES) throw new Error(`${label} 响应过大`);
+    if (body.byteLength > limit) throw new Error(`${label} 响应过大`);
     return new TextDecoder().decode(body);
   }
   const reader = response.body.getReader();
@@ -161,7 +162,7 @@ async function readLimitedResponseText(response, label) {
       const { done, value } = await reader.read();
       if (done) break;
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_RESPONSE_BYTES) {
+      if (totalBytes > limit) {
         await reader.cancel().catch(() => {});
         throw new Error(`${label} 响应过大`);
       }
@@ -309,7 +310,7 @@ function normalizeLocalId(value) {
 
 // A reused agent can work on many different answers in the same conversation.
 // Only carry the attribution IDs, never prompts or tool arguments.
-function turnAttribution(payload) {
+export function turnAttribution(payload) {
   const link = payload.turn_attribution ?? payload.turnAttribution;
   const rootTurnId = normalizeLocalId(payload.root_turn_id ?? payload.rootTurnId ?? link?.root_turn_id ?? link?.rootTurnId);
   const parentTurnId = normalizeLocalId(link?.parent_turn_id ?? link?.parentTurnId ?? payload.parent_turn_id ?? payload.parentTurnId);
@@ -462,7 +463,7 @@ export function parseLocalTaskCompleteEvent(line) {
   };
 }
 
-function parseGenerationTiming(line) {
+export function parseGenerationTiming(line) {
   if (!line.includes('"item_completed"') || !(line.includes('"AgentMessage"') || line.includes('"Reasoning"'))) return null;
   let row;
   try { row = JSON.parse(line); } catch { return null; }
@@ -1063,7 +1064,7 @@ function peakAgentConcurrency(scope, turns) {
 // Match one response's tokens to its own generation intervals. The response
 // record can precede tool execution, while the snapshot can arrive much later.
 // Either closes the batch; neither timestamp is a start or an end of generation.
-function generationSamples(timing, records, snapshots, onShortBatch) {
+export function generationSamples(timing, records, snapshots, onShortBatch) {
   const samples = [];
   if (!timing?.length) return samples;
   let ranges = [], blocked = false, dispatched = false, timedReasoning = false;
@@ -1115,7 +1116,7 @@ function generationTime(ranges) {
   return duration;
 }
 
-function outputRate(samples) {
+export function outputRate(samples) {
   let tokens = 0;
   const ranges = [];
   for (const sample of samples) {
@@ -2700,6 +2701,7 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
       },
       {
         id: "executionTime",
+        statusCode: ready && SESSION_STATUS_VALUES.has(view.currentStatus) ? view.currentStatus : null,
         label: "执行总耗时",
         display: `耗时 ${durationValue}`,
         detail: `执行总耗时：${durationValue}；${view?.executionTimeEstimated ? "含估算时间，" : ""}+ 表示历史记录不完整。`,
@@ -2940,12 +2942,12 @@ function loadAccountCounter(counterPath) {
   }
 }
 
-function saveAccountCounter(counterPath, counter) {
-  if (!counterPath || !counter) return;
-  mkdirSync(path.dirname(counterPath), { recursive: true });
-  const temporaryPath = `${counterPath}.${process.pid}.tmp`;
-  writeFileSync(temporaryPath, `${JSON.stringify(counter, null, 2)}\n`, "utf8");
-  renameSync(temporaryPath, counterPath);
+function saveJsonFile(filePath, value) {
+  if (!filePath || !value) return;
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  renameSync(temporaryPath, filePath);
 }
 
 export function normalizeApiAccountView(profileResponse, logs, {
@@ -3232,7 +3234,7 @@ export class ApiAccountUsageClient {
         dailyLogIds: [...dailyRecent].slice(-CCTQ_ACCOUNT_MAX_LOG_IDS),
         updatedAt: nowIso,
       };
-      saveAccountCounter(this.counterPath, this.counter);
+      saveJsonFile(this.counterPath, this.counter);
     }
     return { totalTokens: this.counter.totalTokens, dailyTokens: this.counter.dailyTokens };
   }
@@ -3382,15 +3384,17 @@ const resetForecastMetric = (id, label, hours, probability = null) => {
   };
 };
 
-const normalizeTiboActivity = (value, { now, refreshMs, previous = null }) => {
-  if (previous && Number(previous.nextRefreshAt) > now) return previous;
+const FORECAST_CACHE_MS = 24 * 3600000;
+const normalizeTiboActivity = (value, { now, refreshMs, previous = null, force = false }) => {
+  if (previous && !force && Number(previous.nextRefreshAt) > now) return previous;
   const source = value && typeof value === "object" && !Array.isArray(value) ? value : null;
-  const text = typeof source?.text === "string" ? source.text.trim() : "";
+  const text = typeof source?.text === "string" ? source.text.trim().slice(0, 25000) : "";
   const createdAt = Date.parse(String(source?.createdAt || ""));
   const sourceUrl = String(source?.sourceUrl || "").trim();
   const validUrl = /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(sourceUrl);
   if (!text || !Number.isFinite(createdAt) || !validUrl) {
-    return previous ? { ...previous, nextRefreshAt: now + refreshMs } : null;
+    return previous && now - previous.fetchedAt < FORECAST_CACHE_MS
+      ? { ...previous, stale: true, nextRefreshAt: now + refreshMs } : null;
   }
   return {
     text,
@@ -3406,6 +3410,7 @@ export function normalizeResetForecastView(payload, {
   refreshMs = RESET_FORECAST_REFRESH_MS,
   tiboRefreshMs = TIBO_ACTIVITY_REFRESH_MS,
   previous = null,
+  force = false,
 } = {}) {
   const viewModel = payload?.viewModel;
   const valid = payload?.schemaVersion === "public-v1" && viewModel && typeof viewModel === "object";
@@ -3451,6 +3456,7 @@ export function normalizeResetForecastView(payload, {
       now,
       refreshMs: tiboRefreshMs,
       previous: previous?.latestActivity,
+      force,
     }),
     metrics: [
       resetForecastMetric("probability12h", "12小时内", 12, probabilities[0]),
@@ -3461,9 +3467,42 @@ export function normalizeResetForecastView(payload, {
   };
 }
 
+// Reuse the public schema validator on disk reads. Keep only the four
+// probabilities, the announcement kind and the last validated public post.
+function readForecastCache(file, now) {
+  if (!file) return null;
+  try {
+    if (statSync(file).size > 128 * 1024) return null;
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    if (!Number.isFinite(data.fetchedAt) || data.fetchedAt > now || now - data.fetchedAt >= FORECAST_CACHE_MS) return null;
+    const view = normalizeResetForecastView(data, { now: data.fetchedAt });
+    if (view.status === "unavailable") return null;
+    const post = view.latestActivity;
+    if (post) {
+      const at = data.latestTiboActivity.fetchedAt;
+      view.latestActivity = Number.isFinite(at) && at <= data.fetchedAt && now - at < FORECAST_CACHE_MS
+        ? { ...post, fetchedAt: at, stale: true } : null;
+    }
+    return { ...view, status: "stale", error: "正在更新，显示上次数据", nextRefreshAt: 0 };
+  } catch { return null; }
+}
+
+function saveForecastCache(file, view, raw) {
+  if (!file) return;
+  const { fetchedAt, resetMethod, latestActivity: post } = view;
+  const viewModel = Object.fromEntries(view.metrics.map(({ id }) => [id, Number(raw[id])]));
+  if (resetMethod !== "unknown") viewModel.activeWindow = { active: true, kind: "official", noticeKind: resetMethod };
+  try {
+    saveJsonFile(file, { schemaVersion: "public-v1", fetchedAt, viewModel,
+      latestTiboActivity: post && { text: post.text, createdAt: new Date(post.createdAt).toISOString(),
+        sourceUrl: post.sourceUrl, fetchedAt: post.fetchedAt } });
+  } catch { /* The live feed also works without a writable cache. */ }
+}
+
 export class ResetForecastClient {
   constructor({
     fetchImpl = globalThis.fetch,
+    cachePath = null,
     refreshMs = RESET_FORECAST_REFRESH_MS,
     tiboRefreshMs = TIBO_ACTIVITY_REFRESH_MS,
     managed = false,
@@ -3476,7 +3515,9 @@ export class ResetForecastClient {
     this.managed = managed;
     this.onUpdate = onUpdate;
     this.now = now;
-    this.view = normalizeResetForecastView(null, { now: this.now(), refreshMs, tiboRefreshMs });
+    this.cachePath = cachePath;
+    this.view = readForecastCache(cachePath, this.now()) ||
+      { ...normalizeResetForecastView(null, { now: this.now(), refreshMs, tiboRefreshMs }), status: "loading", error: null, nextRefreshAt: 0 };
     this.timer = null;
     this.refreshing = null;
     this.stopped = true;
@@ -3490,42 +3531,47 @@ export class ResetForecastClient {
   async refresh({ force = false } = {}) {
     if (this.refreshing) return this.refreshing;
     if (!force && Number(this.view.nextRefreshAt) > this.now()) return this.view;
-    this.refreshing = (async () => {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      timeout.unref?.();
+    const controller = this.controller = new AbortController();
+    this.refreshing = Promise.resolve().then(async () => {
+      if (controller.signal.aborted) return this.view;
+      let next;
       try {
         const response = await this.fetchImpl(RESET_FORECAST_URL, {
           method: "GET",
+          credentials: "omit",
           headers: { Accept: "application/json" },
           redirect: "error",
-          signal: controller.signal,
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
         });
         if (!response?.ok) throw new Error(`HTTP ${response?.status || 0}`);
         const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase();
         if (contentType && !contentType.includes("application/json")) throw new Error("响应不是 JSON");
         const payload = JSON.parse(await readLimitedResponseText(response, "重置概率预测接口"));
-        const next = normalizeResetForecastView(payload, {
+        if (controller.signal.aborted) return this.view;
+        next = normalizeResetForecastView(payload, {
           now: this.now(),
           refreshMs: this.refreshMs,
           tiboRefreshMs: this.tiboRefreshMs,
-          previous: this.view,
+          previous: { latestActivity: this.view.latestActivity },
+          force,
         });
         if (next.status === "unavailable") throw new Error(next.error);
-        this.emit(next);
+        saveForecastCache(this.cachePath, next, payload.viewModel);
       } catch {
-        this.emit(normalizeResetForecastView(null, {
-          now: this.now(),
+        if (controller.signal.aborted) return this.view;
+        const now = this.now();
+        next = normalizeResetForecastView(null, {
+          now,
           refreshMs: this.refreshMs,
           tiboRefreshMs: this.tiboRefreshMs,
-          previous: this.view,
-        }));
-      } finally {
-        clearTimeout(timeout);
-        this.refreshing = null;
+          previous: now - this.view.fetchedAt < FORECAST_CACHE_MS ? this.view : null,
+        });
+        if (next.latestActivity && now - next.latestActivity.fetchedAt >= FORECAST_CACHE_MS) next.latestActivity = null;
       }
+      this.controller = this.refreshing = null;
+      this.emit(next);
       return this.view;
-    })();
+    });
     return this.refreshing;
   }
 
@@ -3533,7 +3579,7 @@ export class ResetForecastClient {
     if (!this.stopped) return this.view;
     this.stopped = false;
     await this.refresh({ force: true });
-    if (!this.managed) {
+    if (!this.managed && !this.stopped) {
       this.timer = setInterval(() => this.refresh().catch(() => {}), this.refreshMs);
       this.timer.unref?.();
     }
@@ -3542,13 +3588,287 @@ export class ResetForecastClient {
 
   async stop() {
     this.stopped = true;
+    this.controller?.abort();
+    this.controller = this.refreshing = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
 }
 
+const NEWS_ENDPOINT = "https://daily.ai225.com/api/v1/daily/latest.json";
+const NEWS_BACKUP = "https://60s.viki.moe/v3/ai-news";
+const NEWS_CACHE_VERSION = 3;
+const AIHOT = "https://aihot.news/api/v1/";
+const hotCategories = { "ai-models": "AI 模型", "ai-products": "AI 产品", industry: "行业动态", paper: "论文", tip: "教程", opinion: "观点" };
+const NEWS_INTERVAL = 8 * 60 * 60 * 1000;
+const NEWS_RETRY_MS = [15, 60, 240].map(minutes => minutes * 60000);
+// The 08:00 Beijing edition boundary coincides with midnight UTC.
+const nextEdition = now => now - now % 86400000 + 86400000;
+const newsCheck = (now, failures, provider) => provider === "AIHOT" && !failures
+  ? Math.min(now + 7200000, nextEdition(now) + 60000) : now + (NEWS_RETRY_MS[failures - 1] ?? NEWS_INTERVAL);
+// The publisher groups items by Beijing date, independent of the Windows time zone.
+const newsDay = time => new Date(time + 8 * 3600000).toISOString().slice(0, 10);
+const newsField = (value, limit) => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, limit) : "";
+function headlines(rows, date) {
+  const items = new Map();
+  for (const row of rows) {
+    if (!row || (row.date && row.date !== date)) continue;
+    const title = newsField(row.title, 160);
+    if (!title) continue;
+    const importance = Number.isFinite(row.importance) ? row.importance : null;
+    const previous = items.get(title);
+    if (previous && (previous.importance ?? -Infinity) >= (importance ?? -Infinity)) continue;
+    const summary = newsField(row.summary, 600), category = newsField(row.category, 40);
+    const reason = newsField(row.reason, 400);
+    items.set(title, { title, source: newsField(row.source, 100), url: newsLink(row.url), ...(reason && { reason }),
+      ...(summary && { summary }), ...(category && { category }), ...(importance != null && { importance }) });
+  }
+  // Stable sorting preserves the publisher's order for ties and unranked feeds.
+  return [...items.values()].sort((a, b) => (b.importance ?? -Infinity) - (a.importance ?? -Infinity));
+}
+
+function hotHeadlines(report, selected) {
+  const seen = new Set(), rows = [];
+  function add(entry, category) {
+    const title = newsField(entry?.title, 160);
+    if (!title) return;
+    const links = entry.links;
+    const keys = [entry.id, links?.original, links?.aihot, title].filter(key => typeof key === "string" && key);
+    if (keys.some(key => seen.has(key))) return;
+    for (const key of keys) seen.add(key);
+    rows.push({ title, source: entry.source?.name, summary: entry.summary, reason: entry.reason,
+      category, importance: entry.score, url: newsLink(links?.original) || links?.aihot });
+  }
+  for (const item of selected) add(item, hotCategories[item?.category]);
+  for (const section of report.sections ?? []) for (const item of section?.items ?? []) add(item, section.label);
+  for (const item of report.flashes ?? []) add(item, "快讯");
+  for (const item of report.highlights ?? []) add(item, "精选");
+  return headlines(rows, report.date);
+}
+
+const TOPIC_INTERVAL = 300000;
+const TOPIC_MAX_AGE = 86400000;
+function topicRows(data, previous = []) {
+  if (data?.schemaVersion !== 1 || !Array.isArray(data.items) || !data.items.length || data.items.length > 10) throw Error("Invalid hot topics");
+  const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const ids = new Set();
+  const rows = data.items.map(item => {
+    const id = newsField(item.storyPublicId, 96) || newsField(item.id, 96);
+    const title = newsField(item.title, 160);
+    if (!id || !title || ids.has(id)) throw Error("Invalid topic");
+    ids.add(id);
+    const at = Date.parse(item.latestAt);
+    return { id, title, rank: item.rank, url: newsLink(item.links?.original) || newsLink(item.links?.aihot),
+      source: newsField(item.source?.name, 100), sourceCount: count(item.sourceCount),
+      signalCount: count(item.signalCount), participantCount: count(item.participantCount),
+      sourceNames: Array.isArray(item.sourceNames) ? item.sourceNames.slice(0, 20).map(name => newsField(name, 100)).filter(Boolean) : [],
+      latestAt: Number.isFinite(at) ? at : null };
+  }).sort((a,b) => a.rank - b.rank);
+  const same = rows.length === previous.length && rows.every((row, i) => row.id === previous[i].id);
+  for (const [i, row] of rows.entries()) {
+    if (row.rank !== i + 1) throw Error("Invalid rank");
+    const old = previous.find(item => item.id === row.id);
+    row.change = same ? old.change : !previous.length ? null : old ? old.rank - row.rank : "new";
+  }
+  return rows;
+}
+
+// One shared feed per background process. No account or conversation data is used.
+export class DailyNewsClient {
+  constructor({ fetchImpl = globalThis.fetch, now = Date.now, onUpdate = () => {}, cachePath = null, topicsPath = null } = {}) {
+    this.fetchImpl = fetchImpl;
+    this.now = now;
+    this.onUpdate = onUpdate;
+    this.cachePath = cachePath;
+    this.view = { date: "", items: [], stale: false };
+    this.hot = {};
+    this.topicsPath = topicsPath;
+    this.topicCache = {};
+    this.topics = { items: [], checkedAt: null, stale: false };
+    if (topicsPath) try {
+      if (statSync(topicsPath).size <= 256 * 1024) {
+        const saved = JSON.parse(readFileSync(topicsPath, "utf8"));
+        if (Number.isFinite(saved.at) && saved.at <= now() && saved.at > now() - TOPIC_MAX_AGE) {
+          if (Number.isFinite(saved.checkedAt) && saved.checkedAt > now() - TOPIC_MAX_AGE && saved.checkedAt <= saved.at) {
+            const items = topicRows(saved.topics.data);
+            for (const row of items) {
+              const delta = saved.changes?.[row.rank - 1];
+              if (delta === "new" || Number.isInteger(delta) && Math.abs(delta) < 10) row.change = delta;
+            }
+            this.topics = { items, checkedAt: saved.checkedAt, stale: !!saved.failed || now() >= saved.at + TOPIC_INTERVAL };
+          } else {
+            this.topics.stale = true;
+            delete saved.topics;
+          }
+          this.topicCache = saved;
+        }
+      }
+    } catch { /* Ignore missing or malformed rankings. */ }
+    this.failures = 0;
+    this.nextCheck = 0;
+    if (!cachePath) return;
+    try {
+      if (statSync(cachePath).size > 512 * 1024) return;
+      const { version, date, items, checkedAt, stale, failures, provider, hot } = JSON.parse(readFileSync(cachePath, "utf8"));
+      if (!Array.isArray(items) || !Number.isFinite(checkedAt) || checkedAt > now()) return;
+      if (items.length && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > newsDay(now()) || date < newsDay(now() - 7 * 86400000))) return;
+      // Show older editions during migration, but start the new primary immediately.
+      if (version === NEWS_CACHE_VERSION) {
+        if (hot && typeof hot === "object" && !Array.isArray(hot)) this.hot = hot;
+        if (Number.isInteger(failures) && failures > 0) this.failures = Math.min(failures, NEWS_RETRY_MS.length + 1);
+        if (items.length || !stale || this.failures) this.nextCheck = newsCheck(checkedAt, this.failures, provider);
+      }
+      this.view = { date: items.length ? date : "", items: headlines(items, date), provider: ["AIHOT", "AI225"].includes(provider) ? provider : "60s",
+        stale: !!stale || now() >= this.nextCheck };
+    } catch { /* Missing or damaged cache. */ }
+  }
+
+  async request(endpoint, signal, key, cache = this.hot) {
+    const now = this.now(), cached = key && cache[key];
+    if (cached && now < cached.until) return cached.data;
+    if (key && (now < this.hot.blocked || now < this.topicCache.blocked)) throw Error("AIHOT cooling down");
+    const headers = { Accept: "application/json" };
+    if (cached?.etag && cached.data) headers["If-None-Match"] = cached.etag;
+    const response = await this.fetchImpl(endpoint, {
+      method: "GET", headers, credentials: "omit", redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+    });
+    const ttl = response.headers.get("cache-control")?.matchAll(/\b(?:s-maxage|max-age)=(\d+)/gi);
+    const until = now + Math.max(60, ...Array.from(ttl ?? [], m => Number(m[1]))) * 1000;
+    if (response.status === 304 && cached?.data) {
+      cached.until = until;
+      return cached.data;
+    }
+    if (key && !response.ok) {
+      const retry = response.headers.get("retry-after");
+      const delay = Number.isFinite(+retry) ? +retry * 1000 : Date.parse(retry) - now;
+      if (key !== "topics" || retry || [429, 566, 567].includes(response.status)) {
+        this.hot.blocked = Math.max(this.hot.blocked || 0, until, now + (delay || 0), [566, 567].includes(response.status) ? now + 3600000 : 0);
+      }
+    }
+    if (!response.ok) throw Object.assign(Error("News unavailable"), { status: response.status });
+    if (!/^application\/json\b/i.test(response.headers.get("content-type") || "")) throw Error("Invalid news type");
+    const data = JSON.parse(await readLimitedResponseText(response, "AI 日报", 128 * 1024));
+    if (key) {
+      if (data?.schemaVersion !== 1 || !(key === "daily" ? data.report?.date : Array.isArray(data.items))) throw Error("Invalid AIHOT data");
+      cache[key] = { data, etag: response.headers.get("etag"), until };
+    }
+    return data;
+  }
+
+  refreshTopics(force = false) {
+    const now = this.now(), cache = this.topicCache;
+    if (this.topicController || now < cache.topics?.until ||
+        (cache.at != null && now < cache.at + (force ? 60000 : TOPIC_INTERVAL))) return;
+    return this.readTopics(now, cache);
+  }
+
+  async readTopics(now, cache) {
+    const controller = this.topicController = new AbortController();
+    this.onUpdate(this.view);
+    const pending = { topics: cache.topics };
+    try {
+      const data = await this.request(AIHOT + "hot-topics", controller.signal, "topics", pending);
+      if (controller.signal.aborted) return;
+      const previous = now - this.topics.checkedAt <= TOPIC_MAX_AGE ? this.topics.items : [];
+      const rows = topicRows(data, previous);
+      const items = JSON.stringify(rows) === JSON.stringify(previous) ? previous : rows;
+      this.topics = { items, checkedAt: now, stale: false };
+      cache.topics = pending.topics;
+      cache.changes = items.map(row => row.change);
+      cache.checkedAt = now;
+    } catch {
+      if (controller.signal.aborted) return;
+      if (now - this.topics.checkedAt > TOPIC_MAX_AGE) {
+        this.topics = { items: [], checkedAt: null };
+        delete cache.topics;
+      }
+      this.topics.stale = true;
+    }
+    this.topicController = null;
+    cache.at = now;
+    cache.failed = this.topics.stale;
+    cache.blocked = Math.max(this.hot.blocked || 0, cache.blocked || 0);
+    try { saveJsonFile(this.topicsPath, cache); } catch { /* In-memory fallback. */ }
+    this.onUpdate(this.view);
+  }
+
+  async readHot(signal, now) {
+    const issue = new Date(now).toISOString().slice(0, 10);
+    const { report } = await this.request(AIHOT + "dailies/latest", signal, "daily");
+    if (report.date !== issue || !hotHeadlines(report, []).length || signal.aborted) return null;
+    this.hot.daily.until = Math.max(this.hot.daily.until, nextEdition(now));
+    const recent = await this.request(AIHOT + "items?mode=selected&window=24h&limit=100", signal, "selected").catch(() => null);
+    const items = hotHeadlines(report, Array.isArray(recent?.items) ? recent.items : []);
+    return { date: issue, items, provider: "AIHOT" };
+  }
+
+  async read(provider, signal, date) {
+    const primary = provider === "AI225";
+    const endpoint = primary ? NEWS_ENDPOINT : date ? NEWS_BACKUP + "?date=" + date : NEWS_BACKUP;
+    const data = await this.request(endpoint, signal);
+    const rows = primary ? data?.items : data?.news;
+    if (!Array.isArray(rows) || !/^\d{4}-\d{2}-\d{2}$/.test(data.date) || (date && data.date !== date)
+      || (primary && data.api_version !== "v1")) throw Error("Invalid news");
+    return { date: data.date, items: headlines(rows, data.date), provider };
+  }
+
+  async refresh({ force = false } = {}) {
+    const now = this.now();
+    if (this.controller || (!force && now < this.nextCheck)) return;
+    const controller = this.controller = new AbortController();
+    const today = newsDay(now);
+    const yesterday = newsDay(now - 86400000);
+    const oldest = newsDay(now - 7 * 86400000);
+    let next = this.view;
+    if (next.date && (next.date < oldest || next.date > today)) next = { date: "", items: [] };
+    let primary = await this.readHot(controller.signal, now).catch(() => null);
+    if (this.controller !== controller) return;
+    if (!primary) primary = await this.read("AI225", controller.signal).catch(() => null);
+    if (primary && (primary.date > today || primary.date < oldest)) primary = null;
+    let failed = !primary;
+    if (primary?.items.length && primary.date >= next.date) next = primary;
+    if (!controller.signal.aborted && primary?.provider !== "AIHOT" && (!primary?.items.length || primary.date !== today)) {
+      // AI225 publishes "latest" rather than a requested date. Prefer today's
+      // backup over yesterday's edition, without rolling back a newer cache.
+      let limited = false;
+      const backup = await this.read("60s", controller.signal, today).catch(error => {
+        limited = error.status === 429 || error.status === 403;
+        return null;
+      });
+      if (backup?.items.length) {
+        next = backup;
+        failed = false;
+      } else {
+        if (!backup) failed = true;
+        if (!controller.signal.aborted && !limited && next.date < yesterday) {
+          const fallback = await this.read("60s", controller.signal).catch(() => null);
+          if (fallback?.date !== yesterday) failed = true;
+          else if (fallback.items.length) next = fallback;
+        }
+      }
+    }
+    if (this.controller !== controller) return;
+    this.controller = null;
+    this.failures = failed ? Math.min(this.failures + 1, NEWS_RETRY_MS.length + 1) : 0;
+    this.view = { ...next, provider: next.provider || "60s", stale: failed || Boolean(next.date && next.date < yesterday) };
+    this.nextCheck = newsCheck(now, this.failures, this.view.provider);
+    if (this.cachePath) {
+      try { saveJsonFile(this.cachePath, { version: NEWS_CACHE_VERSION, ...this.view, hot: this.hot, checkedAt: now, failures: this.failures }); } catch { /* In-memory fallback. */ }
+    }
+    this.onUpdate(this.view);
+  }
+
+  stop() {
+    this.topicController?.abort();
+    this.topicController = null;
+    this.controller?.abort();
+    this.controller = null;
+  }
+}
+
 export class CombinedUsageClient {
-  constructor({ command = resolveCodexExecutable(), provider = loadApiProviderConfig(undefined, { migrateSourceId: true }), refreshMs = DEFAULT_REFRESH_MS, forecastFetch = globalThis.fetch, onUpdate = () => {} } = {}) {
+  constructor({ command = resolveCodexExecutable(), provider = loadApiProviderConfig(undefined, { migrateSourceId: true }), refreshMs = DEFAULT_REFRESH_MS, forecastFetch = globalThis.fetch, newsFetch = globalThis.fetch, onUpdate = () => {} } = {}) {
     this.onUpdate = onUpdate;
     this.history = new UsageHistory({ filePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "usage-history.json") : null });
     this.refreshMs = refreshMs;
@@ -3558,7 +3878,7 @@ export class CombinedUsageClient {
     this.localOfficialView = { status: "loading", dailyDate: null, todayTokens: null, last7DaysTokens: null, lifetimeTokens: null, cacheHitRate: null, fetchedAt: null, error: null };
     this.accountView = normalizeApiAccountView(null, [], { refreshMs });
     this.apiView = normalizeApiUsageView(null, null, provider);
-    this.forecastView = normalizeResetForecastView(null, { refreshMs: RESET_FORECAST_REFRESH_MS });
+    this.feedRequests = { news: 0, forecast: 0 };
     this.localOfficial = new LocalCodexTokenTracker({
       history: this.history,
       onUpdate: (view) => { this.localOfficialView = view; this.emit(); },
@@ -3586,10 +3906,31 @@ export class CombinedUsageClient {
     });
     this.account = new ApiAccountUsageClient({ refreshMs, managed: true, onUpdate: (view) => { this.accountView = view; this.emit(); } });
     this.api = new ApiUsageClient({ provider, refreshMs, managed: true, onUpdate: (view) => { this.apiView = view; this.emit(); } });
-    this.forecast = new ResetForecastClient({ fetchImpl: forecastFetch, managed: true, onUpdate: (view) => { this.forecastView = view; this.emit(); } });
+    this.dailyNews = new DailyNewsClient({
+      fetchImpl: newsFetch, onUpdate: () => this.emit({ feedsOnly: true }),
+      cachePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "ai-daily.json") : null,
+      topicsPath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "ai-hot-topics.json") : null,
+    });
+    this.forecast = new ResetForecastClient({
+      fetchImpl: forecastFetch, managed: true, onUpdate: () => this.emit({ feedsOnly: true }),
+      cachePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "reset-forecast.json") : null,
+    });
   }
 
-  emit() {
+  checkTopics(force = false) {
+    this.dailyNews.refreshTopics(force)?.catch(() => {});
+  }
+
+  refreshFeed(kind) {
+    const feed = kind === "news" ? this.dailyNews : kind === "forecast" ? this.forecast : null;
+    const now = Date.now();
+    if (!feed || feed.controller || now - this.feedRequests[kind] < 10000) return;
+    this.feedRequests[kind] = now;
+    feed.refresh({ force: true }).catch(() => {});
+    this.emit({ feedsOnly: true });
+  }
+
+  emit({ feedsOnly = false } = {}) {
     const officialView = mergeOfficialLocalUsage(this.officialView, this.localOfficialView, new Date());
     const tracker = this.localOfficial;
     const { creditsBalance, balanceObservedAt, todayCredits, dailyNet } = tracker.credits.summary(tracker.officialModelProviders);
@@ -3609,9 +3950,11 @@ export class CombinedUsageClient {
         official: toOfficialUsageSource(officialView, Date.now(), this.refreshMs),
         "api-account": this.accountView,
         [this.apiView.id]: this.apiView,
-        "reset-forecast": this.forecastView,
+        "reset-forecast": { ...this.forecast?.view, refreshing: !!this.forecast?.controller,
+          hotTopics: { ...this.dailyNews?.topics, refreshing: !!this.dailyNews?.topicController },
+          dailyNews: { ...this.dailyNews?.view, refreshing: !!this.dailyNews?.controller } },
       },
-    });
+    }, { feedsOnly });
   }
 
   setCurrentThreadId(value) {
@@ -3655,6 +3998,7 @@ export class CombinedUsageClient {
     this.timer = setInterval(() => {
       this.nextRefreshAt = Date.now() + this.refreshMs;
       this.emit();
+      this.dailyNews.refresh().catch(() => {});
       Promise.all([this.official.refresh(), this.account.refresh(), this.api.refresh(), this.forecast.refresh()]).catch(() => {});
     }, this.refreshMs);
     this.timer.unref?.();
@@ -3662,6 +4006,7 @@ export class CombinedUsageClient {
   }
 
   async start() {
+    this.dailyNews.refresh().catch(() => {});
     await Promise.all([this.official.start(), this.localOfficial.start(), this.account.start(), this.api.start(), this.forecast.start()]);
     this.scheduleRefresh();
   }
@@ -3669,6 +4014,7 @@ export class CombinedUsageClient {
   async stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.dailyNews.stop();
     await Promise.all([this.official.stop(), this.localOfficial.stop(), this.account.stop(), this.api.stop(), this.forecast.stop()]);
     this.history?.flush(true);
   }
@@ -3745,7 +4091,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.6.0" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.0" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

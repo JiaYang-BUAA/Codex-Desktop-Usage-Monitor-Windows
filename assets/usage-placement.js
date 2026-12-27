@@ -236,17 +236,15 @@
         break;
       }
     }
-    // Share the same inline layout in main and side chats. Reclaim a little
-    // space from both margins in narrow panes without touching the controls.
-    const tight = rightBoundary - leftBoundary - 16 < 180;
-    const margin = tight ? 3 : 8;
+    // Both composers stop at the next native control, including the context ring.
+    const margin = rightBoundary - leftBoundary - 16 < 180 ? 3 : 8;
     let placementX = leftBoundary + margin;
     let available = Math.max(0, Math.floor(rightBoundary - placementX - margin));
     const hostHeight = box(host)?.height || 28;
     // Question cards put an editable in the same row as the toolbar buttons.
     // That apparent button gap is input space, not a safe monitor location.
     const inlineInputs = [...composer.querySelectorAll(EDITABLE_SELECTOR)].map(box)
-      .filter((rect) => rect && rect.width > 0 && rect.height > 0
+      .filter(rect => rect && rect.width > 0 && rect.height > 0
         && rect.y < rowCenter + hostHeight / 2 && rect.bottom > rowCenter - hostHeight / 2
         && rect.x < rightBoundary && rect.right > placementX);
     if (inlineInputs.length) {
@@ -284,8 +282,8 @@
     host.style.setProperty("--usage-top", `${Math.round(placementY)}px`);
     host.style.setProperty("--usage-max-width", `${available}px`);
     const apiColumnsVisible = host.dataset.apiColumns !== "false";
-    const forecastWidth = 160;
-    const columnWidths = [264, 240, forecastWidth];
+    const subscriptionWidth = 240;
+    const columnWidths = [264, subscriptionWidth, subscriptionWidth];
     if (apiColumnsVisible) columnWidths.push(230, 170);
     const columnCount = Math.max(columnWidths.length, Number.parseInt(host.dataset.columnCount, 10) || 0);
     while (columnWidths.length < columnCount) columnWidths.push(230);
@@ -298,51 +296,35 @@
     const above = barTop - panelGap - 12;
     const below = window.innerHeight - 12 - barBottom - panelGap;
     const availableHeight = Math.max(1, above, below);
-    const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
+    const panelInsets = 2 * 12;
+    const naturalWidth = historyOpen ? 450 : columnWidthTotal + panelInsets;
     const minColumnWidth = 155;
     const comparisonMinimum = 252;
     const comparisonExtra = historyOpen ? 0 : comparisonMinimum - minColumnWidth;
     const popover = host.shadowRoot?.querySelector(".usage-popover");
-    const post = !historyOpen && !popover?.hidden && popover?.querySelector(".usage-tibo-activity");
-    const body = post && post.querySelector(".usage-tibo-activity-text");
-    const grid = post && post.closest(".usage-columns");
     const applyWidth = (width) => {
-      const wrapped = columnWidthTotal + 24 > width;
-      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - 24 - comparisonExtra) / minColumnWidth)));
+      const wrapped = columnWidthTotal + panelInsets > width;
+      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - panelInsets - comparisonExtra) / minColumnWidth)));
       host.dataset.wrappedColumns = String(wrapped);
+      // With two tracks, give the comparison table its own row above the two equal columns.
+      host.toggleAttribute("data-paired-columns", wrapped && !historyOpen && columnsPerRow === 2);
       host.style.setProperty("--usage-column-widths", wrapped
-        ? comparisonExtra && columnsPerRow > 1
+        ? comparisonExtra && columnsPerRow > 2
           ? `minmax(${comparisonMinimum}px, 1fr) repeat(${columnsPerRow - 1}, minmax(0, 1fr))`
           : `repeat(${columnsPerRow}, minmax(0, 1fr))`
         : columnWidths.map(columnWidth => `${columnWidth}px`).join(" "));
       host.style.setProperty("--usage-popover-width", `${width}px`);
-      if (!body || !body.clientWidth) return;
-      if (post.parentElement !== grid) {
-        // The other columns set the bottom of this row. Reserve the timestamp
-        // and fit whole lines, irrespective of window scale or text length.
-        const footer = post.querySelector(".usage-tibo-footer");
-        const available = post.clientHeight - body.offsetTop - footer.offsetHeight;
-        const line = parseFloat(getComputedStyle(body).lineHeight);
-        const folded = body.scrollHeight > available && line > 0;
-        if (folded) body.style.setProperty("--usage-tibo-lines", String(Math.max(1, Math.floor(available / line))));
-        body.toggleAttribute("data-folded", folded);
-        footer.querySelector("button").hidden = !folded;
-        return;
-      }
-      // Only a deliberate expansion opens the full-width reader.
-      const pages = post.querySelector(".usage-tibo-pages");
-      pages.hidden = Math.round(body.scrollWidth / body.clientWidth) <= 1;
     };
     const measureFit = (width) => {
       applyWidth(width);
       const height = popover?.offsetHeight || 0;
       return { width, height, scale: Math.min(1, viewportWidth / width, availableHeight / Math.max(1, height)) };
     };
-    let fit = measureFit(Math.min(comparisonExtra ? Math.max(comparisonMinimum + 24, viewportWidth) : viewportWidth, naturalWidth));
+    let fit = measureFit(Math.min(comparisonExtra ? Math.max(comparisonMinimum + panelInsets, viewportWidth) : viewportWidth, naturalWidth));
     if (!historyOpen && fit.scale < 0.75) {
       // In short windows, an extra column can fit the content at a larger font size.
       for (let count = 2; count <= columnCount; count++) {
-        const width = count * minColumnWidth + comparisonExtra + 24;
+        const width = count * minColumnWidth + comparisonExtra + panelInsets;
         if (width <= viewportWidth || width >= naturalWidth || viewportWidth / width <= fit.scale) continue;
         const candidate = measureFit(width);
         if (candidate.scale > fit.scale) fit = candidate;
@@ -350,29 +332,12 @@
       applyWidth(fit.width);
     }
     const { width: popoverWidth, height, scale } = fit;
-    if (body && post.parentElement === grid && body.clientWidth) {
-      const pages = post.querySelector(".usage-tibo-pages");
-      const count = Math.max(1, Math.round(body.scrollWidth / body.clientWidth));
-      const show = index => {
-        const page = Math.max(0, Math.min(index, count - 1));
-        post.dataset.page = String(page);
-        body.scrollLeft = Math.round(page * body.scrollWidth / count);
-        const label = pages.querySelector("span");
-        const text = `${page + 1} / ${count}`;
-        if (label.textContent !== text) label.textContent = text;
-        pages.firstElementChild.disabled = page === 0;
-        pages.lastElementChild.disabled = page === count - 1;
-      };
-      pages.firstElementChild.onclick = () => show(Number(post.dataset.page) - 1);
-      pages.lastElementChild.onclick = () => show(Number(post.dataset.page) + 1);
-      show(Number(post.dataset.page || 0));
-    }
     // Keep the bar clickable on either side of the expanded panel.
     const scaledHeight = height * scale;
     const bottomEdge = scaledHeight <= above + 0.01 ? barTop - panelGap : barBottom + panelGap + scaledHeight;
     host.style.setProperty("--usage-popover-scale", String(scale));
     host.style.setProperty("--usage-popover-bottom", `${barBottom - bottomEdge}px`);
-    const desiredLeftExtension = -forecastWidth;
+    const desiredLeftExtension = -160;
     const rightEdgeShift = window.innerWidth - 12 - placementX - popoverWidth * scale;
     const popoverShift = Math.max(12 - placementX, historyOpen
       ? Math.min(-16, rightEdgeShift)
@@ -381,7 +346,6 @@
     host.dataset.anchor = inlineInputs.length ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
     host.dataset.compact = String(available < 210);
-    host.dataset.tight = String(tight && !inlineInputs.length);
     host.hidden = available < MIN_BAR_WIDTH;
     return {
       ok: !host.hidden,

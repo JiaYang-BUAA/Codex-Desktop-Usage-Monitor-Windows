@@ -3,10 +3,11 @@ import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { mergeTokenRecords, parseLocalTokenUsageEvent, parseLocalTokenContextEvent } from "./usage-client.mjs";
+import { parseGenerationTiming, parseLocalTokenUsageEvent, parseLocalTokenContextEvent, turnAttribution } from "./usage-client.mjs";
+import { addBilling, mergeBilling, reconcile, turnDetails } from "./usage/turns.mjs";
 
 const THREAD = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const RELEVANT = /"(?:session_meta|turn_context|task_started|turn_started|token_usage_record|token_count|function_call|custom_tool_call)"/;
+const RELEVANT = /"(?:session_meta|turn_context|task_started|turn_started|task_complete|turn_aborted|item_completed|token_usage_record|token_count|function_call|custom_tool_call)"/;
 // Only the standard compact envelope identifies the event before decoding
 // its body. Older logs omit ordinal. Other layouts use the full parser.
 const EVENT_PREFIX = /^\{"timestamp":"[0-9T:.Z+-]+",(?:"ordinal":\d+,)?"type":"(?:(?:compacted|world_state)"|(?:response_item|event_msg)","payload":\{"type":"[a-z_]+")/;
@@ -100,7 +101,7 @@ function consume(state, line, item) {
   if (!Number.isFinite(at)) return;
   const start = item.type === "event_msg" && ["task_started", "turn_started"].includes(p.type);
   const owner = p.thread_id ?? p.threadId;
-  const turn = label(p.turn_id ?? p.turnId, null);
+  const turn = label(p.turn_id ?? p.turnId, null)?.toLowerCase();
   const e = item.type === "event_msg" && p.type === "token_count" ? parseLocalTokenUsageEvent(line) : null;
   // A fork can open with its parent's last cumulative reading. Capture this
   // baseline even if the owner or the original turn belongs to the parent.
@@ -110,24 +111,40 @@ function consume(state, line, item) {
     state.previous = e.totalTokens;
   }
   if (owner && String(owner).toLowerCase() !== state.id) return;
+  if (item.type === "event_msg" && p.type === "item_completed") {
+    const timing = parseGenerationTiming(line);
+    if (state.active && timing && turn && turn === state.turn) {
+      state.events.push({ kind: "timing", at: timing.timestamp, turn, start: timing.start, message: timing.message });
+    }
+    return;
+  }
   if (state.forkAt !== null && turn && uuidTime(turn, at) < state.forkAt) return;
   if (!state.active) {
     if (!turn || uuidTime(turn, at) < state.forkAt) return;
     state.active = true;
   }
   if (start || item.type === "turn_context") {
-    state.turn = turn || (start ? "start-" + at : state.turn);
+    const next = turn || (start ? "start-" + at : state.turn);
+    if (next !== state.turn) state.model = "未记录模型";
+    state.turn = next;
     state.project = projectName(p.cwd) ?? state.project;
     state.model = label(p.model, state.model);
+    state.events.push({ kind: start ? "turn" : "context", at, key: next, turn: next, ...turnAttribution(p) });
+    return;
+  }
+  const ownTurn = turn || state.turn;
+  if (item.type === "event_msg" && ["task_complete", "turn_aborted"].includes(p.type)) {
+    state.events.push({ kind: "end", at, turn: ownTurn, ...turnAttribution(p) });
+    return;
   }
   if (e) {
     if (e.totalTokens !== null && e.totalTokens === previous) return;
-    const ownTurn = turn || state.turn;
     const key = state.agentParent && ownTurn !== "unknown" && e.totalTokens !== null
       ? `${ownTurn}:${state.epoch ?? 0}:${e.totalTokens}` : e.identity;
     state.events.push({ kind: "snapshot", key, at, turn: ownTurn,
       model: state.model, cumulative: e.totalTokens, total: e.tokens,
-      input: e.inputTokens, cached: e.cachedInputTokens, output: e.outputTokens });
+      input: e.inputTokens, cached: e.cachedInputTokens, output: e.outputTokens, reasoning: e.reasoningOutputTokens,
+      ...turnAttribution(p) });
     return;
   }
   if (item.type === "token_usage_record") {
@@ -135,18 +152,17 @@ function consume(state, line, item) {
     const total = count(usage?.total_tokens ?? usage?.totalTokens);
     if (total === null) return;
     const key = String(p.response_id || p.responseId || `${turn}:${at}:${total}`);
-    state.events.push({ kind: "record", key, at, turn: turn || state.turn,
-      model: label(p.model, state.model), total, input: count(usage.input_tokens ?? usage.inputTokens),
+    state.events.push({ kind: "record", key, at, turn: ownTurn,
+      model: label(p.model, ownTurn === state.turn ? state.model : "未记录模型"), total, input: count(usage.input_tokens ?? usage.inputTokens),
       cached: count(usage.cached_input_tokens ?? usage.cachedInputTokens),
-      output: count(usage.output_tokens ?? usage.outputTokens) });
+      output: count(usage.output_tokens ?? usage.outputTokens),
+      reasoning: count(usage.reasoning_output_tokens ?? usage.reasoningOutputTokens), ...turnAttribution(p) });
     return;
   }
-  if (start) {
-    state.events.push({ kind: "turn", at, key: turn || String(at) });
-  } else if (item.type === "response_item" && ["function_call", "custom_tool_call"].includes(p.type)) {
+  if (item.type === "response_item" && ["function_call", "custom_tool_call"].includes(p.type)) {
     const tool = label(p.name, "未命名工具");
     const key = p.call_id || p.id;
-    state.events.push({ kind: "call", at, tool, key: typeof key === "string" && key ? key : at + ":" + tool });
+    state.events.push({ kind: "call", at, turn: ownTurn, tool, key: typeof key === "string" && key ? key : at + ":" + tool });
   }
 }
 
@@ -235,7 +251,13 @@ async function scan(file, cutoff) {
 
 function emptyDay(date) {
   return { date, tokens: 0, input: 0, cached: 0, output: 0,
-    partsKnown: true, hours: Array(24).fill(0), turns: 0, tools: Object.create(null), models: Object.create(null) };
+    partsKnown: true, hours: Array(24).fill(0), turns: 0, mainTurns: 0,
+    tools: Object.create(null), models: Object.create(null), billing: new Map() };
+}
+
+function sortedDays(rows) {
+  return [...rows.values()].map(d => ({ ...d, billing: [...d.billing.values()] }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 function summarize(id, files, cutoff, now) {
@@ -244,41 +266,40 @@ function summarize(id, files, cutoff, now) {
   const single = files.length === 1 ? files[0] : null;
   const cached = single?.summary;
   if (cached?.cutoff === cutoff && now >= cached.at && now < cached.until) return cached.value;
-  const rows = new Map(), turns = new Map(), seen = new Set();
+  const rows = new Map(), starts = new Map();
   function day(at) {
     const d = new Date(at);
     const key = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
     if (!rows.has(key)) rows.set(key, emptyDay(key));
     return rows.get(key);
   }
-  // Resume and archive files can contain both overlapping and disjoint history.
-  // Merge by the first session_meta ID, then de-duplicate across all segments.
-  const events = (single ? single.events : files.flatMap(file => file.events)).sort((a, b) => a.at - b.at);
-  let previous = null, until = Infinity;
-  for (const e of events) {
-    if (e.at < cutoff) continue;
-    if (e.at > now) { until = e.at; break; }
-    const key = e.kind + ":" + e.key;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (e.kind === "turn") day(e.at).turns++;
-    else if (e.kind === "call") {
+  const { until, turns } = reconcile(files, cutoff, now, e => {
+    if (e.kind === "turn") {
+      const row = day(e.at);
+      row.turns++;
+      row.mainTurns++;
+      starts.set(e.turn, row.date);
+    } else if (e.kind === "call") {
       const tools = day(e.at).tools;
       tools[e.tool] = (tools[e.tool] || 0) + 1;
-    } else {
-      if (e.kind === "snapshot" && e.cumulative !== null) {
-        if (previous === e.cumulative) continue;
-        previous = e.cumulative;
-      }
-      if (!turns.has(e.turn)) turns.set(e.turn, { records: [], fallback: [] });
-      const t = turns.get(e.turn);
-      (e.kind === "record" ? t.records : t.fallback).push(e);
     }
-  }
-  for (const { records, fallback } of turns.values()) {
-    for (const e of mergeTokenRecords(records, fallback)) {
+  });
+  for (const [turn, batch] of turns) {
+    let previousDate = starts.get(turn);
+    for (const e of batch) {
       if (!e.total) continue;
       const row = day(e.at);
+      if (turn !== "unknown" && previousDate !== row.date) {
+        if (!previousDate) row.mainTurns++;
+        else if (previousDate < row.date) {
+          // Count this turn once if the selected range excludes its last
+          // active day. No per-turn IDs are needed in the overview.
+          row.continued ??= {};
+          row.continued[previousDate] = (row.continued[previousDate] || 0) + 1;
+        }
+        previousDate = row.date;
+      }
+      addBilling(row.billing, e);
       row.tokens += e.total;
       row.hours[new Date(e.at).getHours()] += e.total;
       row.models[e.model] = (row.models[e.model] || 0) + e.total;
@@ -290,7 +311,7 @@ function summarize(id, files, cutoff, now) {
     }
   }
   const project = files.sort((a, b) => b.mtime - a.mtime).find(f => f.project)?.project || "未指定项目";
-  const value = { id, project, days: [...rows.values()].sort((a, b) => a.date.localeCompare(b.date)) };
+  const value = { id, project, days: sortedDays(rows) };
   if (single) single.summary = { cutoff, at: now, until, value };
   return value;
 }
@@ -327,6 +348,11 @@ function conversationDays(main, agents) {
       if (!days.has(d.date)) days.set(d.date, { ...emptyDay(d.date), agentTokens: 0 });
       const row = days.get(d.date);
       if (session !== main) row.agentTokens += d.tokens;
+      else {
+        row.mainTurns = d.mainTurns;
+        if (d.continued) row.continued = d.continued;
+      }
+      for (const item of d.billing) mergeBilling(row.billing, item);
       for (const key of ["tokens", "input", "cached", "output", "turns"]) row[key] += d[key];
       row.partsKnown &&= d.partsKnown;
       for (let h = 0; h < 24; h++) row.hours[h] += d.hours[h];
@@ -335,9 +361,12 @@ function conversationDays(main, agents) {
       }
     }
   }
-  return [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return sortedDays(days);
 }
 
+// Only the worker keeps the session-to-file index and the last expanded
+// conversation. A new snapshot invalidates both in one operation.
+let indexView;
 async function collect(home, now, allTime) {
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
@@ -371,13 +400,27 @@ async function collect(home, now, allTime) {
   await Promise.all([next(), next(), next()]);
   const titles = await sessionTitles(home, bySession);
   const thread = id => summarize(id, bySession.get(id), cutoff, now);
-  for (const [id, children] of conversations(bySession)) {
+  const groups = conversations(bySession);
+  for (const [id, children] of groups) {
     const main = thread(id);
     const days = conversationDays(main, children.map(thread));
     if (days.length) result.sessions.push({ id, project: main.project, title: titles.get(id), days });
   }
+  indexView = { bySession, groups, cutoff, now };
   result.sessions.sort((a, b) => a.id.localeCompare(b.id));
   return result;
+}
+
+function pageOfTurns({ sessionId, from, to, offset, limit }) {
+  const { bySession, groups, cutoff, now } = indexView;
+  const key = sessionId + ":" + from + ":" + to;
+  if (!groups.has(sessionId)) return { total: 0, offset: 0, rows: [] };
+  if (indexView.last?.key !== key) {
+    const children = groups.get(sessionId).map(id => bySession.get(id));
+    indexView.last = { key, ...turnDetails(bySession.get(sessionId), children, cutoff, now, from, to) };
+  }
+  const { rows, unassigned } = indexView.last;
+  return { total: rows.length, offset, rows: rows.slice(offset, offset + limit), ...(unassigned && { unassigned }) };
 }
 
 let active = null;
@@ -391,21 +434,34 @@ export function disposeDashboard() {
   return state.worker.terminate();
 }
 
-export async function dashboardSnapshot({
+export function dashboardSnapshot(options) {
+  return readDashboard(options);
+}
+
+export function dashboardTurns({ sessionId, from, to, offset = 0, limit = 20, ...options } = {}) {
+  const date = value => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) && Number.isFinite(Date.parse(value));
+  if (typeof sessionId !== "string" || !THREAD.test(sessionId) || !date(from) || !date(to) || from > to
+    || !Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return Promise.reject(new Error("Invalid turn selection"));
+  }
+  return readDashboard(options, { sessionId: sessionId.toLowerCase(), from, to, offset, limit });
+}
+
+async function readDashboard({
   home = process.env.CODEX_HOME || (process.env.USERPROFILE && path.join(process.env.USERPROFILE, ".codex")),
   now = Date.now(),
   allTime = false,
-} = {}) {
-  if (!home) return { at: now, skipped: 0, sessions: [], allTime };
+} = {}, detail) {
+  if (!home) return detail ? { total: 0, offset: 0, rows: [] } : { at: now, skipped: 0, sessions: [], allTime };
   home = path.resolve(home);
   if (active && active.home !== home) disposeDashboard();
   if (!active) {
     const worker = new Worker(new URL(import.meta.url), { workerData: { dashboard: true, home } });
     const state = active = { worker, home };
-    worker.on("message", data => {
+    worker.on("message", ({ snapshot, turns }) => {
       if (state !== active) return;
-      state.snapshot = data;
-      state.resolve(data);
+      if (snapshot) state.snapshot = snapshot;
+      state.resolve(turns || snapshot);
       state.pending = state.resolve = state.reject = null;
       worker.unref();
       state.timer = setTimeout(disposeDashboard, IDLE_MS).unref();
@@ -428,20 +484,24 @@ export async function dashboardSnapshot({
   }
   const snapshot = state.snapshot;
   const age = now - snapshot?.at;
-  if (age >= 0 && age < SNAPSHOT_MS && (!allTime || snapshot.allTime) &&
-      new Date(now).toDateString() === new Date(snapshot.at).toDateString()) return snapshot;
+  const fresh = age >= 0 && age < SNAPSHOT_MS && (!allTime || snapshot.allTime)
+    && new Date(now).toDateString() === new Date(snapshot.at).toDateString();
+  if (fresh && !detail) return snapshot;
   clearTimeout(state.timer);
   state.worker.ref();
   state.pending = new Promise((resolve, reject) => {
     state.resolve = resolve;
     state.reject = reject;
-    state.worker.postMessage({ now, allTime: allTime || snapshot?.allTime === true });
+    state.worker.postMessage({ now, allTime: allTime || snapshot?.allTime === true, scan: !fresh, detail });
   });
   return state.pending;
 }
 
 if (!isMainThread && workerData?.dashboard) {
-  parentPort.on("message", async ({ now, allTime }) => parentPort.postMessage(await collect(workerData.home, now, allTime)));
+  parentPort.on("message", async ({ now, allTime, scan, detail }) => {
+    const snapshot = scan ? await collect(workerData.home, now, allTime) : null;
+    parentPort.postMessage({ snapshot, turns: detail ? pageOfTurns(detail) : null });
+  });
 } else if (isMainThread && process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   process.stdout.write(JSON.stringify(await dashboardSnapshot()));
 }

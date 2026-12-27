@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
-import { dashboardSnapshot, disposeDashboard } from "./dashboard-stats.mjs";
+import { dashboardSnapshot, dashboardTurns, disposeDashboard } from "./dashboard-stats.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
@@ -14,10 +14,13 @@ import { isMainCodexRendererTarget, syncWindowThread } from "./current-thread.mj
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 const usageAssets = [
+  "usage-news-link.cjs",
   "usage-constants.js",
   "usage-i18n.js",
   "usage-placement.js",
   "usage-history.js",
+  "usage-pricing.cjs",
+  "usage-details.js",
   "usage-dashboard.js",
   "usage-inject.js",
 ].map((name) => path.join(root, "assets", name));
@@ -232,6 +235,11 @@ export function backendHeartbeatExpression(pid, now = Date.now()) {
     value.analyticsOpenedAt = open ? document.getElementById("codex-usage-dashboard-page")?.dataset.openedAt : null;
     value.analyticsAllTime = open && state.analyticsAllTime?.() === true;
     value.analyticsReady = Boolean(snapshot && !snapshot.error && (!value.analyticsAllTime || snapshot.allTime));
+    // Consume each feed request once. No URL or other renderer data is forwarded.
+    if (state?.refreshForecast === true) { value.refreshForecast = true; state.refreshForecast = false; }
+    if (state?.refreshNews === true) { value.refreshNews = true; state.refreshNews = false; }
+    if (state?.topicsOpen?.() === true) value.topicsOpen = true;
+    if (state?.refreshTopics === true) { value.refreshTopics = true; state.refreshTopics = false; }
     entries[${JSON.stringify(String(pid))}] = value;
     window.__CODEX_USAGE_MONITOR_BACKEND__ = value;
     if (rendererReady && previous && (${now} < previous.at || ${now} - previous.at >= ${POLL_GAP_MS})) {
@@ -247,6 +255,7 @@ export async function refreshAnalytics(entry, heartbeat, isCurrent, read = dashb
   const openedAt = heartbeat?.analyticsOpenedAt;
   if (!openedAt) {
     entry.analytics = null;
+    entry.dashboard = null;
     return;
   }
   const allTime = heartbeat.analyticsAllTime === true;
@@ -260,6 +269,7 @@ export async function refreshAnalytics(entry, heartbeat, isCurrent, read = dashb
     const data = await read({ allTime }).catch(() => ({ error: true, sessions: [], allTime }));
     if (!isCurrent() || entry.analytics !== request || (allTime && !data.allTime)) return;
     if (request.last === data && heartbeat.analyticsReady) return;
+    entry.dashboard = data;
     const accepted = await entry.session.evaluate(`(() => {
       const state = window[${JSON.stringify(STATE_KEY)}];
       if (state?.analyticsView?.() !== "dashboardStats" ||
@@ -276,6 +286,43 @@ export async function refreshAnalytics(entry, heartbeat, isCurrent, read = dashb
     request.pending = false;
     request.next = Date.now() + 5000;
   }
+}
+
+// A click only selects a visible conversation and a slice of the current
+// snapshot. Never accept filesystem paths or an archive-scan flag from a page.
+export async function registerTurnBinding(entry, isCurrent, read = dashboardTurns) {
+  const binding = "__codexUsageMonitorReadTurns";
+  const { session } = entry;
+  let busy = false, latest;
+  session.on("Runtime.bindingCalled", async ({ name, payload }) => {
+    if (name !== binding || !isCurrent() || typeof payload !== "string" || payload.length > 512) return;
+    let value;
+    try { value = JSON.parse(payload); } catch { return; }
+    if (!value || typeof value.ticket !== "string" || !/^[\w.-]{1,80}$/.test(value.ticket)) return;
+    latest = value;
+    if (busy) return;
+    busy = true;
+    try {
+      while (latest && isCurrent()) {
+        const { ticket, sessionId, from, to, offset } = latest;
+        latest = null;
+        const snapshot = entry.dashboard;
+        const date = /^\d{4}-\d{2}-\d{2}$/;
+        let result = { error: true };
+        if (typeof sessionId === "string" && snapshot?.sessions?.some(row => row.id === sessionId)
+            && typeof from === "string" && typeof to === "string" && date.test(from) && date.test(to) && from <= to
+            && Number.isSafeInteger(offset) && offset >= 0) {
+          try {
+            result = await read({ sessionId, from, to, offset, limit: 20, now: snapshot.at, allTime: snapshot.allTime === true });
+          } catch { /* Report a recoverable row error without disclosing a path. */ }
+        }
+        if (!latest && isCurrent()) {
+          await session.evaluate(`window.__CODEX_USAGE_DASHBOARD__?.acceptTurns?.(${JSON.stringify(ticket)},${JSON.stringify(result)})`).catch(() => {});
+        }
+      }
+    } finally { busy = false; }
+  });
+  await session.send("Runtime.addBinding", { name: binding });
 }
 
 export function backendVerificationExpression(expectedPid = null, now = Date.now()) {
@@ -372,11 +419,20 @@ let historySequence = 0;
 async function transmitUsage(session, value, request) {
   const history = value.usageHistory;
   const cache = session.historyCache;
+  const forecast = value.sources?.["reset-forecast"];
+  const feeds = { dailyNews: forecast?.dailyNews?.items, hotTopics: forecast?.hotTopics?.items };
   // Token changes are much more frequent than quota samples. Reuse the
   // immutable quota series separately, only in the renderer that acknowledged it.
   if (history && cache && Array.isArray(history.quotaSamples)
       && cache.snapshot.quotaSamples === history.quotaSamples) {
     const { usageHistory, ...delta } = value;
+    // Send status changes without retransmitting either list on every token update.
+    const reuse = Object.keys(feeds).filter(key => feeds[key]?.length && cache.feeds?.[key] === feeds[key]);
+    if (reuse.length) {
+      const patch = { ...forecast };
+      for (const key of reuse) patch[key] = { ...forecast[key], items: undefined };
+      delta.sources = { ...value.sources, "reset-forecast": patch };
+    }
     const same = cache.snapshot === history;
     const { quotaSamples, ...rest } = history;
     const nextKey = same ? cache.key : `${process.pid}:${++historySequence}`;
@@ -384,12 +440,18 @@ async function transmitUsage(session, value, request) {
       const state = window[${JSON.stringify(STATE_KEY)}];
       if (state?.historyKey !== ${JSON.stringify(cache.key)} || !state.usage?.usageHistory) return null;
       const previous = state.usage.usageHistory;
-      const updated = state.updateUsage({ ...${JSON.stringify(delta)}, usageHistory: ${same
-        ? "previous" : `{ ...${JSON.stringify(rest)}, quotaSamples: previous.quotaSamples }`} });
+      const delta = ${JSON.stringify(delta)};
+      for (const key of ${JSON.stringify(reuse)}) {
+        const items = state.usage.sources?.["reset-forecast"]?.[key]?.items;
+        if (!items?.length) return null;
+        delta.sources["reset-forecast"][key].items = items;
+      }
+      delta.usageHistory = ${same ? "previous" : `{ ...${JSON.stringify(rest)}, quotaSamples: previous.quotaSamples }`};
+      const updated = state.updateUsage(delta);
       if (updated) state.historyKey = ${JSON.stringify(nextKey)};
       return updated;
     })()`);
-    if (result) session.historyCache = { key: nextKey, snapshot: history };
+    if (result) session.historyCache = { key: nextKey, snapshot: history, feeds };
     if (result !== null) return result;
     // A reload lost the renderer cache. Never replay an old update over a newer one.
     if (session.latestUsageRequest !== request) return true;
@@ -403,7 +465,7 @@ async function transmitUsage(session, value, request) {
     if (result) state.historyKey = ${JSON.stringify(key)};
     return result;
   })()`);
-  if (updated && history) session.historyCache = { key, snapshot: history };
+  if (updated && history) session.historyCache = { key, snapshot: history, feeds };
   return updated;
 }
 
@@ -719,9 +781,10 @@ async function runWatch(options) {
   });
   usageClient = new CombinedUsageClient({
     refreshMs: settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000,
-    onUpdate: (usage) => {
+    onUpdate: (usage, { feedsOnly = false } = {}) => {
       latestBaseUsage = usage;
       publishUsage();
+      if (feedsOnly) return;
       autoResumeController.observeUsage(usage).catch((error) => console.error(`[usage-monitor] auto-resume failed: ${error.message}`));
     },
   });
@@ -735,6 +798,11 @@ async function runWatch(options) {
     if (stopping || sessions.get(entry.target.id) !== entry) return;
     await promotePendingStartup();
     if (selection.changed) updateVisibleThreads();
+    if (selection.heartbeat?.refreshForecast === true) usageClient.refreshFeed("forecast");
+    if (selection.heartbeat?.refreshNews === true) usageClient.refreshFeed("news");
+    if (selection.heartbeat?.topicsOpen || selection.heartbeat?.refreshTopics) {
+      usageClient.checkTopics(selection.heartbeat.refreshTopics === true);
+    }
     void refreshAnalytics(entry, selection.heartbeat,
       () => !stopping && sessions.get(entry.target.id) === entry);
     // A missing host is normal on Dot and documents. Only restore a missing
@@ -789,6 +857,7 @@ async function runWatch(options) {
           entry.session.evaluate(settingsApplyExpression(value, entry.session.settingsAck))))]);
       });
       await registerConfigurationBinding(session, options.port);
+      await registerTurnBinding(entry, () => !stopping && sessions.get(target.id) === entry);
       await applyMonitor(session, usageForEntry(entry), settingsStore);
       autoUpdater.settingsChanged(settingsStore.current);
       usageClient.setRefreshInterval(settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000);

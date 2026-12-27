@@ -55,6 +55,8 @@ foreach ($file in $powerShellFiles) {
 }
 
 $javascriptFiles = @(
+  'assets\usage-news-link.cjs',
+  'assets\usage-pricing.cjs', 'assets\usage-details.js', 'scripts\usage\turns.mjs', 'tests\dashboard-details.mjs', 'tests\pricing.test.mjs',
   'scripts\desktop-recovery.mjs',
   'scripts\usage\credits.mjs',
   'scripts\usage\backfill.mjs', 'tests\usage-backfill.mjs',
@@ -83,6 +85,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Usage history tests failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Usage backfill tests failed.' }
 & $node (Join-Path $root 'tests\dashboard.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Dashboard tests failed.' }
+& $node (Join-Path $root 'tests\pricing.test.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Token pricing tests failed.' }
+& $node (Join-Path $root 'tests\dashboard-details.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Session drill-down tests failed.' }
 & $node (Join-Path $root 'tests\usage-tabs.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Usage tab tests failed.' }
 & $node (Join-Path $root 'tests\usage-monitor-lifecycle.mjs')
@@ -197,6 +203,8 @@ if ($successProbe.TimedOut -or $successProbe.ExitCode -ne 0 -or $successProbe.St
 }
 
 $runtimeFiles = @(
+  'assets\usage-news-link.cjs',
+  'assets\usage-pricing.cjs', 'assets\usage-details.js', 'scripts\usage\turns.mjs',
   'scripts\usage\credits.mjs',
   'scripts\usage\backfill.mjs',
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
