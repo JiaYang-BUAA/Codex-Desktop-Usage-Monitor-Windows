@@ -7,11 +7,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import vm from "node:vm";
 import { AppServerRpc, LocalCodexTokenTracker } from "../scripts/usage-client.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "../scripts/auto-resume.mjs";
-import { createDesktopResumeSender, sendContinueThroughQueue } from "../scripts/desktop-request.mjs";
+import { createDesktopQueueWake, createDesktopResumeSender, sendContinueThroughQueue } from "../scripts/desktop-request.mjs";
 
-// Two actual app-server processes share only this fixture's home. The writer
+// Real app-server processes share only this fixture's home. The writer
 // must not load the conversation; the owner must consume the queued message.
 const command = process.env.CODEX_APP_RUNTIME_CLI_PATH;
 if (!command || !path.isAbsolute(command) || !existsSync(command)) {
@@ -65,22 +66,23 @@ const client = () => new AppServerRpc({ command, environment, cwd, experimentalA
 async function waitForCompleted(count) {
   const deadline = Date.now() + 30_000;
   while (completed.length < count && Date.now() < deadline) await delay(100);
-  assert.ok(completed.length >= count, `Original process did not complete turn ${count}`);
+  assert.ok(completed.length >= count, `Desktop host did not complete turn ${count}`);
   return completed[count - 1];
 }
 
-async function resumeWithLateClientAndLostReply(paused, pending) {
+async function resumeAfterRestart(paused, pending, background = null) {
   const { threadId } = pending;
   let now = Date.now(), available = false, attempts = 0, writes = 0;
+  const sessions = new Map();
   const accountKey = "a".repeat(64);
   const storePath = path.join(root, "monitor-resume.json");
   const settings = { autoResumeThreads: { [threadId]: { enabled: true, message: pending.message } } };
   const usage = remainingPercent => ({
-    currentThreadId: threadId, autoResumeTasks: { [threadId]: paused }, sources: { official: { status: "ready" } },
+    currentThreadId: background?.threadId ?? threadId, autoResumeTasks: { [threadId]: paused }, sources: { official: { status: "ready" } },
     resumeAccountKey: accountKey, resumeAccountSince: paused.quotaExceeded.timestamp - 1,
     resumeQuota: { accountKey, observedAt: now, windows: [{ id: "primaryRemaining", remainingPercent, resetsAt }] },
   });
-  function lossyClient() {
+  function queueClient() {
     const rpc = client();
     return {
       start: () => rpc.start(), stop: () => rpc.stop(),
@@ -89,7 +91,7 @@ async function resumeWithLateClientAndLostReply(paused, pending) {
         if (method === "thread/queue/add") {
           assert.ok(result.queuedSubmission?.id);
           writes++;
-          throw new Error("Fixture dropped the accepted queue receipt");
+          if (!background) throw new Error("Fixture dropped the accepted queue receipt");
         }
         return result;
       },
@@ -98,10 +100,11 @@ async function resumeWithLateClientAndLostReply(paused, pending) {
   const makeController = async () => new AutoResumeController({
     store: await createAutoResumeStateStore(storePath), now: () => now,
     sendContinue: createDesktopResumeSender({
-      sessions: new Map(),
+      sessions,
       resolveQueueCli: async () => { attempts++; return available ? command : null; },
-      sendQueued: (resolved, attempt, canSubmit) => sendContinueThroughQueue(resolved, attempt, canSubmit, lossyClient),
+      sendQueued: (resolved, attempt, canSubmit) => sendContinueThroughQueue(resolved, attempt, canSubmit, queueClient),
     }),
+    wakeQueued: createDesktopQueueWake({ sessions }),
   });
   let controller = await makeController();
   try {
@@ -115,16 +118,42 @@ async function resumeWithLateClientAndLostReply(paused, pending) {
     available = true;
     now += 30_000;
     await controller.observeUsage(usage(100));
-    assert.equal(controller.statusForThread(threadId).reason, "desktop-send-unconfirmed");
+    if (background) assert.equal(controller.statusForThread(threadId).status, "queued");
+    else assert.equal(controller.statusForThread(threadId).reason, "desktop-send-unconfirmed");
     assert.equal(writes, 1);
     await controller.stop();
+    // The next monitor can see the desktop again. It may load the original
+    // thread, but must never send another message to either conversation.
+    if (background) sessions.set("target", background);
     controller = await makeController();
     await controller.settingsChanged(settings);
     now += 60_000;
     await controller.observeUsage(usage(100));
-    assert.equal(attempts, 2, "The restarted monitor must not retry a write with a lost receipt");
+    assert.equal(attempts, 2, "The restarted monitor must not submit again, even after a lost receipt");
+    assert.equal(writes, 1);
   } finally {
     await controller.stop();
+  }
+}
+
+async function readPause(threadId, turnId) {
+  // Only the fake local provider is considered a subscription in this test.
+  const tracker = new LocalCodexTokenTracker({ sessionRoot: path.join(home, "sessions"),
+    counterPath: path.join(root, "counter.json"), officialModelProviders: ["fixture"] });
+  try {
+    tracker.setAutoResumeThreadIds([threadId]);
+    const deadline = Date.now() + 5_000;
+    do {
+      const paused = (await tracker.refresh()).autoResumeTasks?.[threadId];
+      if (paused?.currentStatus === "quota-paused" && paused.quotaExceeded.turnId === turnId) {
+        assert.match(paused.quotaExceeded.eventId, /^[0-9a-f]{32}$/);
+        return paused;
+      }
+      await delay(100);
+    } while (Date.now() < deadline);
+    assert.fail("Monitor did not recognize the latest quota failure");
+  } finally {
+    await tracker.stop();
   }
 }
 
@@ -145,37 +174,19 @@ async function run() {
     "request_max_retries = 0", "stream_max_retries = 0", "[analytics]", "enabled = false", "",
   ].join("\n"));
   await owner.start();
-  const { thread } = await owner.request("thread/start", { cwd, model: "fixture", modelProvider: "fixture",
-    approvalPolicy: "never", sandbox: "read-only", ephemeral: false });
+  const options = { cwd, model: "fixture", modelProvider: "fixture", approvalPolicy: "never", sandbox: "read-only", ephemeral: false };
+  const { thread } = await owner.request("thread/start", options);
   const threadId = thread.id;
   const first = await owner.request("turn/start", { threadId, input: [{ type: "text", text: "fixture anchor", text_elements: [] }] });
   const failure = await waitForCompleted(1);
   assert.equal(failure.turn.id, first.turn.id);
   assert.equal(failure.turn.error?.codexErrorInfo, "usageLimitExceeded");
 
-  // The monitor discovers pauses from the owner's rollout. Only the fake local
-  // provider is considered a subscription in this test.
-  const tracker = new LocalCodexTokenTracker({ sessionRoot: path.join(home, "sessions"),
-    counterPath: path.join(root, "counter.json"), officialModelProviders: ["fixture"] });
-  let paused;
-  try {
-    tracker.setAutoResumeThreadIds([threadId]);
-    const deadline = Date.now() + 5_000;
-    do {
-      paused = (await tracker.refresh()).autoResumeTasks?.[threadId];
-      if (paused?.currentStatus === "quota-paused") break;
-      await delay(100);
-    } while (Date.now() < deadline);
-  } finally {
-    await tracker.stop();
-  }
-  assert.equal(paused?.currentStatus, "quota-paused", "Monitor must recognize the original task's actual quota failure");
-  assert.equal(paused.quotaExceeded.turnId, first.turn.id);
-  assert.match(paused.quotaExceeded.eventId, /^[0-9a-f]{32}$/);
+  const paused = await readPause(threadId, first.turn.id);
   const pending = { threadId, turnId: paused.quotaExceeded.turnId, eventId: paused.quotaExceeded.eventId, message: "fixture resume" };
   const cancelled = await sendContinueThroughQueue(command, pending, () => false, client);
   assert.equal(cancelled.reason, "not-authorized");
-  await resumeWithLateClientAndLostReply(paused, pending);
+  await resumeAfterRestart(paused, pending);
   const recovered = await waitForCompleted(2);
   assert.equal(recovered.threadId, threadId);
   assert.notEqual(recovered.turn.id, first.turn.id);
@@ -188,12 +199,50 @@ async function run() {
   assert.equal(obsolete.reason, "not-authorized", "A new turn invalidates the old quota pause");
   assert.deepEqual((await owner.request("thread/queue/list", { threadId })).data, []);
 
-  // Leaving a thread unloaded gives us a stable, user-owned queue entry.
-  // A monitor started later must leave it in place and defer its own message.
+  // Unload the failed conversation. A new desktop host is showing another
+  // conversation, with no navigation or composer available to the monitor.
   quotaExceeded = true;
   const third = await owner.request("turn/start", { threadId, input: [{ type: "text", text: "fixture limit again", text_elements: [] }] });
   assert.equal((await waitForCompleted(3)).turn.error?.codexErrorInfo, "usageLimitExceeded");
   await owner.stop();
+  const unloaded = await readPause(threadId, third.turn.id);
+  const desktop = client();
+  desktop.onNotification = owner.onNotification;
+  let fifth;
+  try {
+    await desktop.start();
+    const { thread: visible } = await desktop.request("thread/start", options);
+    assert.notEqual(visible.id, threadId);
+    const status = await desktop.request("thread/read", { threadId, includeTurns: false });
+    assert.equal(status.thread.status.type, "notLoaded");
+    const calls = [];
+    const context = vm.createContext({ getSettings: () => ({ autoResumeThreads: { [threadId]: { enabled: true } } }), sendRequest(method, params) {
+      calls.push({ method, threadId: params.threadId });
+      return desktop.request(method, params);
+    } });
+    vm.runInContext(`window = { __CODEX_USAGE_MONITOR_STATE__: { getSettings }, __codexRoot: { _internalRoot: { current: {
+      hostId: "local", requestPromises: new Map(), sendRequest
+    } } } }`, context);
+    const session = { evaluate: expression => vm.runInContext(expression, context) };
+    const eventId = unloaded.quotaExceeded.eventId;
+    await resumeAfterRestart(unloaded, { ...pending, turnId: third.turn.id, eventId }, { threadId: visible.id, session });
+    const resumed = await waitForCompleted(4);
+    assert.equal(resumed.threadId, threadId);
+    assert.equal(resumed.turn.status, "completed");
+    assert.equal(requests, 4);
+    assert.ok(calls.every(call => call.threadId === threadId && ["thread/read", "thread/queue/list", "thread/turns/list", "thread/resume"].includes(call.method)));
+    assert.equal(calls.filter(call => call.method === "thread/resume").length, 1);
+    const turns = await desktop.request("thread/turns/list", { threadId, limit: 5, sortDirection: "desc", itemsView: "full" });
+    assert.equal(turns.data.length, 4);
+    assert.equal(turns.data[0].items.find(i => i.type === "userMessage")?.clientId, `codex-usage-monitor-${eventId}`);
+    assert.deepEqual((await desktop.request("thread/queue/list", { threadId })).data, []);
+    quotaExceeded = true;
+    fifth = await desktop.request("turn/start", { threadId, input: [{ type: "text", text: "fixture final limit", text_elements: [] }] });
+    assert.equal((await waitForCompleted(5)).turn.error?.codexErrorInfo, "usageLimitExceeded");
+  } finally {
+    await desktop.stop();
+  }
+  // A monitor started later must leave the user's existing message in place.
   const writer = client();
   try {
     await writer.start();
@@ -201,15 +250,15 @@ async function run() {
     const { queuedSubmission } = await writer.request("thread/queue/add", { threadId, clientUserMessageId: userId,
       input: [{ type: "text", text: "user's existing follow-up", text_elements: [] }] });
     const deferred = await sendContinueThroughQueue(command, { ...pending, eventId: randomUUID().replaceAll("-", ""),
-      turnId: third.turn.id }, () => true, client);
+      turnId: fifth.turn.id }, () => true, client);
     assert.equal(deferred.reason, "desktop-queue-pending");
     const queue = await writer.request("thread/queue/list", { threadId });
     assert.deepEqual(queue.data.map(entry => [entry.id, entry.clientUserMessageId]), [[queuedSubmission.id, userId]]);
-    assert.equal(requests, 3, "A queue writer must not start a turn on behalf of an unloaded owner");
+    assert.equal(requests, 5, "A queue writer must not start a turn on behalf of an unloaded owner");
   } finally {
     await writer.stop();
   }
-  console.log("PASS: the original desktop runtime resumed its quota-failed fixture once after a late queue client; a lost receipt and monitor restart did not repeat the send.");
+  console.log("PASS: loaded and unloaded quota-paused threads resumed once across a monitor restart, without switching conversations or duplicating a lost receipt.");
 }
 
 try {

@@ -4091,7 +4091,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.0" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.1" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

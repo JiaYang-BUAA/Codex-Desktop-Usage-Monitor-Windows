@@ -154,6 +154,58 @@ export function buildDesktopRequestProbeExpression() {
   })()`;
 }
 
+// This runs on the desktop's long-lived local connection. Never start a turn
+// or re-submit input here, even if a previous queue acknowledgement was lost.
+async function inspectQueuedResume(request, { threadId, turnId, eventId, queueId }, wake) {
+  const options = { priority: "critical", source: "usage_monitor_auto_resume" };
+  const call = (method, params) => request.sendRequest(method, { threadId, ...params }, options);
+  const { thread } = await call("thread/read", { includeTurns: false });
+  if (thread?.id !== threadId) return null;
+  const unloaded = thread.status?.type === "notLoaded";
+  if (wake && unloaded) {
+    const latest = await call("thread/turns/list", { limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+    const turn = latest?.data?.[0];
+    if (turn?.id !== turnId || turn.status !== "failed" || turn.error?.codexErrorInfo !== "usageLimitExceeded") return null;
+  }
+  const queue = await call("thread/queue/list", { limit: 1 });
+  if (!Array.isArray(queue?.data)) return null;
+  const head = queue.data[0];
+  if (!head) return { empty: true };
+  if (head.clientUserMessageId !== "codex-usage-monitor-" + eventId ||
+      typeof head.id !== "string" || !head.id || (queueId && head.id !== queueId)) return null;
+  if (wake && unloaded) {
+    // A local toggle can change while the last queue lookup is in flight.
+    const settings = window.__CODEX_USAGE_MONITOR_STATE__?.getSettings?.();
+    if (settings?.autoResumeThreads?.[threadId]?.enabled !== true) return null;
+    await call("thread/resume", { excludeTurns: true });
+  }
+  return { queueId: head.id, unloaded };
+}
+
+export function createDesktopQueueWake({ sessions }) {
+  return async ({ threadId, turnId, eventId, queueId }, canWake) => {
+    if (!UUID_PATTERN.test(threadId) || !UUID_PATTERN.test(turnId) || !EVENT_ID_PATTERN.test(eventId)) return;
+    for (const { session } of sessions.values()) {
+      if (!canWake()) return;
+      if (session.closed) continue;
+      const inspect = (id, wake) => session.evaluate(`(async () => {
+        ${DESKTOP_REQUEST_CLIENT_LOOKUP}
+        const { request } = findDesktopRequestClient();
+        return (${inspectQueuedResume.toString()})(request, ${JSON.stringify({ threadId, turnId, eventId, queueId: id })}, ${wake});
+      })()`, 12000);
+      let receipt;
+      try { receipt = await inspect(queueId, false); }
+      catch { continue; }
+      // A user may have disabled recovery or started a new turn during the
+      // lookup. Recheck permission here, then re-read the queue in the host.
+      if (receipt?.unloaded && canWake()) {
+        await inspect(receipt.queueId, true).catch(() => {});
+      }
+      return receipt;
+    }
+  };
+}
+
 function prepareDesktopAutoResumeExpression(threadId, eventId) {
   const key = JSON.stringify(`${threadId}:codex-usage-monitor-${eventId}`);
   return `(async () => {

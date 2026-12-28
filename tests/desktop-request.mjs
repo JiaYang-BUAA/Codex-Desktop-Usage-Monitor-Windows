@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import {
   buildDesktopAutoResumeExpression,
+  createDesktopQueueWake,
   createDesktopResumeSender,
   probeDesktopRequestClient,
   resolveDesktopQueueCli,
@@ -235,4 +236,42 @@ for (const scenario of ["unsupported", "existing", "busy", "revoke", "failed-tur
     "failed-turn-changed": "not-authorized", "lost-reply": "desktop-send-unconfirmed", "wrong-receipt": "desktop-send-unconfirmed",
   }[scenario] });
 }
-console.log("PASS: exact-thread desktop requests and queue receipts, cancellation, existing messages and uncertain deliveries.");
+
+// A wake is metadata only. Neither a stale receipt nor a change during
+// the first lookup may start another turn (or wake a different thread).
+for (const scenario of ["unloaded", "loaded", "lost-receipt", "empty", "other", "replaced", "advanced", "cancel", "late-cancel", "lost-wake"]) {
+  const methods = [];
+  let enabled = true, reads = 0;
+  const sandbox = vm.createContext({ getSettings: () => ({ autoResumeThreads: { [THREAD_ID]: { enabled } } }), request(method, params) {
+    methods.push([method, params]);
+    if (method === "thread/read") {
+      return { thread: { id: THREAD_ID, status: { type: scenario === "loaded" ? "idle" : "notLoaded" } } };
+    }
+    if (method === "thread/queue/list") {
+      reads++;
+      if (scenario === "cancel" || (scenario === "late-cancel" && reads === 2)) enabled = false;
+      if (scenario === "empty") return { data: [] };
+      return { data: [{ id: scenario === "replaced" && reads > 1 ? "edited" : queueId,
+        clientUserMessageId: scenario === "other" ? "manual" : clientUserMessageId }] };
+    }
+    if (method === "thread/turns/list") return { data: [{ id: scenario === "advanced" ? THREAD_ID : TURN_ID,
+      status: "failed", error: { codexErrorInfo: "usageLimitExceeded" } }] };
+    if (scenario === "lost-wake") throw Error("Lost resume reply");
+    return { thread: { id: THREAD_ID } };
+  } });
+  vm.runInContext(`window = { __CODEX_USAGE_MONITOR_STATE__: { getSettings }, __codexRoot: { _internalRoot: { current: {
+    hostId: "local", requestPromises: new Map(), sendRequest: request
+  } } } }`, sandbox);
+  const renderer = { evaluate: async expression => vm.runInContext(expression, sandbox) };
+  const wake = createDesktopQueueWake({ sessions: new Map([["first", { session: renderer }], ["second", { session: renderer }]]) });
+  const receipt = await wake({ ...pending, queueId: scenario === "lost-receipt" ? undefined : queueId }, () => enabled);
+  assert.ok(methods.every(([method, params]) => ["thread/read", "thread/queue/list", "thread/turns/list", "thread/resume"].includes(method)
+    && params.threadId === THREAD_ID && !("input" in params)));
+  const resumes = methods.filter(([method]) => method === "thread/resume");
+  assert.equal(resumes.length, ["unloaded", "lost-receipt", "lost-wake"].includes(scenario) ? 1 : 0, scenario);
+  if (resumes.length) {
+    assert.equal(resumes[0][1].excludeTurns, true);
+    assert.equal(receipt.queueId, queueId);
+  }
+}
+console.log("PASS: exact-thread desktop requests, queue receipts, guarded background wake, cancellation and uncertain deliveries.");

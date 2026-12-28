@@ -23,6 +23,7 @@ const metricResetAtMs = (value) => {
   return number === null ? null : number < 1_000_000_000_000 ? number * 1000 : number;
 };
 const accountKey = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
+const windowIds = (ids) => [...new Set((Array.isArray(ids) ? ids : []).filter(id => WINDOW_METRIC_IDS.has(id)))];
 // Older releases retried timeouts and generic send failures. Their delivery
 // cannot be determined after an upgrade either.
 function normalizeReason(value) {
@@ -43,8 +44,7 @@ function normalizePending(source) {
         observedAt,
         resetAt,
         accountKey: accountKey(source.accountKey),
-        blockedMetricIds: [...new Set((Array.isArray(source.blockedMetricIds) ? source.blockedMetricIds : [])
-          .filter((id) => WINDOW_METRIC_IDS.has(id)))],
+        blockedMetricIds: windowIds(source.blockedMetricIds),
         nextAttemptAt: safeTimestamp(source.nextAttemptAt) || observedAt,
         ...(source.reason ? { reason: normalizeReason(source.reason) } : {}),
       };
@@ -75,7 +75,10 @@ export function normalizeAutoResumeState(value) {
         const observedAt = safeTimestamp(source.queuedAfter.observedAt);
         if (observedAt !== null) {
           const turnId = String(source.queuedAfter.turnId || "");
-          handled.queuedAfter = { observedAt, turnId: UUID_PATTERN.test(turnId) ? turnId.toLowerCase() : null };
+          const { queueId } = source.queuedAfter;
+          handled.queuedAfter = { observedAt, turnId: UUID_PATTERN.test(turnId) ? turnId.toLowerCase() : null,
+            accountKey: accountKey(source.queuedAfter.accountKey), blockedMetricIds: windowIds(source.queuedAfter.blockedMetricIds),
+            queueId: typeof queueId === "string" && queueId.length <= 128 ? queueId : null };
         }
       }
       handledByThread[id.toLowerCase()] = handled;
@@ -202,9 +205,11 @@ function isQuotaPause(task, usage) {
 }
 
 export class AutoResumeController {
-  constructor({ store, sendContinue, now = () => Date.now(), onStatusChange = () => {} }) {
+  constructor({ store, sendContinue, wakeQueued, now = () => Date.now(), onStatusChange = () => {} }) {
     this.store = store;
     this.sendContinue = sendContinue;
+    this.wakeQueued = wakeQueued;
+    this.nextWakeCheck = new WeakMap();
     this.now = now;
     this.onStatusChange = onStatusChange;
     this.state = normalizeAutoResumeState(store?.current);
@@ -227,6 +232,46 @@ export class AutoResumeController {
     this.state.handledByThread[threadId] = { eventId, handledAt: this.now() };
     const ids = Object.keys(this.state.handledByThread);
     for (const id of ids.slice(0, Math.max(0, ids.length - 128))) delete this.state.handledByThread[id];
+  }
+
+  markQueued(threadId, pending, queueId) {
+    const { eventId, turnId, observedAt, accountKey, blockedMetricIds } = pending;
+    delete this.state.pendingByThread[threadId];
+    this.markHandled(threadId, eventId);
+    this.statusByThread.delete(threadId);
+    const receipt = { turnId, observedAt, accountKey, blockedMetricIds, queueId };
+    this.state.handledByThread[threadId].queuedAfter = receipt;
+    return receipt;
+  }
+
+  async checkQueue(threadId, eventId, record) {
+    if (!this.wakeQueued || !record.turnId || !record.accountKey || this.now() < (this.nextWakeCheck.get(record) || 0)) return;
+    const canWake = () => {
+      const usage = this.latestUsage;
+      const task = taskForThread(usage, threadId);
+      return this.threadSettings[threadId]?.enabled === true && isQuotaPause(task, usage)
+        && task.quotaExceeded.eventId.toLowerCase() === eventId
+        && String(task.quotaExceeded.turnId || task.turnId).toLowerCase() === record.turnId
+        && isAutoResumeQuotaRecovered(usage, record, this.now());
+    };
+    if (!canWake()) return;
+    const rechecking = this.nextWakeCheck.has(record);
+    this.nextWakeCheck.set(record, this.now() + RETRY_DELAY_MS);
+    let receipt;
+    try {
+      receipt = await this.wakeQueued({ threadId, turnId: record.turnId, eventId, queueId: record.queueId }, canWake);
+    } catch { return; }
+    // Only a matching queue item can resolve a lost acknowledgement.
+    // An empty queue never authorizes another submission.
+    if (receipt?.queueId && record.reason === "desktop-send-unconfirmed") {
+      const queued = this.markQueued(threadId, record, receipt.queueId);
+      this.nextWakeCheck.set(queued, this.now() + RETRY_DELAY_MS);
+      await this.store.save(this.state);
+    } else if (receipt?.empty && rechecking) {
+      // Allow the writer one retry interval to commit after a lost reply,
+      // but don't keep scanning the renderer for an absent item.
+      this.nextWakeCheck.set(record, Infinity);
+    }
   }
 
   statusForThread(threadId) {
@@ -276,6 +321,12 @@ export class AutoResumeController {
       let changed = false;
       for (const id of this.statusByThread.keys()) {
         if (!next[id]?.enabled) this.statusByThread.delete(id);
+      }
+      for (const [id, handled] of Object.entries(this.state.handledByThread)) {
+        if (!next[id]?.enabled && handled.queuedAfter) {
+          delete handled.queuedAfter;
+          changed = true;
+        }
       }
       for (const id of Object.keys(this.state.pendingByThread)) {
         if (next[id]?.enabled !== true) {
@@ -330,6 +381,10 @@ export class AutoResumeController {
       }
       // Missing/truncated task data preserves a wait but is never permission to send.
       if (!isQuotaPause(task, usage)) continue;
+      if (handled?.eventId === eventId && handled.queuedAfter) {
+        await this.checkQueue(threadId, eventId, handled.queuedAfter);
+        continue;
+      }
       if (pending && pending.eventId !== eventId && Number(quota.timestamp) < pending.observedAt) continue;
       if ((!pending || pending.eventId !== eventId)
         && this.state.handledByThread[threadId]?.eventId !== eventId
@@ -340,7 +395,11 @@ export class AutoResumeController {
           await this.store.save(this.state);
         }
       }
-      if (!pending || pending.eventId !== eventId || pending.reason === "desktop-send-unconfirmed") continue;
+      if (!pending || pending.eventId !== eventId) continue;
+      if (pending.reason === "desktop-send-unconfirmed") {
+        await this.checkQueue(threadId, eventId, pending);
+        continue;
+      }
       // Only adopt an unbound event if the account boundary covers its time.
       if (!pending.accountKey && usage.resumeAccountSince > 0 && pending.observedAt >= usage.resumeAccountSince
         && accountKey(usage.resumeAccountKey) && quotaWindows(usage).length) {
@@ -373,15 +432,16 @@ export class AutoResumeController {
           ? await this.sendContinue({ ...pending, message }, canSubmit)
           : { ok: false, reason: "not-authorized" };
       } catch { result = { ok: false, reason: "desktop-send-unconfirmed" }; }
-      if (result?.ok) {
+      if (result?.ok && result.queued === true) {
+        const queued = this.markQueued(threadId, pending, result.queueId);
+        await this.store.save(this.state);
+        this.publish();
+        await this.checkQueue(threadId, eventId, queued);
+      } else if (result?.ok) {
         delete this.state.pendingByThread[threadId];
         this.markHandled(threadId, eventId);
-        if (result.queued === true) {
-          this.state.handledByThread[threadId].queuedAfter = { turnId: pending.turnId, observedAt: pending.observedAt };
-          this.statusByThread.delete(threadId);
-        }
         await this.store.save(this.state);
-        if (result.queued !== true) this.publish("sent", { threadId, sentAt: this.now(), resetAt: pending.resetAt });
+        this.publish("sent", { threadId, sentAt: this.now(), resetAt: pending.resetAt });
       } else if (["desktop-request-client-unavailable", "desktop-queue-pending", "not-authorized"].includes(result?.reason)) {
         // A desktop turn mismatch also rejects preflight. The local rollout
         // may lag, so wait before starting another CLI on the same event.
@@ -389,6 +449,8 @@ export class AutoResumeController {
         if (result.reason === "not-authorized") delete pending.reason;
         else pending.reason = result.reason;
         await this.store.save(this.state);
+      } else {
+        await this.checkQueue(threadId, eventId, pending);
       }
     }
     this.publish();

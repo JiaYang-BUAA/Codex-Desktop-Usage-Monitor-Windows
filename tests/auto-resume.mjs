@@ -193,6 +193,49 @@ try {
   assert.equal(checks, 2, "an acknowledged queue entry never causes a second enqueue");
   await queued.stop();
 
+  // A lost acknowledgement can be recovered by looking up the exact item
+  // after restart. A failed wake only retries that lookup, never submission.
+  let wakeTime = resetAt + 6000, writes = 0;
+  const lookups = [];
+  const wakePath = path.join(root, "wake.json");
+  const makeWake = async () => new AutoResumeController({
+    store: await createAutoResumeStateStore(wakePath), now: () => wakeTime,
+    sendContinue: async () => { writes++; throw Error("Dropped reply"); },
+    wakeQueued: async (receipt, allowed) => {
+      lookups.push({ ...receipt, allowed: allowed() });
+      if (lookups.length === 1) throw Error("Disconnected");
+      return { queueId: "received" };
+    },
+  });
+  let waking = await makeWake();
+  await waking.settingsChanged(on);
+  await waking.observeUsage(readyQuota);
+  assert.equal(waking.status.reason, "desktop-send-unconfirmed");
+  await waking.stop();
+  waking = await makeWake();
+  await waking.settingsChanged(on);
+  await waking.observeUsage({ ...readyQuota, resumeAccountKey: "d".repeat(64) });
+  await waking.observeUsage(usage({ remaining: "0%" }));
+  assert.equal(lookups.length, 1);
+  await waking.observeUsage(readyQuota);
+  assert.equal(waking.status.status, "queued");
+  await waking.observeUsage(readyQuota);
+  assert.equal(lookups.length, 2);
+  await waking.stop();
+  waking = await makeWake();
+  await waking.settingsChanged(on);
+  await waking.observeUsage(readyQuota);
+  assert.equal(lookups.length, 3);
+  assert.equal(lookups[2].queueId, "received");
+  assert.ok(lookups.every(x => x.threadId === THREAD_ID && x.turnId === TURN_ID && x.eventId === EVENT_ID && x.allowed && !x.message));
+  await waking.settingsChanged({});
+  await waking.settingsChanged(on);
+  wakeTime += 60_000;
+  await waking.observeUsage(readyQuota);
+  assert.equal(lookups.length, 3);
+  assert.equal(writes, 1);
+  await waking.stop();
+
   // Two renderer windows can query their own status without changing the
   // controller's current task or publishing another status update.
   const windowsStore = await createAutoResumeStateStore(path.join(root, "windows.json"));

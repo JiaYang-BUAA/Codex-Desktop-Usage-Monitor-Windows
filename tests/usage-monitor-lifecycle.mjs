@@ -993,7 +993,7 @@ try {
   updateResume("waiting");
   updateResume("sending");
   updateResume("queued");
-  assert.match(host.shadowRoot.querySelector('.usage-auto-resume-note').textContent, /已排队.*重新打开/);
+  assert.match(host.shadowRoot.querySelector('.usage-auto-resume-note').textContent, /已排队.*后台.*请勿重复发送/);
   assert.match(host.shadowRoot.querySelector('input[data-setting="autoResume"]').title, /已排队/);
   updateResume("waiting", "desktop-queue-pending");
   assert.equal(host.shadowRoot.querySelector('.usage-auto-resume-note').textContent, "原任务有排队消息，等待队列处理");

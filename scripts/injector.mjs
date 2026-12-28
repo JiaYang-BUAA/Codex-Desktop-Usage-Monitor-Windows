@@ -8,7 +8,7 @@ import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } fro
 import { createAutoUpdater } from "./auto-updater.mjs";
 import { createDesktopRecovery } from "./desktop-recovery.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "./auto-resume.mjs";
-import { createDesktopResumeSender, resolveDesktopQueueCli } from "./desktop-request.mjs";
+import { createDesktopQueueWake, createDesktopResumeSender, resolveDesktopQueueCli } from "./desktop-request.mjs";
 import { isMainCodexRendererTarget, syncWindowThread } from "./current-thread.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -778,6 +778,7 @@ async function runWatch(options) {
     store: autoResumeStore,
     onStatusChange: publishUsage,
     sendContinue: createDesktopResumeSender({ sessions, resolveQueueCli: () => resolveDesktopQueueCli(options.port) }),
+    wakeQueued: createDesktopQueueWake({ sessions }),
   });
   usageClient = new CombinedUsageClient({
     refreshMs: settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000,
