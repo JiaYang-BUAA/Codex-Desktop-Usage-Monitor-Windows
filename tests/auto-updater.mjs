@@ -129,6 +129,23 @@ try {
     ...extra,
   });
 
+  // Restarting the monitor keeps the previous check time, even across midnight.
+  let clock = Date.parse("2026-12-31T21:00:00Z");
+  let requests = 0;
+  const scheduled = () => fixtureUpdater("schedule", async () => {
+    requests += 1;
+    return new Response(JSON.stringify(release({ tag_name: "v2.1.0" })));
+  }, { now: () => clock });
+  assert.equal((await scheduled().check()).status, "up-to-date");
+  clock += 12 * 60 * 60 * 1000 - 1;
+  const restarted = scheduled();
+  assert.equal((await restarted.check()).status, "not-due");
+  assert.equal(requests, 1);
+  clock += 1;
+  assert.equal((await restarted.check()).status, "up-to-date");
+  assert.equal((await restarted.check()).status, "not-due");
+  assert.equal(requests, 2);
+
   let timedOutBodyCancelled = false;
   const bodyTimeout = fixtureUpdater("metadata-timeout", async () => new Response(new ReadableStream({
     // Headers arrive successfully, but the server never finishes the body.

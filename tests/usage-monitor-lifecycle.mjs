@@ -264,7 +264,8 @@ try {
   assert.match(host.shadowRoot.querySelector("style").textContent, /usage-status[^}]+#a1a1aa/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /usage-summary-item \+ \.usage-summary-item::before\s*\{[\s\S]*?top:\s*calc\(50% \+ 1px\);[\s\S]*?background:\s*currentColor;[\s\S]*?translateY\(-50%\)/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /height:\s*14px;[\s\S]*?opacity:\s*\.40;/);
-  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-popover\s*\{[\s\S]*?background:\s*Canvas;/);
+  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-popover\s*\{[^}]*background:\s*light-dark\(/);
+  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-region, \.usage-popover \.usage-activity\s*\{[^}]*background: var\(--usage-card\)/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-popover\s*\{[^}]*width:\s*var\(--usage-popover-width,/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-popover\s*\{[^}]*padding:\s*11px 12px;/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /:host\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?top:\s*var\(--usage-top/);
@@ -318,6 +319,13 @@ try {
   assert.equal(host.shadowRoot.querySelector(".usage-popover").hidden, false);
   const columns = [...host.shadowRoot.querySelectorAll(".usage-column")];
   assert.equal(columns.length, 5);
+  for (const column of columns) {
+    const region = column.firstElementChild;
+    assert.ok(region.matches(".usage-region"));
+    assert.ok(region.querySelector(".usage-column-title"));
+    assert.ok(region.querySelector(".usage-column-rows"));
+    assert.equal(region.querySelector(".usage-status").dataset.status, column.dataset.status);
+  }
   assert.equal(host.dataset.columnCount, "5");
   const wrappedFiveColumns = "minmax(252px, 1fr) repeat(4, minmax(0, 1fr))";
   assert.equal(host.style.getPropertyValue("--usage-column-widths"), wrappedFiveColumns);
@@ -326,6 +334,8 @@ try {
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
   assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [22, 10, 4, 8, 4]);
+  assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-group-start input")].map(input => input.dataset.metric),
+    ["freeResetCount", "todayTokens", "currentStreakDays"], "missing credit metrics do not move the subscription group breaks");
   const resumeSection = () => host.shadowRoot.querySelector(".usage-auto-resume-section");
   const resumePinSelector = 'input[data-source="session"][data-metric="autoResume"]';
   const resumeSummary = () => host.shadowRoot.querySelector('.usage-summary-item[data-source="session"][data-metric="autoResume"]');
@@ -336,6 +346,8 @@ try {
     const column = root.querySelector('.usage-column[data-source="session"]');
     assert.ok(root.querySelector('.usage-column[data-source="reset-forecast"]'), "the forecast remains visible");
     assert.equal(column.lastElementChild, section, "resume controls belong at the end of the session column");
+    assert.ok(section.previousElementSibling.matches(".usage-region"), "resume retains its own area below session metrics");
+    assert.equal(section.closest(".usage-region"), null);
     assert.equal(section.dataset.resumeState, state);
     const title = section.firstElementChild;
     assert.ok(title.matches(".usage-detail-row"));
@@ -410,8 +422,9 @@ try {
   assert.equal(tiboActivity.querySelector("a").href, "https://x.com/thsottiaux/status/2094588317245509959");
   assert.match(tiboActivity.querySelector(".usage-digest-head time").textContent, /^\d{2}-\d{2} \d{2}:\d{2}$/);
   assert.match(tiboActivity.querySelector("time").title, /^发布于 /);
-  assert.equal(bodyText.nextElementSibling, tiboActivity.querySelector("a"));
-  assert.equal(tiboActivity.querySelector(".usage-digest-head a"), null);
+  assert.ok(bodyText.hasAttribute("data-post"));
+  assert.equal(tiboActivity.querySelector(".usage-digest-scroll a"), null);
+  assert.equal(tiboActivity.querySelector(".usage-digest-head .usage-tibo-meta a + time"), tiboActivity.querySelector("time"));
   assert.deepEqual(Array.from(news.querySelectorAll(".usage-news-number"), node => node.textContent), ["01", "02", "03"]);
   assert.equal(news.querySelector("time").textContent, "12-25 · 3条");
   assert.match(news.querySelector("time").title, /60s API/);
@@ -422,7 +435,8 @@ try {
   assert.match(news.textContent, /<img/);
   const newsText = news.querySelector(".usage-digest-scroll");
   const css = host.shadowRoot.querySelector("style").textContent;
-  assert.match(css, /\.usage-digests\s*\{[^}]*grid-template-rows: minmax\(0, 2fr\) minmax\(0, 3fr\)/);
+  assert.match(css, /\.usage-digests\s*\{[^}]*grid-template-rows: fit-content\(40%\) minmax\(0, 1fr\)/);
+  assert.match(css, /\.usage-tibo-activity \.usage-digest-scroll\s*\{[^}]*flex: 1 1 auto/);
   assert.match(css, /\.usage-digest-scroll\s*\{[^}]*overflow-y: auto;[^}]*overscroll-behavior-y: contain/);
   assert.doesNotMatch(css, /usage-tibo-pages|usage-tibo-toggle/);
   assert.match(css, /\.usage-tibo-activity-text, \.usage-news-item\s*\{[^}]*word-break: break-all/);
@@ -430,9 +444,9 @@ try {
   assert.match(css, /\.usage-tibo-activity-text\s*\{[^}]*line-height: 1\.7;/);
   assert.doesNotMatch(css, /\.usage-news-item\s*\{[^}]*line-height:/);
   assert.doesNotMatch(css, /\.usage-news-number\[data-rank/);
-  assert.match(css, /\.usage-tibo-activity-text:has\(\+ a\)\s*\{\s*text-indent: 2em;/);
-  assert.match(css, /\.usage-tibo-activity-text:has\(\+ a\), \.usage-news-item\s*\{\s*color: color-mix\(in srgb, currentColor 72%, transparent\)/);
-  assert.match(css, /\.usage-tibo-activity a\s*\{[^}]*float: right/);
+  assert.match(css, /\.usage-tibo-activity-text\[data-post\]\s*\{\s*text-indent: 2em;/);
+  assert.match(css, /\.usage-tibo-activity-text\[data-post\], \.usage-news-item\s*\{\s*color: light-dark\(#[0-9a-f]{6}, #[0-9a-f]{6}\)/);
+  assert.match(css, /\.usage-tibo-meta\s*\{[^}]*margin-left: auto;[^}]*font-size: 9px;[^}]*white-space: nowrap/);
   assert.doesNotMatch(css, /\.usage-(?:digest|news-row)\s*\{[^}]*border-top/);
   const postText = tiboActivity.querySelector(".usage-digest-scroll");
   postText.scrollTop = 48;
@@ -440,6 +454,27 @@ try {
   const dailyState = window.__CODEX_USAGE_MONITOR_STATE__;
   const expandNews = () => host.shadowRoot.querySelector(".usage-ai-daily .usage-news-expand");
   const reader = () => host.shadowRoot.querySelector(".usage-popover > .usage-news-reader");
+  assert.match(css, /\.usage-news-reader\s*\{[^}]*position: absolute;\s*inset: 0;/);
+  assert.doesNotMatch(css, /--reader-height|:host\(\[data-news-open\]\) \.usage-popover\s*\{[^}]*padding:/);
+  assert.match(css, /:not\(\.usage-news-reader\)\s*\{\s*visibility: hidden;\s*\}/);
+  assert.match(css, /\.usage-news-reader section\s*\{[^}]*flex: 1 1 0;[^}]*min-height: 0;/);
+  const expandTibo = () => host.shadowRoot.querySelector(".usage-tibo-expand");
+  assert.equal(expandTibo().previousElementSibling, tiboActivity.querySelector(".usage-digest-refresh"));
+  assert.equal(expandTibo().getAttribute("aria-label"), "展开阅读 Tibo 动态");
+  expandTibo().querySelector("svg").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  const readingPost = reader().querySelector(".usage-tibo-reading");
+  assert.equal(host.shadowRoot.activeElement, readingPost);
+  assert.equal(readingPost.textContent, tiboPost);
+  assert.equal(reader().querySelector("a").href, tiboActivity.querySelector("a").href);
+  assert.equal(reader().querySelector("a").rel, "noreferrer");
+  assert.equal(reader().querySelector("time").dateTime, tiboActivity.querySelector("time").dateTime);
+  assert.equal(reader().querySelector("[data-reader-feed]"), null);
+  assert.equal(dailyState.topicsOpen(), false);
+  assert.notEqual(dailyState.refreshForecast, true);
+  reader().querySelector(".usage-news-back").click();
+  assert.equal(host.shadowRoot.activeElement, expandTibo());
+  assert.equal(postText.scrollTop, 48);
+  assert.equal(newsText.scrollTop, 25);
   assert.equal(expandNews().previousElementSibling, news.querySelector(".usage-digest-refresh"));
   assert.equal(expandNews().querySelector("svg").getAttribute("width"), "10");
   for (const section of [tiboActivity, news]) {
@@ -484,7 +519,14 @@ try {
   assert.equal(newsText.scrollTop, 25);
   const shortPost = structuredClone(usage);
   shortPost.sources["reset-forecast"].latestActivity.text = "Short update";
+  expandTibo().click();
+  reader().querySelector(".usage-tibo-reading").scrollTop = 70;
   dailyState.updateUsage(shortPost);
+  assert.equal(reader().querySelector(".usage-tibo-reading").textContent, tiboPost, "a new post cannot replace the opened one");
+  assert.equal(reader().querySelector(".usage-tibo-reading").scrollTop, 70);
+  reader().querySelector(".usage-tibo-reading").dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }));
+  assert.equal(reader(), null);
+  assert.equal(host.shadowRoot.activeElement, expandTibo());
   assert.equal(tiboActivity.isConnected, false);
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity-text").textContent, "Short update");
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity .usage-digest-scroll").scrollTop, 0);
@@ -494,7 +536,8 @@ try {
   noPost.sources["reset-forecast"].dailyNews = { stale: true, items: [] };
   dailyState.updateUsage(noPost);
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity-text").textContent, "暂无动态");
-  assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity-text + a"), null, "empty state has no first-line indent");
+  assert.equal(expandTibo(), null);
+  assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity-text[data-post], .usage-tibo-meta, .usage-tibo-activity a"), null, "no indent or X link without a post");
   assert.equal(host.shadowRoot.querySelector(".usage-ai-daily .usage-digest-scroll").textContent, "日报暂时无法更新");
   assert.equal(host.shadowRoot.querySelector(".usage-ai-daily").dataset.status, "unavailable");
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity").dataset.status, "unavailable");
@@ -711,8 +754,8 @@ try {
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
   assert.equal(host.shadowRoot.querySelectorAll('input[data-metric]:checked').length, 5);
   assert.deepEqual([...columns[1].querySelectorAll(".usage-column-brand > *")].map((item) => item.textContent), [`Codex Usage Monitor for Windows v${version}`, "—— Designed by +羊 and Codex"]);
-  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-column-brand\s*\{[\s\S]*?align-self:\s*flex-end;[\s\S]*?width:\s*fit-content;[\s\S]*?margin:\s*0 8px 0 0;[\s\S]*?font-weight:\s*450;[\s\S]*?opacity:\s*\.55;/);
-  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-brand-product\s*\{[^}]*font-size:\s*12px;/);
+  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-column-brand\s*\{[^}]*align-self:\s*flex-end;[^}]*width:\s*fit-content;[^}]*font-weight:\s*450;[^}]*opacity:\s*\.86;/);
+  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-brand-product\s*\{[^}]*font-size:\s*11px;/);
   assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-brand-credit\s*\{\s*font-size:\s*9px;\s*font-weight:\s*450;\s*text-align:\s*right;/);
   assert.equal(columns[0].querySelector(".usage-column-meta"), null);
   assert.equal(columns[1].querySelector(".usage-column-meta span:first-of-type").textContent, "最多显示 8 项");
@@ -726,6 +769,7 @@ try {
   assert.match(css, /\.usage-mode-toggle\s*\{[^}]*font-size: 9px;[^}]*opacity: \.72;/);
   assert.match(css, /\.usage-mode-toggle\s*\{ font-size: 8px;/);
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-mode-toggle")].map((item) => item.textContent), ["极简模式", "倒计时可视化", "30 秒刷新", "English UI", "自动更新", "API 栏", "用量图表", "用量统计面板"]);
+  assert.match(host.shadowRoot.querySelector('input[data-setting="updateNotifications"]').closest("label").title, /12 小时/);
   assert.equal(host.shadowRoot.querySelectorAll(".usage-mode-switches > .usage-mode-toggle input[type=checkbox]").length, 8);
   assert.equal(host.shadowRoot.querySelector('[data-setting="showResetForecast"]'), null);
   assert.equal(host.shadowRoot.querySelector(".usage-mode-toggle-api"), null);
@@ -776,6 +820,12 @@ try {
   assert.equal(host.shadowRoot.querySelector(".usage-columns").style.getPropertyValue("--usage-column-count"), "3");
   assert.equal(host.style.getPropertyValue("--usage-column-widths"), "264px 240px 240px");
   assert.equal(host.style.getPropertyValue("--usage-popover-width"), "768px", "three columns plus 12px on each side");
+  const regions = [...host.shadowRoot.querySelectorAll(".usage-columns .usage-region")];
+  assert.equal(regions.length, 5);
+  for (const [index, selector] of [".usage-comparison", ".usage-column-footer", ".usage-reset-method", ".usage-tibo-activity-text", ".usage-feed-tabs"].entries()) {
+    assert.ok(regions[index].querySelector(selector));
+    assert.equal(regions[index].querySelector(".usage-region"), null, "each section has its own frame");
+  }
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-176px");
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-status="ready"] + .usage-column .usage-column-footer') !== null, true);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, false);
@@ -1288,6 +1338,7 @@ try {
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity .usage-digest-head").firstChild.textContent, "Tibo’s latest");
   assert.equal(host.shadowRoot.querySelector(".usage-reset-method").textContent, "Announced type: Reset credit");
   assert.equal(host.shadowRoot.querySelector(".usage-tibo-activity a").textContent, "Open X");
+  assert.equal(expandTibo().title, "Expand Tibo’s latest post");
   assert.equal(host.shadowRoot.querySelector('[data-feed-tab="news"]').textContent, "AI Daily");
   assert.equal(expandNews().title, "Expand AI Daily and Hot Topics");
   expandNews().click();
@@ -2220,6 +2271,94 @@ try {
     assert.equal(resetBar().textContent, "--", "never parse a displayed date without a timestamp");
     assert.equal(officialText("primaryRemaining"), "75%");
     assert.equal(officialText("secondaryRemaining"), "44%");
+
+    // A public notice is separate from the four probabilities and the user's reset timer.
+    const local = (d, h, m = 0) => +new Date(2026, 11, d, h, m);
+    clockNow = local(29, 17);
+    const sample = structuredClone(unknownReset);
+    const forecast = sample.sources["reset-forecast"];
+    forecast.status = "unavailable";
+    forecast.resetMethod = "unknown";
+    const post = forecast.latestActivity = { ...forecast.latestActivity, text: "明天会再次重置",
+      originalText: "Another reset tomorrow", provider: "AIHOT" };
+    const notice = forecast.resetNotice = { ...post, from: local(29, 16), through: local(30, 16),
+      expiresAt: local(30, 16), precision: "date", kind: "forced", corroborated: true,
+      estimateFrom: local(30, 8), estimateThrough: local(30, 13, 30), reason: "根据前两天的重置时间估计" };
+    const method = () => host.shadowRoot.querySelector(".usage-reset-method");
+    const timing = () => method().querySelector(".usage-reset-notice-time");
+    const activity = () => host.shadowRoot.querySelector(".usage-tibo-activity");
+    const alert = host.shadowRoot.querySelector(".usage-reset-alert");
+    const bar = host.shadowRoot.querySelector(".usage-summary");
+    if (host.dataset.open === "true") bar.click();
+    assert.ok(alert.hidden, "probabilities and Tibo activity alone are not notices");
+    monitor.updateUsage(sample);
+    assert.equal(alert.hidden, false);
+    assert.equal(alert.querySelector("span").textContent, "重置预告");
+    assert.match(alert.getAttribute("aria-label"), /已预告重置/);
+    tick();
+    assert.equal(alert.hidden, false);
+    alert.click();
+    assert.equal(host.dataset.open, "true");
+    assert.ok(alert.hidden);
+    assert.equal(window.localStorage.getItem("codex-usage-monitor-read-resets"), notice.sourceUrl.split("/").pop());
+    assert.equal(method().dataset.notice, "forced");
+    assert.equal(method().firstChild.textContent, "已预告重置");
+    assert.equal(timing().textContent, "预计 12-30 08:00–13:30");
+    assert.equal(timing().title, method().firstChild.title);
+    for (const detail of ["Another reset tomorrow", "只公布日期", "12-29 16:00–12-30 16:00", "AIHOT 模型推算",
+      notice.reason, "Did Codex Reset", "官方额度"]) assert.ok(method().title.includes(detail), detail);
+    assert.equal(activity().dataset.status, "ready");
+    assert.match(activity().querySelector("time").title, /AIHOT/);
+    assert.equal(activity().querySelector("small"), null);
+    assert.equal(resetBar().textContent, "--");
+    bar.click();
+    monitor.updateUsage(sample);
+    assert.ok(alert.hidden, "closing and refreshing do not restore a read notice");
+    monitor.applySettings({ ...resetSettings, englishUi: true });
+    assert.equal(timing().textContent, "Est. 12-30 08:00–13:30");
+    assert.equal(activity().querySelector(".usage-tibo-activity-text").textContent, post.originalText);
+    clockNow = notice.estimateThrough;
+    tick();
+    assert.equal(timing().textContent, "12-29–12-30", "expired estimates leave only the announced dates");
+    assert.ok(alert.hidden);
+    assert.doesNotMatch(method().title, /model estimate/);
+    Object.assign(notice, { kind: "banked", precision: "deadline", from: notice.through,
+      provider: "Did Codex Reset", corroborated: false });
+    monitor.updateUsage(sample);
+    assert.ok(alert.hidden, "a new provider or classification of the same post is not a new alert");
+    Object.assign(notice, { stale: true, sourceUrl: "https://x.com/thsottiaux/status/12345678" });
+    monitor.updateUsage(sample);
+    assert.ok(alert.hidden, "a cached announcement alone cannot trigger an alert");
+    assert.equal(method().firstChild.textContent, "Reset credit announced · Saved");
+    assert.equal(timing().textContent, "By 12-30 16:00");
+    assert.doesNotMatch(method().title, /also lists/);
+    notice.stale = false;
+    monitor.updateUsage(sample);
+    assert.equal(alert.hidden, false);
+    assert.match(alert.title, /Reset credit announced/);
+    bar.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    assert.ok(alert.hidden);
+    assert.equal(host.dataset.open, "true");
+    bar.click();
+    notice.sourceUrl = "https://x.com/thsottiaux/status/12345679";
+    monitor.updateUsage(sample);
+    assert.equal(alert.hidden, false);
+    window.dispatchEvent(new window.StorageEvent("storage", { key: "codex-usage-monitor-read-resets", newValue: "12345678,12345679" }));
+    assert.ok(alert.hidden, "reading in another window clears the same notice");
+    notice.sourceUrl = "https://x.com/thsottiaux/status/12345680";
+    Object.assign(notice, { precision: "unknown", from: null, through: null });
+    monitor.updateUsage(sample);
+    assert.equal(alert.hidden, false);
+    assert.equal(timing().textContent, "Time to be confirmed");
+    clockNow = notice.expiresAt;
+    tick();
+    assert.ok(alert.hidden, "an unread alert expires with its notice");
+    assert.equal(method().textContent, "Announced type: Unspecified");
+    clockNow -= 10000;
+    notice.sourceUrl = "https://x.com.example/thsottiaux/status/123456789";
+    monitor.updateUsage(sample);
+    assert.ok(alert.hidden);
+    assert.equal(timing(), null, "untrusted notice source");
   } finally {
     window.__CODEX_USAGE_MONITOR_STATE__.cleanup();
     window.Date.now = originalNow;
@@ -2610,6 +2749,19 @@ try {
     assert.equal(total(side), "5万");
     assert.equal(total(main), "3822万");
     assert.equal(summary(side, "secondaryRemaining").textContent, summary(main, "secondaryRemaining").textContent);
+    const savedBeforeNotice = saves.length;
+    const announced = structuredClone(reading(otherThreadId, 49000));
+    const forecast = announced.sources["reset-forecast"];
+    forecast.resetNotice = { ...forecast.latestActivity, provider: "AIHOT", expiresAt: Date.now() + 60000, kind: "forced" };
+    const alerts = () => [main, side].map(host => host.shadowRoot.querySelector(".usage-reset-alert").hidden);
+    monitor.updateUsage(announced);
+    assert.deepEqual(alerts(), [false, false]);
+    side.shadowRoot.querySelector(".usage-summary").click();
+    assert.deepEqual(alerts(), [true, true], "opening either panel acknowledges the shared notice");
+    assert.equal(saves.length, savedBeforeNotice, "reading does not edit monitor settings");
+    monitor.updateUsage(announced);
+    assert.deepEqual(alerts(), [true, true]);
+    side.shadowRoot.querySelector(".usage-summary").click();
     main.shadowRoot.querySelector(".usage-summary").click();
     main.shadowRoot.querySelector(".usage-news-expand").click();
     assert.ok(main.shadowRoot.querySelector(".usage-news-reader"));

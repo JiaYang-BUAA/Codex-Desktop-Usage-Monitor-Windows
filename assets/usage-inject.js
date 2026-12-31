@@ -178,16 +178,33 @@
       defaultVisible: Boolean(item.defaultVisible),
     };
   };
+  const tiboSource = url => typeof url === "string" && /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(url);
+  const noticeProvider = value => ["AIHOT", "Did Codex Reset"].includes(value) ? value : null;
+  const noticeText = value => typeof value === "string" ? value.trim().slice(0, 2000) : "";
+  const normalizeResetNotice = value => {
+    if (!noticeProvider(value?.provider) || !tiboSource(value.sourceUrl)) return null;
+    const stamp = n => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000 ? n : null;
+    const now = Date.now();
+    const expiresAt = stamp(value.expiresAt);
+    const from = stamp(value.from), through = stamp(value.through);
+    if (!expiresAt || expiresAt <= now || (from && through && from > through)) return null;
+    const estimateFrom = stamp(value.estimateFrom), estimateThrough = stamp(value.estimateThrough);
+    const model = value.provider === "AIHOT" && estimateFrom && estimateThrough > now && estimateThrough > estimateFrom;
+    return { provider: value.provider, sourceUrl: value.sourceUrl, expiresAt, from, through,
+      precision: ["date", "datetime", "deadline", "approximate"].includes(value.precision) ? value.precision : "unknown",
+      kind: ["banked", "forced"].includes(value.kind) ? value.kind : "unknown",
+      estimateFrom: model ? estimateFrom : null, estimateThrough: model ? estimateThrough : null,
+      reason: model ? noticeText(value.reason) : "", originalText: noticeText(value.originalText) || noticeText(value.text),
+      corroborated: value.corroborated === true, stale: value.stale === true };
+  };
   const normalizeLatestActivity = (value) => {
     const source = value && typeof value === "object" && !Array.isArray(value) ? value : null;
     if (!source) return null;
     const text = typeof source.text === "string" ? source.text.trim() : "";
     const createdAt = finiteNumber(source.createdAt) ? Number(source.createdAt) : null;
-    const sourceUrl = typeof source.sourceUrl === "string" && /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(source.sourceUrl)
-      ? source.sourceUrl
-      : null;
-    return text && createdAt && Number.isFinite(new Date(createdAt).getTime()) && sourceUrl
-      ? { text, createdAt, sourceUrl, stale: source.stale === true } : null;
+    return text && createdAt && Number.isFinite(new Date(createdAt).getTime()) && tiboSource(source.sourceUrl)
+      ? { text, createdAt, sourceUrl: source.sourceUrl, stale: source.stale === true,
+        provider: noticeProvider(source.provider), originalText: noticeText(source.originalText) } : null;
   };
   // The backend reuses the last edition on ordinary usage ticks. Only cache
   // immutable, validated rows, so later updates cannot change a checked URL.
@@ -254,6 +271,7 @@
       dailyNews: id === "reset-forecast" ? normalizeDailyNews(source.dailyNews) : null,
       hotTopics: id === "reset-forecast" ? normalizeTopics(source.hotTopics) : null,
       resetMethod: ["banked", "forced"].includes(source.resetMethod) ? source.resetMethod : "unknown",
+      resetNotice: id === "reset-forecast" ? normalizeResetNotice(source.resetNotice) : null,
       metrics: (Array.isArray(source.metrics) ? source.metrics : []).map(normalizeMetric).filter(Boolean).slice(0, 16),
     };
   };
@@ -692,6 +710,11 @@
       <span class="usage-backend-warning" hidden></span>
       <span class="usage-summary-items"><span class="usage-summary-item">Usage --</span></span>
     </div>
+    <button type="button" class="usage-reset-alert" hidden>
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 1v1M3.5 7a4.5 4.5 0 0 1 9 0c0 2 .5 3 1.5 4.5H2C3 10 3.5 9 3.5 7ZM6.5 14a2 2 0 0 0 3 0"/>
+      </svg><span></span>
+    </button>
     <div class="usage-popover" role="dialog" aria-label="Usage display settings" hidden>
       <div class="usage-backend-notice" role="status" aria-atomic="true" hidden></div>
       <div class="usage-settings-notice" role="status" aria-live="polite" hidden></div>
@@ -739,6 +762,18 @@
     }
     .usage-summary-items { display: flex; flex: none; width: max-content; align-items: center; height: 100%; gap: 0; line-height: 1; }
     .usage-summary-item { position: relative; display: inline-flex; align-items: center; min-width: 0; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .usage-reset-alert {
+      display: inline-flex; flex: none; align-self: center; align-items: center; gap: 4px;
+      height: 24px; margin-left: 5px; padding: 0 6px; border: 0; border-radius: 6px;
+      color: #995610; background: color-mix(in srgb, #ee9b27 14%, transparent);
+      font: inherit; white-space: nowrap; cursor: pointer;
+    }
+    .usage-reset-alert:hover, .usage-reset-alert:focus-visible { background: color-mix(in srgb, #ee9b27 24%, transparent); }
+    .usage-summary:has(+ .usage-reset-alert:not([hidden])) {
+      mask-image: linear-gradient(to right, #000 calc(100% - 9px), transparent);
+    }
+    @media (prefers-color-scheme: dark) { .usage-reset-alert { color: #ffc477; } }
+    :host([data-compact="true"]) .usage-reset-alert span { display: none; }
     .usage-summary-auto-resume { gap: 5px; overflow: visible; }
     :host([data-minimal="true"]) .usage-summary-auto-resume { gap: 0; }
     .usage-summary-toggle { flex: 0 0 24px; }
@@ -803,6 +838,9 @@
     :host([data-density="packed"]) .usage-summary-item:nth-child(2)::before { display: none; }
     [hidden] { display: none !important; }
     .usage-popover {
+      --usage-card: light-dark(#fff, #24272c);
+      --usage-heading: light-dark(#404850, #edf0f5);
+      --usage-muted: light-dark(#78828f, #aab4c1);
       box-sizing: border-box;
       position: absolute;
       bottom: var(--usage-popover-bottom, calc(100% + 8px));
@@ -813,14 +851,15 @@
       transform-origin: bottom left;
       /* Keep layout independent of how Windows scaling rounds a 1px border. */
       padding: 11px 12px;
-      outline: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+      outline: 1px solid light-dark(#e5e7eb, #363b42);
       outline-offset: -1px;
-      border-radius: 8px;
+      border-radius: 12px;
       color: inherit;
-      background: Canvas;
+      background: light-dark(#f3f4f6, #191b1f);
       box-shadow: 0 10px 28px rgba(0, 0, 0, .16);
       white-space: normal;
     }
+    :host([data-history-open="true"]) .usage-popover { background: Canvas; }
     .usage-columns {
       display: grid;
       grid-template-columns: var(--usage-column-widths, repeat(var(--usage-column-count, 4), minmax(230px, 1fr)));
@@ -828,17 +867,35 @@
       row-gap: 10px;
     }
     .usage-column { box-sizing: border-box; display: flex; flex-direction: column; width: 100%; min-width: 0; }
-    :host([data-wrapped-columns="false"]) .usage-column + .usage-column { padding-inline-start: 22px; }
-    :host([data-wrapped-columns="true"]) .usage-columns { column-gap: 10px; }
+    :host([data-wrapped-columns="false"]) .usage-column + .usage-column { padding-inline-start: 8px; }
+    :host([data-wrapped-columns="true"]) .usage-columns { column-gap: 8px; }
     :host([data-paired-columns]) .usage-column:first-child { grid-column: 1 / -1; }
+    .usage-region {
+      display: flex; flex-direction: column; min-width: 0;
+      padding-inline: 8px;
+    }
+    .usage-region, .usage-popover .usage-activity {
+      background: var(--usage-card);
+      border-color: transparent;
+      border-radius: 8px;
+      box-shadow: 0 1px 2px light-dark(rgb(16 24 40 / .045), rgb(0 0 0 / .18));
+    }
+    @media (forced-colors: active) {
+      .usage-region { outline: 1px solid CanvasText; outline-offset: -1px; }
+    }
+    :host([data-wrapped-columns="true"]) .usage-region { padding-inline: 6px; }
+    .usage-column[data-source="official"] > .usage-region { flex: 1; padding-bottom: 6px; }
+    .usage-region:has(> .usage-reset-method, > .usage-config-form) { padding-bottom: 8px; }
     .usage-column-title {
       display: flex;
       align-items: center;
+      color: var(--usage-heading);
       gap: 7px;
       min-height: 27px;
-      padding-bottom: 5px;
+      padding-block: 3px 2px;
       font-weight: 650;
     }
+    .usage-column-heading, .usage-digest-title { font-size: 11.5px; }
     .usage-column-heading { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .usage-config-trigger {
       min-height: 25px;
@@ -934,10 +991,12 @@
     }
     .usage-config-trigger:active, .usage-config-reveal:active { opacity: .72; }
     .usage-status { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #a1a1aa; }
-    :is(.usage-column,.usage-digest)[data-status="ready"] > .usage-column-title .usage-status { background: #22c55e; }
-    :is(.usage-column,.usage-digest)[data-status="loading"] > .usage-column-title .usage-status { background: #facc15; }
-    :is(.usage-column,.usage-digest)[data-status="stale"] > .usage-column-title .usage-status { background: #fb3f4f; }
-    .usage-column-rows { display: grid; }
+    .usage-status[data-status="ready"] { background: #22c55e; }
+    .usage-status[data-status="loading"] { background: #facc15; }
+    .usage-status[data-status="stale"] { background: #fb3f4f; }
+    .usage-column-rows { display: grid; color: light-dark(#747d86, #b2bbc6); }
+    .usage-column-rows .usage-detail-label { font-weight: 500; }
+    .usage-group-start:not(:first-child) { margin-top: 6px; }
     .usage-detail-row {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -976,11 +1035,11 @@
     .usage-detail-select input:disabled { cursor: default; }
     .usage-detail-select:has(input:disabled) { opacity: .45; cursor: default; }
     .usage-detail-label { min-width: 0; color: inherit; font-weight: 650; }
-    .usage-detail-value { max-width: 138px; overflow: hidden; color: inherit; font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .usage-detail-value { max-width: 138px; overflow: hidden; color: var(--usage-value, light-dark(#485260, #e0e6ed)); font-weight: 650; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     /* The composer may already use translucent text. Fade its actual color. */
     [data-idle-speed], [data-previous-speed] { color: color-mix(in srgb, currentColor 40%, transparent); }
     @media (forced-colors: active) { [data-idle-speed], [data-previous-speed] { color: GrayText; } }
-    .usage-detail-reset { font-weight: 500; opacity: .58; }
+    .usage-detail-reset { font-weight: 500; color: var(--usage-muted); }
     .usage-comparison {
       width: 100%;
       table-layout: fixed;
@@ -996,7 +1055,7 @@
     .usage-comparison thead th:not(:first-child) { padding-left: 13px; }
     .usage-comparison:lang(en) thead th { font-size: 10px; letter-spacing: -.25px; }
     .usage-comparison th { white-space: nowrap; font-weight: 550; }
-    .usage-comparison thead { color: color-mix(in srgb, currentColor 74%, transparent); }
+    .usage-comparison thead { color: var(--usage-muted); }
     .usage-comparison thead th { border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
     .usage-comparison tbody tr:hover { background: color-mix(in srgb, currentColor 4%, transparent); }
     .usage-comparison .usage-detail-row { display: block; min-height: 0; }
@@ -1015,24 +1074,25 @@
     .usage-comparison input:disabled { opacity: .45; }
     .usage-comparison .usage-detail-select input { width: 11px; height: 11px; flex-basis: 11px; }
     .usage-comparison .usage-detail-select input:checked { background: #147f69; color: white; border-color: #147f69; }
-    .usage-comparison .usage-detail-value { min-width: 0; text-align: center; font-weight: 600; white-space: nowrap; }
+    .usage-comparison .usage-detail-value { min-width: 0; text-align: center; font-weight: 500; white-space: nowrap; }
+    .usage-comparison td:first-of-type .usage-detail-value { --usage-value: light-dark(#374151, #f3f5f8); font-weight: 650; }
     .usage-comparison .usage-detail-value[data-long] { font-size: 10px; letter-spacing: -.2px; }
     :host([data-wrapped-columns="true"]) .usage-column-heading,
     :host([data-wrapped-columns="true"]) .usage-detail-value { white-space:normal; overflow-wrap:anywhere; }
-    .usage-reset-method { margin-top: 6px; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+    .usage-reset-method { margin-top: 6px; font-size: 11px; color: light-dark(#495568, #d1dae6); line-height: 1.5; overflow-wrap: anywhere; }
+    .usage-reset-method[data-notice] { display: flex; align-items: center; justify-content: space-between; gap: 5px; cursor: help; }
+    .usage-reset-notice-label { flex: none; max-width: 50%; }
+    .usage-reset-notice-time { text-align: right; text-wrap: balance; }
     .usage-digests {
       display: grid;
-      grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+      grid-template-rows: fit-content(40%) minmax(0, 1fr);
       flex: 1 1 0;
       contain: size;
       min-height: 190px;
       min-width: 0;
     }
-    .usage-digest {
-      display: flex; flex-direction: column; min-height: 0; min-width: 0;
-      margin-top: 12px;
-    }
-    .usage-column-title.usage-digest-head { flex: none; flex-wrap: wrap; gap: 0; min-height: 16px; padding-bottom: 0; }
+    .usage-digest { min-height: 0; margin-top: 8px; padding-block: 7px; }
+    .usage-column-title.usage-digest-head { flex: none; flex-wrap: wrap; gap: 0; min-height: 16px; padding: 0; }
     .usage-digest-title { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
     .usage-feed-tabs { display: inline-flex; align-items: center; gap: 5px; }
     .usage-feed-tabs::before { content: ""; width: 1px; height: 1em; background: currentColor; opacity: .28; }
@@ -1042,7 +1102,7 @@
     :host([data-wrapped-columns="true"]) .usage-feed-tabs { gap: 3px; }
     :host([data-wrapped-columns="true"]) .usage-ai-daily .usage-digest-title { gap: 4px; }
     .usage-digest-head time {
-      flex: none; margin-left: auto; font-size: 9px; opacity: .8; font-weight: 600; white-space: nowrap;
+      flex: none; margin-left: auto; font-size: 9px; color: light-dark(#697282, #aeb9c7); opacity: .9; font-weight: 600; white-space: nowrap;
     }
     /* Reserve the longer stamp across both tabs so switching cannot shift the list. */
     .usage-ai-daily time { min-width: 55px; text-align: right; }
@@ -1050,12 +1110,12 @@
     .usage-ai-daily:lang(en) time { min-width: 62px; }
     .usage-ai-daily[data-cached] time { min-width: 77px; }
     .usage-ai-daily[data-cached]:lang(en) time { min-width: 93px; }
-    .usage-digest-refresh, .usage-news-expand {
+    .usage-digest-refresh, .usage-news-expand, .usage-tibo-expand {
       flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px;
-      display: grid; place-items: center; background: transparent; color: inherit; cursor: pointer; opacity: .75;
+      display: grid; place-items: center; background: transparent; color: light-dark(#64707b, #bdc8d5); cursor: pointer; opacity: .75;
     }
     .usage-digest-refresh { margin-left: 3px; }
-    :is(.usage-digest-refresh,.usage-news-expand):is(:hover,:focus-visible) { opacity: 1; background: color-mix(in srgb, currentColor 9%, transparent); }
+    :is(.usage-digest-refresh,.usage-news-expand,.usage-tibo-expand):is(:hover,:focus-visible) { opacity: 1; background: color-mix(in srgb, currentColor 9%, transparent); }
     .usage-news-expand:disabled { opacity: .35; cursor: default; }
     .usage-digest-refresh:disabled { cursor: progress; opacity: .5; }
     @media (prefers-reduced-motion: no-preference) {
@@ -1067,39 +1127,44 @@
       scrollbar-width: thin; scrollbar-color: color-mix(in srgb, currentColor 26%, transparent) transparent;
       line-height: 1.45; font-weight: 650; overflow-wrap: anywhere;
     }
-    .usage-tibo-activity-text, .usage-news-item { word-break: break-all; }
+    .usage-tibo-activity .usage-digest-scroll { flex: 1 1 auto; }
+    .usage-tibo-activity-text, .usage-news-item { word-break: break-all; font-weight: 500; }
     .usage-tibo-activity-text { white-space: pre-wrap; line-height: 1.7; }
-    .usage-tibo-activity-text:has(+ a) { text-indent: 2em; }
-    .usage-tibo-activity-text:has(+ a), .usage-news-item { color: color-mix(in srgb, currentColor 72%, transparent); }
-    .usage-tibo-activity a { float: right; margin-top: 2px; color: inherit; text-underline-offset: 2px; }
-    .usage-tibo-activity small { display: inline-block; margin-top: 2px; font-size: 9px; opacity: .7; }
+    .usage-tibo-activity-text[data-post] { text-indent: 2em; }
+    .usage-tibo-activity-text[data-post], .usage-news-item { color: light-dark(#6d7681, #bac4cf); }
+    .usage-tibo-meta {
+      display: inline-flex; align-items: center; gap: 7px; margin-left: auto; padding-left: 4px;
+      font-size: 9px; font-weight: 600; white-space: nowrap;
+    }
+    .usage-tibo-meta a { color: light-dark(#64707b, #bdc8d5); line-height: 16px; text-underline-offset: 2px; }
+    .usage-tibo-activity small, .usage-tibo-reading small { display: inline-block; margin-top: 2px; font-size: 9px; opacity: .7; }
     .usage-news-row { display: flex; align-items: baseline; gap: 5px; }
     .usage-news-number { flex: none; opacity: .7; font-variant-numeric: tabular-nums; }
     .usage-news-item { min-width: 0; text-decoration: none; }
     .usage-news-row + .usage-news-row { margin-top: 7px; }
     .usage-news-item[href]:is(:hover,:focus-visible) { text-decoration: underline; text-underline-offset: 2px; }
-    :host([data-news-open]) .usage-popover {
-      padding: 0;
-      overflow: clip;
-    }
+    /* Keep the underlying panel in layout so both readers inherit its exact bounds and scale. */
+    :host([data-news-open]) .usage-popover { overflow: clip; }
     :host([data-news-open]) .usage-popover > :not(.usage-news-reader) {
-      position: absolute; inset: 11px 12px auto; visibility: hidden;
+      visibility: hidden;
     }
     .usage-news-reader {
+      position: absolute; inset: 0;
       display: flex; flex-direction: column; gap: 12px;
-      --reader-height: min(720px, max(186px, var(--usage-top) - 20px, 100vh - var(--usage-top) - 52px));
       padding: 12px; background: Canvas; font-size: 13px; line-height: 1.55;
     }
-    .usage-news-back { align-self: flex-start; }
+    .usage-news-back { flex: none; align-self: flex-start; }
     .usage-news-reader section {
-      display: flex; flex-direction: column; min-width: 0;
-      /* Reserve the back button, two gaps and padding. Short feeds need no filler. */
-      max-height: calc((var(--reader-height) - 72px) / 2);
+      display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; min-width: 0;
     }
     .usage-news-reader header { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 9px; }
     .usage-news-reader header strong { font-size: 15px; }
     .usage-news-reader time { margin-left: auto; opacity: .7; font-size: 11px; }
-    .usage-news-list {
+    .usage-tibo-reader header { flex: none; padding: 0; color: var(--usage-heading); }
+    .usage-tibo-reader .usage-tibo-meta time { font-size: inherit; }
+    .usage-tibo-reading { font-size: 14px; width: min(100%, 52em); align-self: center; }
+    .usage-tibo-reading .usage-tibo-activity-text { word-break: normal; }
+    .usage-news-list, .usage-tibo-reading {
       flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
       list-style: none; overflow-wrap: anywhere;
     }
@@ -1113,14 +1178,13 @@
       width: fit-content;
       max-width: 100%;
       min-height: 36px;
-      margin: 0 8px 0 0;
       padding: 4px 0 2px;
       font-weight: 450;
       line-height: 1.35;
-      opacity: .55;
+      opacity: .86;
       white-space: nowrap;
     }
-    .usage-brand-product { color: inherit; font-size: 12px; text-decoration: none; }
+    .usage-brand-product { color: inherit; font-size: 11px; text-decoration: none; }
     :host([data-wrapped-columns="true"]) .usage-brand-product { white-space: normal; text-wrap: balance; text-align: right; }
     .usage-brand-product[href] { text-decoration: underline; text-underline-offset: 2px; }
     .usage-brand-credit { font-size: 9px; font-weight: 450; text-align: right; }
@@ -1207,7 +1271,7 @@
       padding: 2px 7px 7px;
       border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
       border-radius: 8px;
-      background: color-mix(in srgb, currentColor 2.5%, transparent);
+      background: var(--usage-card);
     }
     .usage-auto-resume-field { display: grid; gap: 3px; min-width: 0; padding: 0 0 5px var(--resume-indent); }
     .usage-auto-resume-error, .usage-auto-resume-note { padding: 3px 0 5px var(--resume-indent); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -1237,11 +1301,11 @@
       min-height: 27px;
       font-size: 10px;
       line-height: 1;
-      opacity: .55;
+      opacity: .86;
       white-space: nowrap;
     }
     .usage-column-actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 5px; }
-    .usage-column-hints { display: flex; align-items: center; gap: 5px; }
+    .usage-column-hints { display: flex; align-items: center; gap: 5px; line-height: 1.25; white-space: normal; text-wrap: balance; text-align: right; }
     .usage-settings-trigger {
       min-height: 22px;
       padding: 0 6px;
@@ -1274,7 +1338,7 @@
       .usage-config-trigger { padding-inline: 5px; }
     }
     @media (max-height: 700px) {
-      .usage-column-title { min-height: 22px; padding-bottom: 2px; }
+      .usage-column-title { min-height: 22px; padding-block: 1px; }
       .usage-detail-row { min-height: 22px; }
       .usage-column-brand { min-height: 26px; }
       .usage-columns { row-gap: 7px; }
@@ -1439,6 +1503,11 @@
     host.dataset.backend = disconnected ? "disconnected" : backend ? "connected" : "unknown";
     const warning = host.shadowRoot.querySelector(".usage-backend-warning");
     const notice = host.shadowRoot.querySelector(".usage-backend-notice");
+    const method = host.shadowRoot.querySelector(".usage-reset-method[data-notice]");
+    if (method && Number(method.dataset.until) <= now) {
+      method.replaceWith(createResetMethod(usage.sources["reset-forecast"], t));
+    }
+    updateResetAlert(host, disconnected ? null : usage.sources["reset-forecast"]?.resetNotice, t);
     if (warning) { warning.hidden = !disconnected; setText(warning, t("backendDisconnected")); }
     if (notice) { notice.hidden = !disconnected; setText(notice, disconnected ? t("backendRecovery") : ""); }
     if (disconnected) host.shadowRoot.querySelector(".usage-summary")?.setAttribute("aria-label", t("backendRecovery"));
@@ -1778,6 +1847,7 @@
   function createStatusLight(code, t, hint) {
     const status = document.createElement("span");
     status.className = "usage-status";
+    status.dataset.status = code;
     const label = t(code === "rate-limited" ? "rateLimited" : code);
     status.title = hint || label;
     status.setAttribute("aria-label", label);
@@ -1794,8 +1864,39 @@
     forEachHost((host, usage) => render(host, usage, false, { refresh: true }));
     ensure();
   }
-  const syncFeed = event => {
+  // Mirrors and revised estimates share the original public post ID.
+  const READ_RESETS_KEY = "codex-usage-monitor-read-resets";
+  const resetIds = value => (value || "").split(",").filter(id => /^\d{6,24}$/.test(id)).slice(-16);
+  let readResets = [];
+  try { readResets = resetIds(localStorage.getItem(READ_RESETS_KEY)); } catch {}
+  function updateResetAlert(host, note, t) {
+    const button = host.shadowRoot.querySelector(".usage-reset-alert");
+    const id = note && !note.stale && note.sourceUrl.split("/").pop();
+    if (!id || readResets.includes(id)) {
+      if (!button.hidden) button.hidden = true;
+      return;
+    }
+    const credit = note.kind === "banked";
+    const hint = t("viewResetAlert", { notice: t(credit ? "creditAnnounced" : "resetAnnounced") });
+    if (button.title !== hint) {
+      button.title = hint;
+      button.setAttribute("aria-label", hint);
+      setText(button.querySelector("span"), t(credit ? "creditAlert" : "resetAlert"));
+    }
+    if (button.hidden) button.hidden = false;
+  }
+  function markResetRead(note) {
+    const id = note.sourceUrl.split("/").pop();
+    readResets = [...readResets, id].slice(-16);
+    try { localStorage.setItem(READ_RESETS_KEY, readResets.join(",")); } catch {}
+    forEachHost(updateCountdowns);
+  }
+  const syncStorage = event => {
     if (event.key === FEED_KEY) selectFeed(event.newValue === "topics" ? "topics" : "news");
+    if (event.key === READ_RESETS_KEY) {
+      readResets = resetIds(event.newValue);
+      forEachHost(updateCountdowns);
+    }
   };
   function feedTabs(t) {
     const tabs = document.createElement("span");
@@ -1883,11 +1984,12 @@
 
   function closeNews(host, restoreFocus = false) {
     if (!host.dataset.newsOpen) return;
+    const trigger = host.dataset.newsOpen === "tibo" ? ".usage-tibo-expand" : ".usage-news-expand";
     delete host.dataset.newsOpen;
     host.shadowRoot.querySelector(".usage-news-reader")?.remove();
     if (restoreFocus) {
       ensure();
-      const button = host.shadowRoot.querySelector(".usage-news-expand:enabled") || host.shadowRoot.querySelector(".usage-summary");
+      const button = host.shadowRoot.querySelector(trigger) || host.shadowRoot.querySelector(".usage-summary");
       button?.focus({ preventScroll: true });
     }
   }
@@ -1910,31 +2012,93 @@
       part._version = version;
     }
   }
-  function openNews(host, source, t) {
+  function openReader(host, t, activity) {
     if (host.dataset.newsOpen || host.dataset.open !== "true") return;
     const reader = document.createElement("section");
     reader.className = "usage-news-reader";
     reader.tabIndex = -1;
-    reader.setAttribute("aria-label", t("dailyNews") + " · " + t("hotTopics"));
+    reader.setAttribute("aria-label", activity ? t("latestFromTibo") : t("dailyNews") + " · " + t("hotTopics"));
     reader.innerHTML = '<button type="button" class="usage-settings-trigger usage-news-back"></button>';
     const back = reader.querySelector("button");
     back.textContent = "← " + t("back");
     back.onclick = () => closeNews(host, true);
-    for (const key of ["news", "topics"]) {
-      const part = document.createElement("section");
-      part.dataset.readerFeed = key;
-      part.innerHTML = '<header><strong></strong><time></time></header><ol class="usage-news-list" tabindex="0"></ol>';
-      const label = t(key === "topics" ? "hotTopics" : "dailyNews");
-      part.querySelector("strong").textContent = label;
-      part.querySelector("ol").setAttribute("aria-label", label);
-      reader.append(part);
+    let focus;
+    if (activity) {
+      // Keep the post and its validated link together while the underlying feed refreshes.
+      reader.classList.add("usage-tibo-reader");
+      const header = document.createElement("header");
+      const title = document.createElement("strong");
+      title.textContent = t("latestFromTibo");
+      header.append(back, title, activity.head.querySelector(".usage-tibo-meta").cloneNode(true));
+      focus = activity.body.cloneNode(true);
+      focus.className = "usage-tibo-reading";
+      reader.append(header, focus);
+    } else {
+      for (const key of ["news", "topics"]) {
+        const part = document.createElement("section");
+        part.dataset.readerFeed = key;
+        part.innerHTML = '<header><strong></strong><time></time></header><ol class="usage-news-list" tabindex="0"></ol>';
+        const label = t(key === "topics" ? "hotTopics" : "dailyNews");
+        part.querySelector("strong").textContent = label;
+        part.querySelector("ol").setAttribute("aria-label", label);
+        reader.append(part);
+      }
+      updateReader(reader, window[STATE_KEY].usage.sources["reset-forecast"], t);
+      focus = reader.querySelector('[data-reader-feed="' + feedTab + '"] ol');
     }
-    updateReader(reader, source, t);
     reader.addEventListener("click", event => event.stopPropagation());
     host.shadowRoot.querySelector(".usage-popover").append(reader);
-    host.dataset.newsOpen = "true";
+    host.dataset.newsOpen = activity ? "tibo" : "feeds";
     ensure();
-    reader.querySelector('[data-reader-feed="' + feedTab + '"] ol').focus({ preventScroll: true });
+    focus.focus({ preventScroll: true });
+  }
+
+  function createResetMethod(source, t) {
+    const method = document.createElement("div");
+    method.className = "usage-reset-method";
+    const note = source?.resetNotice;
+    const kind = note?.kind ?? source?.resetMethod;
+    const type = t("resetMethod", { value: t(kind === "banked" ? "resetMethodBanked"
+      : kind === "forced" ? "resetMethodForced" : "resetMethodUnknown") });
+    if (!note) {
+      method.textContent = type;
+      method.title = t("resetMethodHint");
+      return method;
+    }
+    const range = (start, end, dates = false) => {
+      if (!start && !end) return "";
+      const label = time => formatActivityTime(time, t.language).slice(0, dates ? 5 : 11);
+      const a = label(start || end);
+      if (!end || !start || end === start) return a;
+      // Date-only windows end at the next local midnight in the publisher's time zone.
+      const b = label(dates ? end - 1 : end);
+      return a === b ? a : a + "–" + (a.slice(0, 5) === b.slice(0, 5) ? b.slice(6) : b);
+    };
+    const { from, through, precision, estimateFrom, estimateThrough } = note;
+    const announced = precision === "unknown" ? "" : range(from, through);
+    const estimate = range(estimateFrom, estimateThrough);
+    const timing = !announced ? t("resetUnscheduled") : precision === "deadline" ? t("resetDeadline", { time: announced })
+      : precision === "approximate" ? t("resetApproximate", { time: announced })
+      : precision === "date" ? range(from, through, true) : announced;
+    const heading = document.createElement("span");
+    heading.className = "usage-reset-notice-label";
+    heading.textContent = t(kind === "banked" ? "creditAnnounced" : "resetAnnounced") + (note.stale ? " · " + t("cachedNews") : "");
+    const time = document.createElement("span");
+    time.className = "usage-reset-notice-time";
+    time.textContent = estimate ? t("resetEstimate", { time: estimate }) : timing;
+    method.dataset.notice = kind;
+    method.dataset.until = String(Math.min(note.expiresAt, estimateThrough || Infinity));
+    method.toggleAttribute("data-cached", note.stale);
+    method.title = heading.title = time.title = [
+      note.originalText && "Tibo · " + note.originalText, type,
+      announced && precision === "date" && t("resetDateOnly"),
+      announced ? t(precision === "deadline" ? "resetBy" : precision === "approximate" ? "resetAround" : "resetLocalTime") + " · " + announced : timing,
+      estimate && t("resetModelTime") + " · " + estimate, note.reason,
+      [t("newsOrigin"), note.provider, note.stale && t("cachedNews")].filter(Boolean).join(" · "),
+      note.corroborated && t("resetAlsoSeen"), t("resetPending"),
+    ].filter(Boolean).join("\n");
+    method.append(heading, time);
+    return method;
   }
 
   function createDigests(source, t) {
@@ -1944,7 +2108,7 @@
     container.className = "usage-digests";
     const section = (label, request, refreshing, hasContent, stale, failure) => {
       const article = document.createElement("article");
-      article.className = "usage-digest";
+      article.className = "usage-digest usage-region";
       const code = refreshing ? "loading" : !hasContent ? "unavailable" : stale ? "stale" : "ready";
       article.dataset.status = code;
       const head = document.createElement("div");
@@ -1975,21 +2139,36 @@
       container.append(article);
       return { article, head, body };
     };
-    const loading = source.refreshing || source.status === "loading";
-    const savedActivity = post?.stale || source.status !== "ready";
+    const addExpand = (part, tibo = false) => {
+      const expand = document.createElement("button");
+      expand.type = "button";
+      expand.className = tibo ? "usage-tibo-expand" : "usage-news-expand";
+      expand.title = t(tibo ? "expandTibo" : "expandNews");
+      expand.setAttribute("aria-label", expand.title);
+      expand.innerHTML = icon(10, "M2 9.5V14h4.5M2 14l4.6-4.6M9.5 2H14v4.5M14 2l-4.6 4.6");
+      expand.onclick = event => {
+        event.stopPropagation();
+        openReader(expand.getRootNode().host, t, tibo ? part : null);
+      };
+      part.head.append(expand);
+    };
+    const loading = source.refreshing || (!post && source.status === "loading");
+    const savedActivity = post?.stale || (!post?.provider && source.status !== "ready");
     const activity = section(t("latestFromTibo"), "refreshForecast", loading, post, savedActivity, "activityUnavailable");
     activity.article.classList.add("usage-tibo-activity");
     const text = document.createElement("div");
     text.className = "usage-tibo-activity-text";
-    text.textContent = post?.text || t(loading ? "feedLoading" : source.status === "ready" ? "noActivity" : "activityUnavailable");
+    text.textContent = (t.language === "en" && post?.originalText) || post?.text
+      || t(loading ? "feedLoading" : source.status === "ready" ? "noActivity" : "activityUnavailable");
     activity.body.append(text);
     if (post) {
+      addExpand(activity, true);
+      text.dataset.post = "";
       const link = document.createElement("a");
       link.href = post.sourceUrl;
       link.target = "_blank";
       link.rel = "noreferrer";
       link.textContent = t("openX");
-      activity.body.append(link);
       if (savedActivity) {
         const cached = document.createElement("small");
         cached.textContent = t("cachedNews");
@@ -1998,9 +2177,14 @@
       const time = document.createElement("time");
       time.dateTime = new Date(post.createdAt).toISOString();
       time.textContent = formatActivityTime(post.createdAt, t.language);
-      time.title = t("publishedAt", { value: time.textContent });
+      time.title = text.title = [t("publishedAt", { value: time.textContent }),
+        t("newsOrigin") + " · " + (post.provider || "Codex Reset Observatory"),
+        post.originalText !== text.textContent && post.originalText].filter(Boolean).join("\n");
       time.className = "usage-tibo-activity-time";
-      activity.head.append(time);
+      const meta = document.createElement("span");
+      meta.className = "usage-tibo-meta";
+      meta.append(link, time);
+      activity.head.append(meta);
     }
     const topics = feedTab === "topics";
     const daily = topics ? source.hotTopics : source.dailyNews;
@@ -2011,18 +2195,7 @@
     news.article.classList.add("usage-ai-daily");
     news.article.lang = t.language;
     news.article.toggleAttribute("data-cached", !!(source.dailyNews?.stale || source.hotTopics?.stale));
-    const expand = document.createElement("button");
-    expand.type = "button";
-    expand.className = "usage-news-expand";
-    expand.title = t("expandNews");
-    expand.setAttribute("aria-label", expand.title);
-    expand.innerHTML = icon(10, "M2 9.5V14h4.5M2 14l4.6-4.6M9.5 2H14v4.5M14 2l-4.6 4.6");
-    news.head.append(expand);
-    expand.onclick = event => {
-      event.stopPropagation();
-      const host = expand.getRootNode().host;
-      openNews(host, window[STATE_KEY].usage.sources["reset-forecast"], t);
-    };
+    addExpand(news);
     const date = document.createElement("time");
     populateNews(date, news.body, daily, t, topics);
     news.head.append(date);
@@ -2262,7 +2435,7 @@
         const daily = topics ? source.hotTopics : source.dailyNews;
         const edition = (topics ? topicEditions : newsEditions).get(daily?.items);
         const layout = JSON.stringify([
-          source.label, source.status, source.error, source.refreshing, source.latestActivity, source.resetMethod, source.accountType,
+          source.label, source.status, source.error, source.refreshing, source.latestActivity, source.resetMethod, source.resetNotice, source.accountType,
           source.accountType === "forecast" && [feedTab, daily?.date, daily?.checkedAt, daily?.provider, daily?.refreshing, daily?.stale,
             !!(source.dailyNews?.stale || source.hotTopics?.stale)],
           configurationOpen, metrics.map(metric => [metric.id, metric.label]),
@@ -2289,6 +2462,9 @@
         column.className = "usage-column";
         column.dataset.status = source.status;
         column.dataset.source = source.id;
+        const region = document.createElement("div");
+        region.className = "usage-region";
+        column.append(region);
         const title = document.createElement("div");
         title.className = "usage-column-title";
         const status = createStatusLight(source.status, t, source.error);
@@ -2313,6 +2489,9 @@
           for (const metric of metrics) {
             const row = document.createElement("div");
             row.className = "usage-detail-row";
+            if (source.id === "official" && ["freeResetCount", "todayTokens", "creditsBalance", "currentStreakDays"].includes(metric.id)) {
+              row.classList.add("usage-group-start");
+            }
             const select = createSelection(source.id, metric);
             const metricValueNode = document.createElement("span");
             metricValueNode.className = "usage-detail-value";
@@ -2328,19 +2507,15 @@
           return rows;
         };
         if (configurationOpen) {
-          column.append(title, createConfigurationForm(source, t));
+          region.append(title, createConfigurationForm(source, t));
           return column;
         }
-        column.append(title);
-        column.append(createRows(metrics));
+        region.append(title, createRows(metrics));
         if (source.accountType === "forecast") {
-          const method = document.createElement("div");
-          method.className = "usage-reset-method";
-          method.textContent = t("resetMethod", { value: t(source.resetMethod === "banked"
-            ? "resetMethodBanked" : source.resetMethod === "forced" ? "resetMethodForced" : "resetMethodUnknown") });
-          method.title = t("resetMethodHint");
+          const method = createResetMethod(source, t);
           const digests = createDigests(source, t);
-          column.append(method, digests);
+          region.append(method);
+          column.append(digests);
           // Keep the two reading positions independent, even if another column is rebuilt.
           const oldBodies = previous?.querySelectorAll(".usage-digest-scroll");
           if (oldBodies?.length) {
@@ -2370,6 +2545,7 @@
           ]) {
             const toggle = document.createElement("label");
             toggle.className = "usage-mode-toggle";
+            if (setting === "updateNotifications") toggle.title = t("updateHint");
             const toggleLabel = document.createElement("span");
             toggleLabel.textContent = labelText;
             const toggleInput = document.createElement("input");
@@ -2411,7 +2587,7 @@
           hints.append(maximum, separator, countdown);
           meta.append(actions, hints);
           footer.append(switches, meta);
-          column.append(footer);
+          region.append(footer);
 
           const brand = document.createElement("div");
           brand.className = "usage-column-brand";
@@ -2424,7 +2600,7 @@
           credit.className = "usage-brand-credit";
           credit.textContent = "—— Designed by +羊 and Codex";
           brand.append(product, credit);
-          column.append(brand);
+          region.append(brand);
         }
         if (source.id === "session") {
           // Refresh live numbers without detaching an in-progress message or its caret.
@@ -2445,7 +2621,7 @@
       restoreDigests?.();
       updateResumeStatus(columns.querySelector(".usage-auto-resume-section"), t, resume);
     }
-    if (host.dataset.newsOpen) {
+    if (host.dataset.newsOpen === "feeds") {
       const reader = shadow.querySelector(".usage-news-reader");
       if (reader) updateReader(reader, usage.sources["reset-forecast"], t);
     }
@@ -2546,17 +2722,27 @@
         host.shadowRoot.addEventListener(event, trackMetricHover);
       }
       const summary = host.shadowRoot.querySelector(".usage-summary");
-      const toggleSummary = () => {
-        const open = host.dataset.open !== "true";
+      const alert = host.shadowRoot.querySelector(".usage-reset-alert");
+      const toggleSummary = (showReset = false) => {
+        const open = showReset || host.dataset.open !== "true";
         host.dataset.open = String(open);
         summary.setAttribute("aria-expanded", String(open));
         const popover = host.shadowRoot.querySelector(".usage-popover");
         if (popover) popover.hidden = !open;
         if (open) {
           outsideHandler({ target: host });
+          if (!alert.hidden) {
+            closeNews(host);
+            host.dataset.historyOpen = "false";
+          }
           render(host, view.usage);
+          if (!alert.hidden) markResetRead(view.usage.sources["reset-forecast"].resetNotice);
         } else closeNews(host);
       };
+      alert.addEventListener("click", () => {
+        toggleSummary(true);
+        summary.focus({ preventScroll: true });
+      });
       summary?.addEventListener("click", (event) => {
         if (event.target?.closest?.("[data-summary-setting]")) return;
         toggleSummary();
@@ -2883,7 +3069,7 @@
     closeNews(host, true);
   };
   window.addEventListener("resize", resizeHandler, { passive: true });
-  window.addEventListener("storage", syncFeed);
+  window.addEventListener("storage", syncStorage);
   window.addEventListener("keydown", newsEscape, true);
   window.addEventListener("pointerdown", outsideHandler, true);
   window.addEventListener("codex-usage-monitor-wake", visibilityHandler);
@@ -2909,7 +3095,7 @@
       let active = false;
       forEachHost(host => {
         if (host.isConnected && !host.hidden && host.dataset.open === "true" && host.dataset.historyOpen !== "true"
-            && (host.dataset.newsOpen || feedTab === "topics")) active = true;
+            && (host.dataset.newsOpen ? host.dataset.newsOpen === "feeds" : feedTab === "topics")) active = true;
       });
       return active;
     },
@@ -2993,7 +3179,7 @@
       if (scheduler.timeout) clearTimeout(scheduler.timeout);
       cancelRecovery();
       window.removeEventListener("resize", resizeHandler);
-      window.removeEventListener("storage", syncFeed);
+      window.removeEventListener("storage", syncStorage);
       window.removeEventListener("keydown", newsEscape, true);
       window.removeEventListener("pointerdown", outsideHandler, true);
       window.removeEventListener("codex-usage-monitor-wake", visibilityHandler);

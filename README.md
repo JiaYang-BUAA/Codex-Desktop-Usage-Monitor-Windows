@@ -31,7 +31,7 @@
 | **回答慢在哪里？** | 「首字延迟」显示开始输出前等了多久。「正文输出速度」估算主会话生成文字的速度。「输出速度」还计入推理和工具调用指令的生成，排除工具执行等等待时间。 |
 | **额度最近降得快吗？** | 在监视条展开面板中点「历史」，回看近 30 天的用量和额度变化。 |
 | **Credits 还剩多少？** | 在「官方订阅」看余额和今日消耗，悬停余额可看未舍入的数值和采样时间。会话延迟上报旧余额时，符合条件的账户快照可用于估算今日消耗，标「估」的数值可能漏计采样区间外的消耗。「本会话」仍只显示能归属当前对话的消耗。详见[计算依据](docs/data-sources.md#credits-的采样与归属)。 |
-| **哪些时段最忙？** | 看面板底部的「小时活跃度」，悬停或用方向键查看每小时的 Token 用量。点左右箭头切换四张图表。 |
+| **哪些时段最忙？** | 在面板底部的「小时活跃度」上悬停或用方向键，查看本地时间段和 Token 用量。点左右箭头切换四张图表。 |
 | **额度用完了怎么办？** | 为长任务开启[额度恢复续跑](#3-额度恢复续跑什么时候触发)，恢复后自动向原对话发送「继续」或自定义消息。 |
 
 <details>
@@ -109,7 +109,7 @@
 
 首次安装默认开启 **极简模式、30 秒刷新、自动更新、用量图表和用量统计面板**。倒计时可视化、English UI 和 API 栏默认关闭。升级或重装时保留已有设置。
 
-在「官方订阅 → 设置」里可切换普通模式（最多 8 项）或极简模式（最多 14 项）。关闭「30 秒刷新」后，订阅和 API 每 60 秒刷新一次。开启自动更新后，监视器会定期检查 GitHub 正式版，校验通过后自动安装。可在同一处关闭。
+在「官方订阅 → 设置」里可切换普通模式（最多 8 项）或极简模式（最多 14 项）。关闭「30 秒刷新」后，订阅和 API 每 60 秒刷新一次。开启自动更新后，运行中的监视器每 12 小时检查一次 GitHub 正式版，校验通过后自动安装。可在同一处关闭。
 
 ## 3. 额度恢复续跑什么时候触发
 
@@ -131,8 +131,9 @@
 <summary>更多数据源与读数说明</summary>
 
 - **官方订阅**　「今日 Token」统计本机订阅用量，「近7天 Token」和累计值以官方汇总为基准。Pro 的 5 小时项显示 `--`，请看 7 天窗口。红灯表示本次读取失败，显示的可能是上次成功值。
-- **社区预测**　[Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 提供重置概率、预告和 Tibo 动态（`latestTiboActivity`），仅供参考。动态标题右侧显示发布时间，正文下方可打开 X 原帖。点击标题旁的 ↻ 同时刷新预测和动态。重启时先显示最近 24 小时内保存的数据。
-- **AI 日报与实时热点**　在预测栏下方点击标题切换，监视器记住上次选择。点击双箭头进入展开阅读，日报在上、热点在下，两份列表可独立滚动。点返回或按 Esc 回到原位置。
+- **社区预测**　[Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 提供未来 12、24、48、72 小时的统计概率。四个百分比保持原值，单独显示公开预告。
+- **重置预告与 Tibo 动态**　有新预告时，监视条右侧会出现小铃铛。点击铃铛或监视条展开详情，所有对话中这条提醒都会消失，预告仍可在面板查看。优先读取 [AIHOT](https://aihot.news/codex-reset) 收录的发帖和回复，与 [Did Codex Reset](https://didcodexreset.com/) 核对同一条预告，并保留原预测源的 `latestTiboActivity` 作为补充。悬停预告可查看原文、时间范围和来源。标有「预计」的时段由 AIHOT 推算。个人额度以「官方订阅」为准。点 Tibo 动态标题旁的双箭头展开阅读，点「打开 X」查看原帖。
+- **AI 日报与实时热点**　在预测栏下方点击标题切换，监视器记住上次选择。点击双箭头进入展开阅读，日报在上、热点在下，两份列表可独立滚动。两种阅读视图都保持主面板的大小和位置，点返回或按 Esc 回到原处。
   - 日报优先使用 [AIHOT](https://aihot.news/about) 每天北京时间 8 点发布的内容，每 2 小时补充滚动精选。当期不可用时依次尝试 [AI225](https://daily.ai225.com/about) 和 [60s API](https://60s.viki.moe/)。悬停日期查看数据源，悬停标题查看摘要、分类、重要性、推荐理由等已有信息。
   - 实时热点按 [AIHOT 热点榜](https://aihot.news/hot) 显示前 10 名。仅在查看热点时每 5 分钟检查一次。悬停可查看排名变化、来源和最新动态时间，点击可打开经校验的原文或 AIHOT 详情页。
 - **第三方 API**　默认隐藏。在「设置」中打开「API 栏」，点击对应栏目的「配置」。API 账户可查账户余额和请求日志，首次配置需服务地址、数字用户 ID、访问令牌和累计 Token 基准。API Key 可查单个密钥的限额、到期时间和请求状态，取决于服务商接口。请在[本机配置面板](docs/images/configure-api-key.png)填写密钥，由 Windows DPAPI 加密保存，切勿发到聊天里。
@@ -187,7 +188,7 @@
       社区预测数据
     </td>
     <td colspan="3" valign="middle">
-      特别感谢 <a href="https://github.com/gussuri/codex-reset-observatory"><strong>Codex Reset Observatory</strong></a> 项目提供公开接口。监视器通过该接口展示额度重置概率、重置预告和 Tibo 的最新动态。
+      特别感谢 <a href="https://github.com/gussuri/codex-reset-observatory"><strong>Codex Reset Observatory</strong></a> 提供重置概率、预告方式和 Tibo 动态，感谢 <a href="https://didcodexreset.com/api.html"><strong>Did Codex Reset</strong></a> 提供公开预告与完成记录。
     </td>
   </tr>
   <tr>
@@ -196,7 +197,7 @@
   </tr>
   <tr>
     <td align="center"><strong>AI 日报与热点</strong><br>资讯来源</td>
-    <td colspan="3">感谢数字生命卡兹克的 <a href="https://aihot.news/agent?tab=api"><strong>AIHOT</strong></a> 提供日报、滚动精选和热点榜，感谢 <a href="https://daily.ai225.com/about"><strong>AI225</strong></a> 提供中文日报、摘要与重要性信息，感谢 <a href="https://github.com/vikiboss"><strong>@vikiboss</strong></a> 维护的 <a href="https://github.com/vikiboss/60s"><strong>60s API</strong></a> 提供备用资讯接口。原文归各作者和发布方所有。</td>
+    <td colspan="3">感谢数字生命卡兹克的 <a href="https://aihot.news/agent?tab=api"><strong>AIHOT</strong></a> 提供日报、滚动精选、热点榜、Tibo 动态及重置预告与推算时段，感谢 <a href="https://daily.ai225.com/about"><strong>AI225</strong></a> 提供中文日报、摘要与重要性信息，感谢 <a href="https://github.com/vikiboss"><strong>@vikiboss</strong></a> 维护的 <a href="https://github.com/vikiboss/60s"><strong>60s API</strong></a> 提供备用资讯接口。原文归各作者和发布方所有。</td>
   </tr>
 </table>
 

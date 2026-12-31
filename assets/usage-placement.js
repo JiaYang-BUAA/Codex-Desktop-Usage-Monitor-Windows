@@ -345,7 +345,8 @@
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
     host.dataset.anchor = inlineInputs.length ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
-    host.dataset.compact = String(available < 210);
+    // Leave room for the usual three readings before showing the bell's text.
+    host.dataset.compact = String(available < 280);
     host.hidden = available < MIN_BAR_WIDTH;
     return {
       ok: !host.hidden,

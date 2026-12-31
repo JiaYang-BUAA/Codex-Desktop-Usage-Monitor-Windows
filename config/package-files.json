@@ -52,6 +52,7 @@
   "scripts/usage-client.mjs",
   "scripts/usage/scheduling.mjs",
   "scripts/usage/history.mjs",
+  "scripts/usage/reset-notices.mjs",
   "scripts/usage/credits.mjs",
   "scripts/usage/backfill.mjs",
   "scripts/validate-provider.mjs",

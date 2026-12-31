@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import newsLink from "../assets/usage-news-link.cjs";
 import { UsageHistory, quotaWindowId } from "./usage/history.mjs";
+import { ResetNotices } from "./usage/reset-notices.mjs";
 import { CreditLedger, creditBalance, creditMetric } from "./usage/credits.mjs";
 import {
   LOCAL_TOKEN_ACTIVE_SCAN_MS,
@@ -3499,6 +3500,21 @@ function saveForecastCache(file, view, raw) {
   } catch { /* The live feed also works without a writable cache. */ }
 }
 
+async function fetchResetJson(fetchImpl, url, signal, limit) {
+  const response = await fetchImpl(url, {
+    method: "GET", credentials: "omit", redirect: "error", headers: { Accept: "application/json" },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+  });
+  if (!response?.ok) {
+    const retry = response?.headers?.get?.("retry-after");
+    const retryAt = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+    throw Object.assign(Error("Reset feed unavailable"), { retryAt: Number.isFinite(retryAt) ? retryAt : null });
+  }
+  const type = response.headers.get("content-type");
+  if (type && !/^application\/json\b/i.test(type)) throw Error("Invalid reset feed");
+  return JSON.parse(await readLimitedResponseText(response, "重置预测与预告", limit));
+}
+
 export class ResetForecastClient {
   constructor({
     fetchImpl = globalThis.fetch,
@@ -3536,17 +3552,7 @@ export class ResetForecastClient {
       if (controller.signal.aborted) return this.view;
       let next;
       try {
-        const response = await this.fetchImpl(RESET_FORECAST_URL, {
-          method: "GET",
-          credentials: "omit",
-          headers: { Accept: "application/json" },
-          redirect: "error",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-        });
-        if (!response?.ok) throw new Error(`HTTP ${response?.status || 0}`);
-        const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase();
-        if (contentType && !contentType.includes("application/json")) throw new Error("响应不是 JSON");
-        const payload = JSON.parse(await readLimitedResponseText(response, "重置概率预测接口"));
+        const payload = await fetchResetJson(this.fetchImpl, RESET_FORECAST_URL, controller.signal);
         if (controller.signal.aborted) return this.view;
         next = normalizeResetForecastView(payload, {
           now: this.now(),
@@ -3915,6 +3921,10 @@ export class CombinedUsageClient {
       fetchImpl: forecastFetch, managed: true, onUpdate: () => this.emit({ feedsOnly: true }),
       cachePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "reset-forecast.json") : null,
     });
+    this.notices = new ResetNotices({
+      request: (url, signal, limit) => fetchResetJson(forecastFetch, url, signal, limit),
+      onUpdate: () => this.emit({ feedsOnly: true }),
+    });
   }
 
   checkTopics(force = false) {
@@ -3926,6 +3936,7 @@ export class CombinedUsageClient {
     const now = Date.now();
     if (!feed || feed.controller || now - this.feedRequests[kind] < 10000) return;
     this.feedRequests[kind] = now;
+    if (kind === "forecast") this.notices?.refresh()?.catch(() => {});
     feed.refresh({ force: true }).catch(() => {});
     this.emit({ feedsOnly: true });
   }
@@ -3950,7 +3961,8 @@ export class CombinedUsageClient {
         official: toOfficialUsageSource(officialView, Date.now(), this.refreshMs),
         "api-account": this.accountView,
         [this.apiView.id]: this.apiView,
-        "reset-forecast": { ...this.forecast?.view, refreshing: !!this.forecast?.controller,
+        "reset-forecast": { ...this.forecast?.view, ...this.notices?.summary(this.forecast?.view),
+          refreshing: !!this.forecast?.controller || !!this.notices?.controller,
           hotTopics: { ...this.dailyNews?.topics, refreshing: !!this.dailyNews?.topicController },
           dailyNews: { ...this.dailyNews?.view, refreshing: !!this.dailyNews?.controller } },
       },
@@ -3999,6 +4011,7 @@ export class CombinedUsageClient {
       this.nextRefreshAt = Date.now() + this.refreshMs;
       this.emit();
       this.dailyNews.refresh().catch(() => {});
+      this.notices?.refresh()?.catch(() => {});
       Promise.all([this.official.refresh(), this.account.refresh(), this.api.refresh(), this.forecast.refresh()]).catch(() => {});
     }, this.refreshMs);
     this.timer.unref?.();
@@ -4007,6 +4020,7 @@ export class CombinedUsageClient {
 
   async start() {
     this.dailyNews.refresh().catch(() => {});
+    this.notices.refresh()?.catch(() => {});
     await Promise.all([this.official.start(), this.localOfficial.start(), this.account.start(), this.api.start(), this.forecast.start()]);
     this.scheduleRefresh();
   }
@@ -4015,6 +4029,7 @@ export class CombinedUsageClient {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.dailyNews.stop();
+    this.notices.stop();
     await Promise.all([this.official.stop(), this.localOfficial.stop(), this.account.stop(), this.api.stop(), this.forecast.stop()]);
     this.history?.flush(true);
   }
@@ -4091,7 +4106,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.1" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.2" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");

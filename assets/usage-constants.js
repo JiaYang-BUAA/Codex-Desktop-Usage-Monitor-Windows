@@ -2,7 +2,7 @@
   const registry = window.__CODEX_USAGE_MONITOR_MODULES__ ||= {};
   registry.constants = Object.freeze({
     newsLink: registry.newsLink || (() => null),
-    VERSION: "3.7.1",
+    VERSION: "3.7.2",
     STATE_KEY: "__CODEX_USAGE_MONITOR_STATE__",
     USAGE_KEY: "__CODEX_USAGE_MONITOR__",
     HOST_ID: "codex-usage-monitor",

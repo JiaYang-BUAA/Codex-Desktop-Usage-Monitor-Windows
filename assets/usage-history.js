@@ -24,13 +24,22 @@
     .usage-activity{--activity-0:#eee9f8;--activity-1:#d4c8ee;--activity-2:#ad97db;--activity-3:#8163b9;--activity-4:#50318a;
       --activity-missing:#e8e6ee;--activity-stripe:#d1cedc;box-sizing:border-box;width:100%;margin-top:10px;
       padding:9px 10px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:8px;font-size:11px;line-height:1.5}
-    .usage-chart-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
-    .usage-chart-nav{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
+    .usage-chart-toolbar{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;margin-bottom:6px}
+    [data-chart-heading]{padding-inline-end:10px;border-inline-end:1px solid color-mix(in srgb,currentColor 42%,transparent);line-height:1.1;white-space:nowrap}
+    .usage-chart-titles{display:grid;align-items:center}
+    .usage-chart-greeting{display:none}
+    @container (min-width:540px){
+      .usage-chart-toolbar{display:flex}
+      .usage-chart-titles{flex:1;min-width:0}
+      .usage-chart-greeting{display:flex;align-items:center;gap:5px;margin-right:5px;font-weight:600;white-space:nowrap;color:light-dark(#b54b37,#ffad92)}
+    }
+    @container (max-width:589px){.usage-chart-greeting:lang(en){display:none}}
+    .usage-chart-nav{display:flex;align-items:center;gap:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
     .usage-chart-nav button{min-height:24px;min-width:26px;padding:1px 4px;font-size:14px;line-height:1}
     .usage-chart-nav button[aria-disabled="true"]{opacity:.35;cursor:default}
     .usage-chart-track{display:grid;grid-template-areas:"chart"}
     .usage-chart-slide{grid-area:chart;display:flex;flex-direction:column;min-width:0;padding:2px 2px 6px;box-sizing:border-box}
-    .usage-chart-slide[inert]{visibility:hidden}
+    .usage-chart-slide[inert],.usage-activity-title[inert]{visibility:hidden}
     .usage-chart-slide .usage-activity-detail{min-height:16px;margin-top:auto;padding-top:5px}
     .usage-stat-columns{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;align-items:end;margin-top:10px;position:relative}
     .usage-stat-column{appearance:none;min-width:0;background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:0;text-align:center}
@@ -51,8 +60,8 @@
     .usage-token-parts{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;margin:10px 0;font-variant-numeric:tabular-nums}
     .usage-token-parts dd{margin:0;text-align:right}.usage-token-parts i{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:5px}
     @media(prefers-color-scheme:dark){.usage-cache-plot svg{color:#75d0b9}}
-    .usage-activity-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 10px}
-    .usage-activity-title strong{font-size:12px}.usage-activity-meta,.usage-activity-key{opacity:.76}
+    .usage-activity-title{grid-area:1/1;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 9px;min-width:0}
+    .usage-activity-meta,.usage-activity-key{opacity:.76}
     .usage-activity-grid{display:grid;gap:3px;margin-top:5px;padding:3px 2px}
     .usage-activity-row{display:grid;grid-template-columns:28px repeat(24,minmax(0,1fr));align-items:center;gap:2px}
     .usage-activity-axis{font-size:9px;text-align:center;opacity:.72}
@@ -94,9 +103,18 @@
     .usage-earned>span>span:last-child{text-align:right;opacity:.8;font-variant-numeric:tabular-nums}
     .usage-title:hover + .usage-title-tip,.usage-titles:not(:has(.usage-title:hover)) .usage-title:focus-visible + .usage-title-tip{display:block}
     @container (max-width:440px){
+      .usage-chart-toolbar{font-size:10px;gap:6px}
+      [data-chart-heading]{padding-inline-end:6px}
+      .usage-activity-title,.usage-chart-nav{column-gap:5px}
+      .usage-activity-meta{font-size:9px}
       .usage-title{padding-inline:4px;gap:3px}
       .usage-titles{gap:4px}
       .usage-title-tip{left:auto;right:0;transform:none}
+    }
+    @container (max-width:310px){
+      [data-chart-heading]{padding:0;border:0}
+      .usage-chart-nav{grid-column:3}
+      .usage-chart-titles{grid-area:2/1/3/-1}
     }
     @container (max-width:410px){.usage-titles[lang="en"]{grid-template-columns:repeat(2,max-content)}}
     @container (max-width:369px){.usage-titles{grid-template-columns:repeat(2,max-content)}}
@@ -423,10 +441,11 @@
         const detail = value !== null ? `${tokenDetail(value, english)} Token`
           : skipped ? text("本地时钟跳过此小时", "Hour skipped by local clock")
           : future ? text("时段未到", "Hour has not started") : text("无采集记录", "No record");
-        const label = `${date} ${String(hour).padStart(2, "0")}:00 · ${esc(detail)}`;
+        const period = `${date} ${String(hour).padStart(2, "0")}:00-${String(hour + 1).padStart(2, "0")}:00`;
+        const description = esc(detail);
         const slot = index * 24 + hour;
         return `<button type="button" class="usage-activity-cell" data-level="${level}" data-activity-slot="${slot}"
-          tabindex="${String(slot) === selectedIndex ? 0 : -1}" title="${label}" aria-label="${label}"></button>`;
+          tabindex="${String(slot) === selectedIndex ? 0 : -1}" title="${period}\n${description}" aria-label="${period} · ${description}"></button>`;
       }).join("");
       return `<div class="usage-activity-row"><span class="usage-activity-day">${date}</span>${hours}</div>`;
     }).join("");
@@ -522,10 +541,14 @@
 
   function selectChart(card, index) {
     const track = card.querySelector(".usage-chart-track");
+    const titles = card.querySelector(".usage-chart-titles").children;
     const slides = Array.from(track.children);
     const selected = Math.max(0, Math.min(index, slides.length - 1));
     card.dataset.chart = String(selected);
-    slides.forEach((slide, i) => { slide.toggleAttribute("inert", i !== selected); });
+    slides.forEach((slide, i) => {
+      slide.toggleAttribute("inert", i !== selected);
+      titles[i].toggleAttribute("inert", i !== selected);
+    });
     card.querySelector("[data-chart-count]").textContent = `${selected + 1} / ${slides.length}`;
     card.querySelector('[data-chart-step="-1"]').setAttribute("aria-disabled", String(selected === 0));
     card.querySelector('[data-chart-step="1"]').setAttribute("aria-disabled", String(selected === slides.length - 1));
@@ -549,7 +572,8 @@
     if (!card) {
       card = document.createElement("section");
       card.className = "usage-activity";
-      card.innerHTML = `<div class="usage-chart-toolbar"><strong data-chart-heading></strong><div class="usage-chart-nav">
+      card.innerHTML = `<div class="usage-chart-toolbar"><strong data-chart-heading></strong><div class="usage-chart-titles"></div>
+        <span class="usage-chart-greeting"><span></span><img alt="" width="22" height="22" style="border-radius:50%" src="data:image/webp;base64,UklGRrwCAABXRUJQVlA4ILACAADQDQCdASogACAAPl0kjUWjoiEb9AA4BcSygFiGSjWi5Ac7D4K9hco1e5VBX+L/3z8wOYDuL/8Lxg0aH0gfFr/c+RT53/3P9y+AH+Pf0T/P/mt3o/Rj/YAuo0xzhWnLAd/cUTwHxtPfa30u53k2A30lh92S9e/nsAD+zgeGeJGNnrfErb6b+l+R7M9UgY+JnVO7KNOjBtWt2O63W65ln/udTJazlZb/iY/z6WXtjyIhxG9WfyJT67U4RQ2C8xi6SsyWdbbb61Dsf9KARZ5+eq/xltjgfEAHCXbTs77G7tXTisYYTCSklRJjX62gFkES977YfazJXqsnyfwr0k7v0bMWyJ/H/K/U52CYo671dGJ4/Sv18zidnB8bqdN7w/svnZG+196e8zvd0iO6IGLnz59WLf/+Cebmi7vRVSPNkh7MvviDEZkJ6OTj/COHr5z8vgMS3OLqp96dQRYinsTxe9xx1//kUSbSGtACgTp8oZfdzHfDW3v5FDbZ0dS0SNHP99+Sp8+Yr+9P3Pl18hYgUv9mXfPD8jW7dkhdYBWZ45iDkT9niY+Ahm/JGEOo8B7MKleJPaA/O8/F75z6yw7mjwP/TJ/4Kdveh/viKw3yJN2cjsmeAP0zBxH7/4xRwjctYxMoniztiNT8ZdpbE6GwHZU8uCDP3VnB9kmxUSBe6m8PE2iE99AyVZOuVIxAD+4E/vIkrrabOz4NeC2kFa7QT8UY4SU3o1FDvjyqQmKMLj9VKcIFx8niV97Wp5o2HM06cnju/F9KMGDtkgp41UxPQ8ooV2h9FElNOIcDjpf0UpljwXp6tD3mDitBBLx2PvcdI/o/SIEGLLE11s3H4Pxl9Jc04/ttpERmuN7jEs9vB/F0t9cgv8rMPLK/6T2a/9taVCp3iAOw4uBiHYIVA0aIMAAA"></span><div class="usage-chart-nav">
         <button type="button" class="usage-history-button" data-chart-step="-1">‹</button>
         <span data-chart-count aria-live="polite"></span>
         <button type="button" class="usage-history-button" data-chart-step="1">›</button></div></div>
@@ -573,8 +597,10 @@
     }
     const text = (zh, en) => english ? en : zh;
     const heading = text("近 7 天用量图表", "Usage charts · 7 days");
+    card.lang = text("zh-CN", "en");
     card.setAttribute("aria-label", heading);
     card.querySelector("[data-chart-heading]").textContent = heading;
+    card.querySelector(".usage-chart-greeting span").textContent = text("新年快乐！", "Happy New Year!");
     card.querySelector('[data-chart-step="-1"]').setAttribute("aria-label", text("上一张图表", "Previous chart"));
     card.querySelector('[data-chart-step="1"]').setAttribute("aria-label", text("下一张图表", "Next chart"));
     const focus = shadow.activeElement;
@@ -591,6 +617,8 @@
     ];
     const track = card.querySelector(".usage-chart-track");
     track.innerHTML = markup.map(content => `<section class="usage-chart-slide">${content}</section>`).join("");
+    // Stack all four captions in the toolbar so paging never moves the navigation.
+    card.querySelector(".usage-chart-titles").replaceChildren(...track.querySelectorAll(".usage-activity-title"));
     card.dataset.signature = signature;
     selectChart(card, index);
     if (focus?.dataset.activitySlot !== undefined) track.querySelector(`[data-activity-slot="${focus.dataset.activitySlot}"]`)?.focus({ preventScroll: true });

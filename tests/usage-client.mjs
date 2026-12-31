@@ -7,6 +7,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync,
 import os from "node:os";
 import path from "node:path";
 import { usageForWindow } from "../scripts/injector.mjs";
+import { ResetNotices } from "../scripts/usage/reset-notices.mjs";
 import {
   ApiAccountUsageClient,
   ApiUsageClient,
@@ -3371,6 +3372,87 @@ assert.equal(normalizeResetForecastView({ schemaVersion: "bad" }, { previous: fo
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
+// Two sites can refer to the same Tibo reply. A time inferred by the
+// publisher is distinct from the day Tibo mentioned and from quota data.
+{
+  let now = Date.parse("2026-12-29T09:00:00Z"), revision = "first", offline = false;
+  const url = "https://x.com/thsottiaux/status/123456789";
+  const post = { id: "123456789", author: "thsottiaux", url, publishedAt: "2026-12-29T00:58:05Z",
+    text: "明天再重置", originalText: "Another reset tomorrow" };
+  const from = "2026-12-29T08:00:00Z", through = "2026-12-30T08:00:00Z";
+  const event = { type: "direct_reset", status: "announced", posts: [post],
+    schedule: { precision: "date", from, through },
+    estimate: { basis: "model", from: "2026-12-30T00:00:00Z", through: "2026-12-30T05:30:00Z" } };
+  const other = { kind: "reset_scheduled", scheduleState: "pending", id: post.id, resetType: "global",
+    source: { origin: "x", postId: post.id, url, handle: post.author }, announcedAt: post.publishedAt,
+    text: post.originalText, schedulePrecision: "date", scheduleWindow: { startAt: from, endAt: through } };
+  const did = { ok: true, data: { nextScheduled: other } };
+  const hot = { schemaVersion: 1, events: [event], activities: [
+    { ...post, url: "https://example.com", publishedAt: from }, { ...post, author: "other", publishedAt: from }, post,
+  ] };
+  const calls = [];
+  const client = new ResetNotices({ now: () => now, onUpdate: () => assert.equal(client.controller, null),
+    request: async (endpoint, signal) => {
+      calls.push(endpoint);
+      if (offline) throw Error("offline");
+      if (endpoint.startsWith("https://didcodexreset.com/")) return did;
+      if (endpoint.endsWith("/status")) return { schemaVersion: 1, product: "codex", revision };
+      return { ...hot, revision };
+    },
+  });
+  const base = { latestActivity: { text: "Older", createdAt: now - 36000000 }, metrics: forecastView.metrics };
+  const refresh = async () => {
+    now += 600000;
+    await client.refresh();
+    return client.summary(base);
+  };
+  await Promise.all([client.refresh(), client.refresh()]);
+  const first = client.summary(base);
+  assert.equal(first.latestActivity.text, post.text);
+  assert.equal(first.resetNotice.corroborated, true);
+  assert.equal(first.resetNotice.through, Date.parse(through));
+  assert.equal(first.resetNotice.estimateFrom, Date.parse(event.estimate.from));
+  assert.deepEqual(Object.keys(first).sort(), ["latestActivity", "resetNotice"]);
+  assert.equal(client.summary({ latestActivity: { text: "new", createdAt: now } }).latestActivity.text, "new");
+  await client.refresh();
+  assert.equal(calls.length, 2);
+  assert.equal((await refresh()).resetNotice.corroborated, true);
+  assert.equal(calls.filter(url => url.endsWith("/recent")).length, 1);
+  assert.equal(calls.filter(url => url.endsWith("codex-resets/status")).length, 1);
+  did.data.nextScheduled = null;
+  assert.equal((await refresh()).resetNotice.corroborated, false);
+  revision = "confirmed";
+  event.status = "confirmed";
+  did.data.nextScheduled = other;
+  assert.equal((await refresh()).resetNotice, null, "a lagging schedule cannot revive a confirmed reset");
+  revision = "banked";
+  Object.assign(event, { status: "announced", type: "reset_credit" });
+  event.estimate.through = "2027-01-01T00:00:00Z";
+  const banked = (await refresh()).resetNotice;
+  assert.equal(banked.kind, "banked");
+  assert.equal(banked.corroborated, false);
+  assert.equal(banked.estimateThrough, null);
+  offline = true;
+  assert.equal((await refresh()).resetNotice.stale, true);
+  now = Date.parse(through);
+  assert.equal(client.summary(base).resetNotice, null);
+  now += 86400000;
+  assert.equal(client.summary(base).latestActivity, base.latestActivity);
+
+  now = Date.parse(from);
+  const fallback = new ResetNotices({ now: () => now, onUpdate() {}, request: async endpoint => {
+    if (endpoint.includes("aihot.news")) throw Error("unavailable");
+    return did;
+  } });
+  await fallback.refresh();
+  assert.equal(fallback.summary().resetNotice.provider, "Did Codex Reset");
+  assert.equal(fallback.summary().latestActivity.sourceUrl, url);
+  assert.equal(fallback.summary().resetNotice.estimateFrom, null);
+  did.data.latestGlobal = { kind: "reset_completed", id: "manual:" + post.id };
+  now += 600000;
+  await fallback.refresh();
+  assert.equal(fallback.summary().resetNotice, null);
+}
 let forecastRequests = 0;
 const forecastUpdates = [];
 const forecastClient = new ResetForecastClient({

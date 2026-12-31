@@ -277,8 +277,25 @@ try {
   const {renderCharts} = w.__CODEX_USAGE_MONITOR_MODULES__.history;
   host.dataset.open = 'true';
   renderCharts(host, data, false, true);
+  const toolbar = host.shadowRoot.querySelector('.usage-chart-toolbar');
+  const caption = () => toolbar.querySelector('.usage-activity-title:not([inert])');
+  assert.equal(toolbar.querySelector('[data-chart-heading]').textContent, '近 7 天用量图表');
+  const greeting = toolbar.querySelector('.usage-chart-greeting');
+  assert.equal(greeting.textContent.trim(), '新年快乐！');
+  assert.ok(greeting.lastElementChild.matches('img[alt=""][src^="data:image/webp;base64,"]'));
+  assert.equal(host.shadowRoot.querySelector('.usage-chart-slide .usage-activity-title'), null);
+  assert.equal(caption().querySelector('strong').textContent, '小时活跃度');
+  assert.match(caption().querySelector('.usage-activity-meta').textContent, /个小时有记录/);
+  for (const label of ['每日 Token', 'Token 构成', '缓存命中率']) {
+    toolbar.querySelector('[data-chart-step="1"]').click();
+    assert.equal(toolbar.querySelectorAll('.usage-activity-title:not([inert])').length, 1);
+    assert.equal(caption().querySelector('strong').textContent, label);
+    assert.equal(!!caption().querySelector('.usage-activity-meta'), label !== 'Token 构成');
+  }
+  for (let i = 0; i < 3; i++) toolbar.querySelector('[data-chart-step="-1"]').click();
+  assert.equal(caption().querySelector('strong').textContent, '小时活跃度');
   host.shadowRoot.querySelector('[data-chart-step="1"]').click();
-  const daily = () => host.shadowRoot.querySelector('.usage-chart-slide:not([inert]) .usage-activity-meta').textContent;
+  const daily = () => caption().querySelector('.usage-activity-meta').textContent;
   assert.match(daily(), /500/);
   entry.click();
   const newer = {...data, updatedAt: now + 5, tokenBuckets:[{start:sampleTime,totalTokens:875}]};
@@ -312,6 +329,11 @@ try {
   assert.deepEqual(titles([...repeated(three, [22]), ...repeated(allDays,[0]).map(b => ({...b,totalTokens:0})),
     bucket(-1,0), bucket(7,1), bucket(0,22), bucket(0,22,99999999)]), ['探索中','探索中']);
   assert.deepEqual(titles(repeated(five,[9,10,11,13,14,16,17])), ['标准打工人','朝九晚五']);
+  const slot = index => host.shadowRoot.querySelector(`[data-activity-slot="${index}"]`);
+  assert.match(slot(0).title, /00:00-01:00\n无采集记录$/);
+  assert.match(slot(13).title, /13:00-14:00\n10 Token$/);
+  slot(13).dispatchEvent(new w.MouseEvent("mouseover", { bubbles: true }));
+  assert.match(host.shadowRoot.querySelector(".usage-activity-detail").textContent, /13:00-14:00 · 10 Token$/);
   const nights = [...repeated(three,[22,23]), ...repeated([1,2,3],[0,1])];
   assert.equal(titles(nights)[0], '夜猫子');
   const [schedule, rhythm] = titleNodes();
@@ -324,13 +346,16 @@ try {
   assert.ok(!schedule.closest('[aria-hidden="true"]'), 'titles stay outside the decorative legend');
   schedule.focus();
   assert.deepEqual(titles(repeated(allDays,[22,23]), true), ['Night owl','Perfect week']);
+  assert.equal(host.shadowRoot.querySelector('.usage-activity-title:not([inert]) strong').textContent, 'Hourly activity');
+  assert.equal(host.shadowRoot.querySelector('.usage-chart-greeting').textContent.trim(), 'Happy New Year!');
   assert.equal(host.shadowRoot.activeElement, titleNodes()[0], 'a data refresh retains focus on the same dimension');
   assert.match(tipFor(titleNodes()[0]).textContent, /22:00–02:00/);
   for (const node of titleNodes().slice(0,2)) assert.equal(tipFor(node).querySelector('small'), null);
   assert.match(tipFor(titleNodes()[1]).textContent, /Work rhythm/);
   const hour = host.shadowRoot.querySelector('[data-activity-slot="22"]');
   hour.focus();
-  assert.match(host.shadowRoot.querySelector('.usage-activity-detail').textContent, /22:00/);
+  assert.match(host.shadowRoot.querySelector('.usage-activity-detail').textContent, /22:00-23:00 · 10 Token$/);
+  assert.match(slot(23).title, /23:00-24:00\n10 Token$/);
   assert.equal(titleNodes().length, 4);
   assert.equal(host.shadowRoot.querySelectorAll('[data-activity-slot][tabindex="0"]').length, 1);
   assert.equal(host.shadowRoot.querySelectorAll('.usage-chart-slide[inert] [data-title]').length, 0);

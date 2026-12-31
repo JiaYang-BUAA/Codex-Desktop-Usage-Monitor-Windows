@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
-export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 export const MAX_RELEASE_BYTES = 64 * 1024 * 1024;
 const MAX_RELEASE_METADATA_BYTES = 1024 * 1024;
 export const RELEASE_API_URL = "https://api.github.com/repos/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest";

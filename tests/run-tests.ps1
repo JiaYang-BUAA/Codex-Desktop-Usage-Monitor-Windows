@@ -55,6 +55,7 @@ foreach ($file in $powerShellFiles) {
 }
 
 $javascriptFiles = @(
+  'scripts\usage\reset-notices.mjs',
   'assets\usage-news-link.cjs',
   'assets\usage-pricing.cjs', 'assets\usage-details.js', 'scripts\usage\turns.mjs', 'tests\dashboard-details.mjs', 'tests\pricing.test.mjs',
   'scripts\desktop-recovery.mjs',
@@ -254,7 +255,7 @@ if ($runtimeSource -notmatch 'Resolve-CodexUsageRunnableCliPath') { throw 'Store
 if ($runtimeSource -notmatch '-ExecutionPolicy Bypass') { throw 'Hidden launcher execution-policy bypass is missing.' }
 if ($runtimeSource -notmatch 'exitCode = shell\.Run\(command, 0, True\)') { throw 'Hidden launcher exit-code capture is missing.' }
 if ($runtimeSource -notmatch 'launcher-error\.log') { throw 'Hidden launcher bootstrap log contract is missing.' }
-if ($runtimeSource -notmatch 'release-assets\.githubusercontent\.com' -or $runtimeSource -notmatch 'SHA-256' -or $runtimeSource -notmatch '24 \* 60 \* 60 \* 1000') { throw 'Automatic update verification and 24-hour schedule contract is missing.' }
+if ($runtimeSource -notmatch 'release-assets\.githubusercontent\.com' -or $runtimeSource -notmatch 'SHA-256' -or $runtimeSource -notmatch 'UPDATE_CHECK_INTERVAL_MS = 12 \* 60 \* 60 \* 1000') { throw 'Automatic update verification and 12-hour schedule contract is missing.' }
 if ($runtimeSource -match 'fetch\(API_URL' -or $runtimeSource -match 'checkForUpdate') { throw 'Renderer-side update checks must not remain active.' }
 
 $githubDirectory = Join-Path $root '.github'
