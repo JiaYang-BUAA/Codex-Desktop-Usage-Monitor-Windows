@@ -9,15 +9,27 @@
 
 图中从左到右依次是 **当前会话累计 Token、综合缓存命中率、5 小时剩余额度、距重置、综合输出速度、首字延迟**。点击监视条，按想要的顺序勾选指标即可调整。
 
-查看官方订阅和本机用量 **无需 API Key**。本项目是非官方项目。
+登录 Codex 后即可查看官方订阅和本机用量，**无需额外配置**。本项目是非官方项目。
 
 [让 Codex 帮我安装](#1-三步开始使用) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest) · [更新日志](CHANGELOG.md)
 
+> [!IMPORTANT]
+> **从 v3.8.0 起，第三方 API 账户和 API Key 用量监控已下线。** 仍需查询第三方余额、密钥限额或请求记录，请[下载 v3.7.2 Windows 安装包](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/download/v3.7.2/codex-usage-monitor-windows-3.7.2.zip)。官方订阅、本机会话统计和按 API 单价计算的人民币费用估算继续提供。
+
+<details>
+<summary>如何留在 v3.7.2，避免自动升级</summary>
+
+- **已经在用监视器**　先到「官方订阅 → 设置」关闭「自动更新」。如果正在使用 v3.7.2，保留当前版本即可。如果已升级，请下载上面的 ZIP，解压后运行包内的 `install.ps1`，正常退出 Codex 后从桌面监视器快捷方式启动。
+- **首次安装**　v3.7.2 启动时会检查更新。建议首次启动监视器前暂时断网，关闭「自动更新」后再联网。
+- 在 v3.7.2 的「官方订阅 → 设置」中开启「API 栏」，按需重新勾选指标。新版会保留旧版的第三方凭据和账本，不再读取这些文件。详见 [v3.7.2 使用说明](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/blob/v3.7.2/README.md)。
+
+</details>
+
 ## 点开监视条，查看用量和速度
 
-![v3.7.0 展开面板，对比主 Agent 和子 Agent 的用量，查看重置倒计时、Tibo 动态、AI 日报和近 7 天小时活跃度](docs/images/monitor-expanded.png)
+![v3.8.0 展开面板，查看本会话和子 Agent 用量、官方订阅、重置预告、Tibo 动态、AI 日报及近 7 天小时活跃度](docs/images/monitor-expanded.png)
 
-*展开面板使用 v3.7.0，其余截图沿用 v3.5.7。截图在 Windows 模拟环境中渲染，用量、预测、动态、资讯和会话均为演示数据。面板勾选的六项与上方极简监视条一一对应。*
+*本文截图使用 v3.8.0 在 Windows 上离线渲染。用量、会话、预告和资讯均为演示数据。展开面板中勾选的六项与上方极简监视条一一对应。*
 
 **怎么看重置倒计时？** 图中 5 小时额度还剩 75%，再过 `4h30m` 重置。7 天额度还剩 64%，再过 `2d5h` 重置。悬停可查看本地日期和时刻。单独勾选「距重置」时，优先显示 5 小时窗口的倒计时，缺少该时间时显示 7 天窗口的倒计时。
 
@@ -49,7 +61,7 @@
 
 ## 在侧边栏回顾用量
 
-点击「插件」或「自动化」下方的 **用量统计**，查看 Token 趋势、小时热力图、项目与模型排行、订阅额度和会话明细。再次点击或按 Esc 关闭。入口默认显示，可在监视条的「设置 → 用量统计面板」中关闭。
+点击「插件」或「自动化」下方的 **用量统计**，查看 Token 趋势、小时热力图、项目与模型排行、订阅额度和会话明细。再次点击或按 Esc 关闭。入口默认显示，可在监视条的「设置 → 用量统计插件」中关闭。
 
 **会话明细** 支持按会话名称、项目或 ID 搜索。每个主会话包含它发起的子 Agent 用量，悬停 Token 可查看精确总量和主、子 Agent 小计。要和监视条的会话累计对照，请选择「全部」并清除日期筛选。
 
@@ -68,9 +80,9 @@
 <details>
 <summary>查看近 30 天用量统计和近一年活动热力图</summary>
 
-![用量统计的项目流向、活跃日历、小时与年度热力图和会话明细](docs/images/usage-dashboard.png)
+![用量统计插件显示近 30 天 Token 趋势、项目与模型流向、订阅额度、人民币费用估算、会话明细和年度热力图](docs/images/usage-dashboard.png)
 
-*示例中，近 30 天的本机用量为 4.72 亿 Token，当前会话累计 1.86 亿。侧栏的「订阅额度」保留具体重置时间，可与监视条倒计时对照。*
+*示例中，近 30 天的本机用量为 26.76 亿 Token，当前会话累计 1.86 亿。侧栏的「订阅额度」保留具体重置时间，可与监视条倒计时对照。*
 
 </details>
 
@@ -101,15 +113,17 @@
 点击监视条展开面板，**按想要的顺序勾选指标**，再点一次收起。鼠标悬停在名称或数值上，就能看到来源和计算方法。
 
 - **日常使用**　勾选「7 天剩余」「距重置」和「累计 Token」的综合列。原先勾选的「重置时间」会自动改为「距重置」，顺序不变。
-- **倒计时**　满一天显示天和小时，不足一天显示小时和分钟，最后一分钟显示 `<1m`。到点后显示 `--`，等待官方返回新的重置时间。无需打开「倒计时可视化」，该选项控制的是刷新进度环。
+- **倒计时**　满一天显示天和小时，不足一天显示小时和分钟，最后一分钟显示 `<1m`。到点后显示 `--`，等待官方返回新的重置时间。
 - **本会话**　所有对话都按综合、主 Agent、子 Agent 三列展示 Token、缓存命中率和输出速度。没有子 Agent 时，综合与主 Agent 的读数相同。每格都能单独勾选，切换对话时保留勾选和顺序。
 - **缓存和速度**　综合缓存命中率按各 Agent 的输入 Token 加权。三列「输出速度」各自按可计时的生成片段计算，并行生成的重叠时间只算一次。等工具执行或下一批输出时，读数保持不变。
 - **速度的深浅**　新一轮还没有数据时，淡色数字暂留上一轮速度。等待工具或回答结束时，最近的有效读数也会变淡。主 Agent 和子 Agent 分别判断，任一方恢复生成时，综合速度恢复正常颜色。首字延迟始终单独计时。
 - **观察长任务**　加上「上次回答消耗 Token」和「自动压缩上下文次数」。勾选「额度恢复续跑」左侧的方框，就能直接在监视条上开关续跑。
 
-首次安装默认开启 **极简模式、30 秒刷新、自动更新、用量图表和用量统计面板**。倒计时可视化、English UI 和 API 栏默认关闭。升级或重装时保留已有设置。
+首次安装使用中文界面，默认开启 **极简模式、自动更新、用量图表和用量统计插件**。升级或重装时保留已有设置。
 
-在「官方订阅 → 设置」里可切换普通模式（最多 8 项）或极简模式（最多 14 项）。关闭「30 秒刷新」后，订阅和 API 每 60 秒刷新一次。开启自动更新后，运行中的监视器每 12 小时检查一次 GitHub 正式版，校验通过后自动安装。可在同一处关闭。
+在「官方订阅 → 设置」里可切换普通模式（最多 8 项）或极简模式（最多 14 项）。开启自动更新后，监视器每 12 小时检查一次 GitHub 正式版，校验通过后自动安装。
+
+**用量自动更新**　会话日志有新内容时，监视器会合并 250 毫秒内的变化，只读取新增记录，每 30 秒再核对一次。官方订阅收到额度通知就更新，每 2 分钟主动核对一次。打开监视面板或「用量统计」时，如果上次查询已过去 30 秒，也会补查。
 
 ## 3. 额度恢复续跑什么时候触发
 
@@ -125,7 +139,7 @@
 
 支持官方队列的桌面端可在后台续跑。即使你正在查看其他对话，监视器也会核对队首消息和中断轮次，按需在后台加载原对话。显示「已排队」时请勿重复发送。
 
-手动开始新一轮或关闭开关会取消尚未投递的等待。倒计时归零和社区预测都不会触发续跑。[查看排队与重试说明](docs/troubleshooting.md#8-额度恢复后没有自动续跑)
+手动开始新一轮或关闭开关会取消尚未投递的等待。倒计时归零和社区预测都不会触发续跑。[查看排队与重试说明](docs/troubleshooting.md#6-额度恢复后没有自动续跑)
 
 <details>
 <summary>更多数据源与读数说明</summary>
@@ -136,7 +150,6 @@
 - **AI 日报与实时热点**　在预测栏下方点击标题切换，监视器记住上次选择。点击双箭头进入展开阅读，日报在上、热点在下，两份列表可独立滚动。两种阅读视图都保持主面板的大小和位置，点返回或按 Esc 回到原处。
   - 日报优先使用 [AIHOT](https://aihot.news/about) 每天北京时间 8 点发布的内容，每 2 小时补充滚动精选。当期不可用时依次尝试 [AI225](https://daily.ai225.com/about) 和 [60s API](https://60s.viki.moe/)。悬停日期查看数据源，悬停标题查看摘要、分类、重要性、推荐理由等已有信息。
   - 实时热点按 [AIHOT 热点榜](https://aihot.news/hot) 显示前 10 名。仅在查看热点时每 5 分钟检查一次。悬停可查看排名变化、来源和最新动态时间，点击可打开经校验的原文或 AIHOT 详情页。
-- **第三方 API**　默认隐藏。在「设置」中打开「API 栏」，点击对应栏目的「配置」。API 账户可查账户余额和请求日志，首次配置需服务地址、数字用户 ID、访问令牌和累计 Token 基准。API Key 可查单个密钥的限额、到期时间和请求状态，取决于服务商接口。请在[本机配置面板](docs/images/configure-api-key.png)填写密钥，由 Windows DPAPI 加密保存，切勿发到聊天里。
 
 </details>
 
@@ -144,62 +157,25 @@
 
 ## 贡献者
 
-<table>
-  <tr>
-    <td align="center" valign="top" width="25%">
-      <a href="https://github.com/jhaoclass">
-        <img src="https://avatars.githubusercontent.com/u/127275417?s=128" width="64" height="64" alt="jhaoclass"><br>
-        <strong>@jhaoclass</strong>
-      </a><br>
-      侧边栏用量统计<br>与会话分析<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/19">PR #19</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/20">PR #20</a>
-    </td>
-    <td align="center" valign="top" width="25%">
-      <a href="https://github.com/Cheap-Cheer">
-        <img src="https://avatars.githubusercontent.com/u/111098017?s=128" width="64" height="64" alt="Cheap-Cheer"><br>
-        <strong>@Cheap-Cheer</strong>
-      </a><br>
-      修复 Dot 输入框遮挡<br>改进 Credits 显示与估算<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17">PR #17</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/22">PR #22</a> · <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/25">PR #25</a>
-    </td>
-    <td align="center" valign="top" width="25%">
-      <a href="https://github.com/Peytonlukm">
-        <img src="https://avatars.githubusercontent.com/u/274372511?s=128" width="64" height="64" alt="Peytonlukm"><br>
-        <strong>@Peytonlukm</strong>
-      </a><br>
-      支持识别英文输入框<br>Work with ChatGPT<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13">PR #13</a>
-    </td>
-    <td align="center" valign="top" width="25%">
-      <a href="https://github.com/arccat-114">
-        <img src="https://avatars.githubusercontent.com/u/214633032?s=128" width="64" height="64" alt="arccat-114"><br>
-        <strong>@arccat-114</strong>
-      </a><br>
-      改进 PowerShell 7 下的<br>商店版 Codex 检测<br>
-      <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7">PR #7</a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="top" width="25%">
-      <a href="https://github.com/gussuri">
-        <img src="https://avatars.githubusercontent.com/u/212500155?s=128" width="64" height="64" alt="gussuri"><br>
-        <strong>@gussuri</strong>
-      </a><br>
-      社区预测数据
-    </td>
-    <td colspan="3" valign="middle">
-      特别感谢 <a href="https://github.com/gussuri/codex-reset-observatory"><strong>Codex Reset Observatory</strong></a> 提供重置概率、预告方式和 Tibo 动态，感谢 <a href="https://didcodexreset.com/api.html"><strong>Did Codex Reset</strong></a> 提供公开预告与完成记录。
-    </td>
-  </tr>
-  <tr>
-    <td align="center"><a href="https://github.com/Zaltana86"><strong>@Zaltana86</strong></a><br>逐轮统计与费用估算</td>
-    <td colspan="3">感谢 <a href="https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/26">PR #26</a> 提供逐轮用量、子任务归属和分项计价实现。本项目在用量统计中整合了这些能力。</td>
-  </tr>
-  <tr>
-    <td align="center"><strong>AI 日报与热点</strong><br>资讯来源</td>
-    <td colspan="3">感谢数字生命卡兹克的 <a href="https://aihot.news/agent?tab=api"><strong>AIHOT</strong></a> 提供日报、滚动精选、热点榜、Tibo 动态及重置预告与推算时段，感谢 <a href="https://daily.ai225.com/about"><strong>AI225</strong></a> 提供中文日报、摘要与重要性信息，感谢 <a href="https://github.com/vikiboss"><strong>@vikiboss</strong></a> 维护的 <a href="https://github.com/vikiboss/60s"><strong>60s API</strong></a> 提供备用资讯接口。原文归各作者和发布方所有。</td>
-  </tr>
-</table>
+| 开发者 | 主要贡献 | PR |
+| --- | --- | --- |
+| [<img src="https://avatars.githubusercontent.com/u/127275417?s=128" width="24" height="24" align="absmiddle" alt=""> @jhaoclass](https://github.com/jhaoclass) | 侧边栏用量统计与会话分析 | [#19](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/19) · [#20](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/20) |
+| [<img src="https://avatars.githubusercontent.com/u/83219669?s=128" width="24" height="24" align="absmiddle" alt=""> @Zaltana86](https://github.com/Zaltana86) | 逐轮用量明细、子任务归属与分项费用估算 | [#26](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/26) |
+| [<img src="https://avatars.githubusercontent.com/u/111098017?s=128" width="24" height="24" align="absmiddle" alt=""> @Cheap-Cheer](https://github.com/Cheap-Cheer) | 修复 Dot 输入框遮挡，改进 Credits 显示与估算 | [#17](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/17) · [#22](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/22) · [#25](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/25) |
+| [<img src="https://avatars.githubusercontent.com/u/274372511?s=128" width="24" height="24" align="absmiddle" alt=""> @Peytonlukm](https://github.com/Peytonlukm) | 识别英文界面的 Work with ChatGPT 输入框 | [#13](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/13) |
+| [<img src="https://avatars.githubusercontent.com/u/214633032?s=128" width="24" height="24" align="absmiddle" alt=""> @arccat-114](https://github.com/arccat-114) | 改进 PowerShell 7 对商店版 Codex 的检测 | [#7](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/pull/7) |
+
+### 数据来源与致谢
+
+感谢以下项目和维护者提供公开数据。资讯原文归各作者和发布方所有。
+
+| 项目 | 提供的数据 |
+| --- | --- |
+| [Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) · [<img src="https://avatars.githubusercontent.com/u/212500155?s=128" width="20" height="20" align="absmiddle" alt=""> @gussuri](https://github.com/gussuri) | 社区重置概率、预告方式和 Tibo 动态 |
+| [Did Codex Reset](https://didcodexreset.com/api.html) | 公开重置预告和完成记录 |
+| [AIHOT](https://aihot.news/agent?tab=api) · 数字生命卡兹克 | AI 日报、滚动精选、实时热点、Tibo 动态、重置预告及推算时段 |
+| [AI225](https://daily.ai225.com/about) | 中文日报、摘要和重要性评分 |
+| [60s API](https://github.com/vikiboss/60s) · [@vikiboss](https://github.com/vikiboss) | 备用 AI 日报 |
 
 ---
 

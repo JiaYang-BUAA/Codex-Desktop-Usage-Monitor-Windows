@@ -21,10 +21,12 @@ import {
   LOCAL_TOKEN_ACTIVE_SCAN_MS,
   LOCAL_TOKEN_IDLE_SCAN_MS,
   LOCAL_TOKEN_ACTIVE_WINDOW_MS,
+  LOCAL_TOKEN_RECONCILE_MS,
   localTokenNextScanDelay,
+  watchSessionLogs,
 } from "./usage/scheduling.mjs";
 
-const DEFAULT_REFRESH_MS = 60000;
+const DEFAULT_REFRESH_MS = 120_000;
 const LOCAL_TOKEN_COUNTER_SCHEMA_VERSION = 8;
 // Large or long-offline sessions fall back to replaying logs on provider resolution.
 const MAX_UNCLASSIFIED_EVENTS = 32768;
@@ -49,103 +51,9 @@ const LOCAL_QUOTA_LIVE_WINDOW_MS = 60_000;
 const OFFICIAL_MODEL_PROVIDER_ID = "openai";
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const RATE_LIMIT_BASE_BACKOFF_MS = 60000;
-const RATE_LIMIT_MAX_BACKOFF_MS = 300000;
 export const RESET_FORECAST_URL = "https://codex.gussuriworks.com/api/current?locale=zh";
 export const RESET_FORECAST_REFRESH_MS = 5 * 60 * 1000;
 export const TIBO_ACTIVITY_REFRESH_MS = RESET_FORECAST_REFRESH_MS;
-const CCTQ_DEFAULT_BASE_URL = "https://www.cctq.ai";
-const CCTQ_ACCOUNT_PAGE_SIZE = 1000;
-const CCTQ_ACCOUNT_MAX_PAGES = 100;
-const CCTQ_ACCOUNT_MAX_LOG_IDS = CCTQ_ACCOUNT_PAGE_SIZE * CCTQ_ACCOUNT_MAX_PAGES;
-const ACCOUNT_COUNTER_SCHEMA_VERSION = 5;
-const CCTQ_PROVIDER = Object.freeze({
-  schemaVersion: 1,
-  id: "cctq",
-  label: "CCTQ API",
-  baseUrl: CCTQ_DEFAULT_BASE_URL,
-  requests: { usagePath: "/api/usage/token/", statusPath: "/api/status" },
-  auth: { header: "Authorization", scheme: "Bearer" },
-  response: {
-    usageRoot: "data",
-    statusRoot: "data",
-    used: "total_used",
-    limit: "total_granted",
-    unlimited: "unlimited_quota",
-    expiresAt: "expires_at",
-    quotaPerUnit: "quota_per_unit",
-    currency: "quota_display_type",
-    defaultQuotaPerUnit: 500000,
-    defaultCurrency: "CNY",
-  },
-});
-
-const PROVIDER_KEYS = new Set(["schemaVersion", "id", "label", "baseUrl", "requests", "auth", "response"]);
-const REQUEST_KEYS = new Set(["usagePath", "statusPath"]);
-const AUTH_KEYS = new Set(["header", "scheme"]);
-const RESPONSE_KEYS = new Set([
-  "usageRoot", "statusRoot", "used", "limit", "unlimited", "expiresAt",
-  "quotaPerUnit", "currency", "defaultQuotaPerUnit", "defaultCurrency",
-]);
-const BUILTIN_SOURCE_IDS = new Set(["session", "official", "api-account", "reset-forecast"]);
-
-function assertAllowedKeys(value, allowed, section) {
-  for (const key of Object.keys(value || {})) {
-    if (!allowed.has(key)) throw new Error(`${section} 包含不支持的字段：${key}`);
-  }
-}
-
-function validateSelector(value, name, { required = false } = {}) {
-  if (value == null || value === "") {
-    if (required) throw new Error(`${name} 映射不能为空。`);
-    return null;
-  }
-  if (typeof value !== "string" || value.length > 160 || !/^[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*$/.test(value)) {
-    throw new Error(`${name} 不是有效的点路径。`);
-  }
-  return value;
-}
-
-function validateRequestPath(value, name, { required = false } = {}) {
-  if (value == null || value === "") {
-    if (required) throw new Error(`${name} 不能为空。`);
-    return null;
-  }
-  if (typeof value !== "string" || value.length > 512 || !/^\/(?!\/)/.test(value) || value.includes("\\")) {
-    throw new Error(`${name} 必须是以单个 / 开头的站内路径。`);
-  }
-  return value;
-}
-
-function readPath(value, selector) {
-  if (!selector) return value;
-  return String(selector).split(".").filter(Boolean).reduce((current, key) => current?.[key], value);
-}
-
-function isLoopbackHostname(hostname) {
-  return ["localhost", "127.0.0.1", "[::1]"].includes(String(hostname).toLowerCase());
-}
-
-export function normalizeCredentialBaseUrl(value, label = "BaseUrl") {
-  if (typeof value !== "string" || value.length > 2048) throw new Error(`${label} 无效。`);
-  let parsed;
-  try { parsed = new URL(value); } catch { throw new Error(`${label} 无效。`); }
-  if (!/^https?:$/.test(parsed.protocol)) throw new Error(`${label} 只支持 HTTP 或 HTTPS。`);
-  if (parsed.username || parsed.password) throw new Error(`${label} 不能包含凭据。`);
-  if (parsed.search || parsed.hash) throw new Error(`${label} 不能包含查询参数或片段。`);
-  if (parsed.protocol !== "https:" && !isLoopbackHostname(parsed.hostname)) {
-    throw new Error(`${label} 必须使用 HTTPS；只有本机回环地址允许 HTTP。`);
-  }
-  return parsed.toString().replace(/\/$/, "");
-}
-
-function validateRequestCredential(value, label) {
-  if (value == null || value === "") return null;
-  if (typeof value !== "string" || value.length > 16384 || !/^[\x21-\x7E]+$/.test(value)) {
-    throw new Error(`${label} 必须是单行 ASCII 文本。`);
-  }
-  return value;
-}
 
 async function readLimitedResponseText(response, label, limit = MAX_RESPONSE_BYTES) {
   const declaredLength = Number(response.headers.get("content-length"));
@@ -179,65 +87,6 @@ async function readLimitedResponseText(response, label, limit = MAX_RESPONSE_BYT
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(body);
-}
-
-export function validateApiProviderConfig(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("API Provider 配置必须是 JSON 对象。");
-  const provider = structuredClone(value);
-  assertAllowedKeys(provider, PROVIDER_KEYS, "Provider 配置");
-  if (provider.schemaVersion !== 1) throw new Error("API Provider schemaVersion 必须为 1。");
-  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider.id || "")) throw new Error("API Provider id 无效。");
-  if (BUILTIN_SOURCE_IDS.has(provider.id)) throw new Error("API Provider id 不可使用内置数据源名称。");
-  if (typeof provider.label !== "string" || !provider.label.trim() || provider.label.length > 24) throw new Error("API Provider label 无效。");
-  const baseUrl = normalizeCredentialBaseUrl(provider.baseUrl, "API Provider baseUrl");
-  if (!provider.requests || typeof provider.requests !== "object" || Array.isArray(provider.requests)) throw new Error("requests 配置不能为空。");
-  assertAllowedKeys(provider.requests, REQUEST_KEYS, "requests");
-  provider.requests.usagePath = validateRequestPath(provider.requests.usagePath, "usagePath", { required: true });
-  provider.requests.statusPath = validateRequestPath(provider.requests.statusPath, "statusPath");
-  if (provider.auth != null && (typeof provider.auth !== "object" || Array.isArray(provider.auth))) throw new Error("auth 必须是 JSON 对象。");
-  assertAllowedKeys(provider.auth, AUTH_KEYS, "auth");
-  const response = provider.response;
-  if (!response || typeof response !== "object" || Array.isArray(response)) throw new Error("response 配置不能为空。");
-  assertAllowedKeys(response, RESPONSE_KEYS, "response");
-  response.usageRoot = validateSelector(response.usageRoot, "response.usageRoot");
-  response.statusRoot = validateSelector(response.statusRoot, "response.statusRoot");
-  response.used = validateSelector(response.used, "response.used", { required: true });
-  for (const name of ["limit", "unlimited", "expiresAt", "quotaPerUnit", "currency"]) {
-    response[name] = validateSelector(response[name], `response.${name}`);
-  }
-  if (response.defaultQuotaPerUnit != null && (!Number.isFinite(Number(response.defaultQuotaPerUnit)) || Number(response.defaultQuotaPerUnit) <= 0)) {
-    throw new Error("response.defaultQuotaPerUnit 必须是正数。");
-  }
-  if (response.defaultCurrency != null && (typeof response.defaultCurrency !== "string" || response.defaultCurrency.length > 12)) {
-    throw new Error("response.defaultCurrency 无效。");
-  }
-  provider.baseUrl = baseUrl;
-  provider.auth = {
-    header: typeof provider.auth?.header === "string" && provider.auth.header.trim() ? provider.auth.header.trim() : "Authorization",
-    scheme: typeof provider.auth?.scheme === "string" ? provider.auth.scheme.trim() : "Bearer",
-  };
-  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(provider.auth.header)) throw new Error("auth.header 不是有效的 HTTP 请求头名称。");
-  if (["host", "content-length", "origin", "referer", "cookie", "set-cookie"].includes(provider.auth.header.toLowerCase())) {
-    throw new Error("auth.header 不能覆盖受保护的 HTTP 请求头。");
-  }
-  if (provider.auth.scheme.length > 32 || /[\r\n]/.test(provider.auth.scheme)) throw new Error("auth.scheme 无效。");
-  provider.label = provider.label.trim();
-  return provider;
-}
-
-export function loadApiProviderConfig(configPath, { migrateSourceId = false } = {}) {
-  const saved = configPath === undefined ? process.env.CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT : null;
-  if (configPath === undefined) configPath = process.env.CODEX_USAGE_PROVIDER_CONFIG_PATH;
-  const json = saved || (configPath ? readFileSync(path.resolve(configPath), "utf8") : null);
-  const value = json === null ? structuredClone(CCTQ_PROVIDER) : JSON.parse(json.replace(/^\uFEFF/, ""));
-  // The stored credential is bound to the snapshot destination. Environment
-  // URL overrides apply only to independently supplied credentials/configs.
-  const baseUrlOverride = !saved && (process.env.CODEX_USAGE_BASE_URL || (!configPath ? process.env.CCTQ_USAGE_BASE_URL : null));
-  if (baseUrlOverride) value.baseUrl = baseUrlOverride;
-  // Older releases accepted these IDs. Keep their mappings usable without
-  // overwriting built-in columns or changing the user's saved configuration.
-  if (migrateSourceId && BUILTIN_SOURCE_IDS.has(value?.id)) value.id = `api-key-${value.id}`;
-  return validateApiProviderConfig(value);
 }
 
 export function parseAppServerLine(line) {
@@ -284,6 +133,12 @@ function windowsFromSnapshot(snapshot) {
     normalizeWindow(snapshot?.primary, snapshot, "primary"),
     normalizeWindow(snapshot?.secondary, snapshot, "secondary"),
   ].filter(Boolean);
+}
+
+function localStartOfDay(timestamp) {
+  const date = new Date(timestamp);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
 }
 
 function localDateKey(now) {
@@ -778,8 +633,6 @@ function sessionThreadIdFromPath(filePath) {
   return path.basename(filePath).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]?.toLowerCase() || null;
 }
 
-const SESSION_DISCOVERY_FALLBACK_MS = 30000;
-
 // A resumed parent can have children in an older date directory. Read just
 // the owning header once per file, never the copied headers in fork history.
 function readSessionHeader(file, buffer) {
@@ -1206,6 +1059,7 @@ export class LocalCodexTokenTracker {
     scanIntervalMs = LOCAL_TOKEN_ACTIVE_SCAN_MS,
     idleScanIntervalMs = LOCAL_TOKEN_IDLE_SCAN_MS,
     activeWindowMs = LOCAL_TOKEN_ACTIVE_WINDOW_MS,
+    watchImpl,
     officialModelProviders = null,
     history = null,
     now = () => Date.now(),
@@ -1217,6 +1071,8 @@ export class LocalCodexTokenTracker {
     this.scanIntervalMs = Math.max(500, Number(scanIntervalMs) || LOCAL_TOKEN_ACTIVE_SCAN_MS);
     this.idleScanIntervalMs = Math.max(1000, Number(idleScanIntervalMs) || LOCAL_TOKEN_IDLE_SCAN_MS);
     this.activeWindowMs = Math.max(this.scanIntervalMs, Number(activeWindowMs) || LOCAL_TOKEN_ACTIVE_WINDOW_MS);
+    this.watchImpl = watchImpl;
+    this.watcher = null;
     this.now = typeof now === "function" ? now : () => Date.now();
     this.onUpdate = onUpdate;
     this.timer = null;
@@ -1930,12 +1786,15 @@ export class LocalCodexTokenTracker {
     return stats.view;
   }
 
-  async refresh() {
+  async refresh(changedFiles) {
     if (this.refreshing) return this.refreshing;
     this.refreshing = Promise.resolve().then(() => {
       const now = this.now();
       const date = localDateKey(now);
-      if (date !== this.dailyDate) this.resetDate(now);
+      if (date !== this.dailyDate) {
+        this.resetDate(now);
+        changedFiles = null;
+      }
       // The first CLI response often arrives after the initial log scan.
       // Classify that scan against the resolved providers without reading it again.
       if (this.classificationReady && this.unclassified) {
@@ -1951,13 +1810,22 @@ export class LocalCodexTokenTracker {
       const trackedThreadIds = new Set([...this.autoResumeThreadIds, ...this.visibleThreadIds]);
       if (this.currentThreadId) trackedThreadIds.add(this.currentThreadId);
       const discoveryKey = `${scanStart}:${[...trackedThreadIds].sort().join(",")}`;
-      if (!this.sessionDiscovery || this.sessionDiscovery.key !== discoveryKey
-        || now - this.sessionDiscovery.at >= SESSION_DISCOVERY_FALLBACK_MS
-        || sessionDirectoriesChanged(this.sessionDiscovery, this.sessionRoot, now)) {
-        this.sessionDiscovery = { ...discoverRecentSessionFiles(this.sessionRoot, scanStart, trackedThreadIds, this.sessionDiscovery?.headers),
-          key: discoveryKey, at: now };
+      // Normal appends touch only known rollouts. Preserve discovery order for
+      // rotations, and keep the independent full scan for missed OS events.
+      const discovery = this.sessionDiscovery;
+      let files;
+      if (changedFiles && discovery?.key === discoveryKey) {
+        files = discovery.files.filter(file => changedFiles.has(file));
+        if (files.length !== changedFiles.size) changedFiles = null;
       }
-      const files = this.sessionDiscovery.files;
+      if (!discovery || discovery.key !== discoveryKey || changedFiles === null
+        || (!changedFiles && (now - discovery.at >= LOCAL_TOKEN_RECONCILE_MS
+          || sessionDirectoriesChanged(discovery, this.sessionRoot, now)))) {
+        this.sessionDiscovery = { ...discoverRecentSessionFiles(this.sessionRoot, scanStart, trackedThreadIds, discovery?.headers),
+          key: discoveryKey, at: now };
+        files = this.sessionDiscovery.files;
+      }
+      files ??= discovery.files;
       let activityDetected = false;
       for (const filePath of files) {
         const state = this.fileStates.get(filePath) || {
@@ -2224,14 +2092,27 @@ export class LocalCodexTokenTracker {
 
   async start() {
     this.running = true;
+    this.watchLogs();
     await this.refresh();
     this.scheduleNextScan();
     return this.view;
   }
 
+  watchLogs() {
+    if (!this.running || !this.sessionRoot || this.watcher) return;
+    this.watcher = watchSessionLogs(this.sessionRoot,
+      files => this.refresh(files).catch(() => {}),
+      () => {
+        this.watcher = null;
+        clearTimeout(this.timer);
+        this.timer = null;
+        this.scheduleNextScan();
+      }, this.watchImpl);
+  }
+
   scheduleNextScan() {
     if (!this.running || this.timer) return;
-    const delay = localTokenNextScanDelay({
+    const delay = this.watcher ? LOCAL_TOKEN_RECONCILE_MS : localTokenNextScanDelay({
       now: this.now(),
       lastActivityAt: this.lastActivityAt,
       activeScanMs: this.scanIntervalMs,
@@ -2240,6 +2121,7 @@ export class LocalCodexTokenTracker {
     });
     this.timer = setTimeout(() => {
       this.timer = null;
+      this.watchLogs();
       this.refresh().catch(() => {}).finally(() => this.scheduleNextScan());
     }, delay);
     this.timer.unref?.();
@@ -2247,6 +2129,8 @@ export class LocalCodexTokenTracker {
 
   async stop() {
     this.running = false;
+    this.watcher?.close();
+    this.watcher = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     await this.refreshing?.catch(() => {});
@@ -2456,7 +2340,7 @@ function formatMetricReset(timestamp) {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAULT_REFRESH_MS) {
+export function toOfficialUsageSource(view, now = Date.now()) {
   // Display only the main subscription pool; model-specific pools (e.g. Spark)
   // must not fill a missing main window. Keep raw windows for quota consumers.
   const availableWindows = (Array.isArray(view?.windows) ? view.windows : [])
@@ -2562,7 +2446,6 @@ export function toOfficialUsageSource(view, now = Date.now(), refreshMs = DEFAUL
     status: view?.status || "unavailable",
     error: view?.error || null,
     fetchedAt: view?.fetchedAt || null,
-    nextRefreshAt: view?.fetchedAt ? Number(view.fetchedAt) + refreshMs : null,
     metrics,
   };
 }
@@ -2603,7 +2486,7 @@ function sessionTokenMetrics(view) {
   return rows;
 }
 
-export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT_REFRESH_MS) {
+export function toSessionUsageSource(view, now = Date.now()) {
   const durationMs = Number.isSafeInteger(view?.executionTimeMs) && view.executionTimeMs >= 0 ? view.executionTimeMs : null;
   const seconds = durationMs === null ? 0 : Math.floor(durationMs / 1000);
   const durationValue = durationMs === null ? "--" : `${seconds >= 3600 ? `${Math.floor(seconds / 3600)}时` : ""}${seconds >= 60 ? `${Math.floor(seconds / 60) % 60}分` : ""}${seconds % 60}秒${view?.executionTimeIncomplete ? "+" : ""}`;
@@ -2634,7 +2517,6 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
     status: ready ? "ready" : "unavailable",
     error: ready ? null : "未识别当前会话",
     fetchedAt: view?.fetchedAt || now,
-    nextRefreshAt: Number(view?.fetchedAt || now) + refreshMs,
     metrics: [
       ...sessionTokenMetrics(view),
       creditMetric("sessionCredits", "本会话消耗 Credits", ready ? view?.sessionCredits : null),
@@ -2726,651 +2608,12 @@ export function toSessionUsageSource(view, now = Date.now(), refreshMs = DEFAULT
   };
 }
 
-function readApiPayload(response, root) {
-  if (!response || typeof response !== "object") return null;
-  const value = readPath(response, root);
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
-
-function readMapped(value, selector) {
-  return selector ? readPath(value, selector) : undefined;
-}
-
-function numericQuota(value) {
-  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return NaN;
-  const number = Number(value);
-  return Number.isFinite(number) && number >= 0 ? number : NaN;
-}
-
-function formatApiQuota(value, quotaPerUnit, symbol, decimals = 1) {
-  const amount = numericQuota(value) / quotaPerUnit;
-  if (!Number.isFinite(amount)) return "--";
-  return `${symbol}${amount.toFixed(decimals)}`;
-}
-
-function parseApiBoolean(value) {
-  if (value === true || value === 1) return true;
-  if (typeof value !== "string") return false;
-  return ["true", "1", "yes"].includes(value.trim().toLowerCase());
-}
-
-function formatApiExpiry(value, now) {
-  if (value === 0 || value === "0" || value === -1 || value === "-1") return "永久";
-  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return "--";
-  const numeric = Number(value);
-  const expiresAt = Number.isFinite(numeric)
-    ? numeric > 100000000000 ? numeric : numeric * 1000
-    : Date.parse(String(value));
-  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return "--";
-  const days = Math.max(0, Math.ceil((expiresAt - now) / 86400000));
-  return `${days}天后`;
-}
-
-export function normalizeApiUsageView(response, statusResponse, provider = CCTQ_PROVIDER, now = Date.now(), refreshMs = DEFAULT_REFRESH_MS) {
-  const config = validateApiProviderConfig(provider);
-  const data = readApiPayload(response, config.response.usageRoot);
-  const status = readApiPayload(statusResponse, config.response.statusRoot) || data || {};
-  if (!data) {
-    return {
-      id: config.id,
-      label: config.label,
-      accountType: "api-key",
-      status: "unavailable",
-      error: `${config.label} 用量接口暂不可用`,
-      fetchedAt: null,
-      metrics: [],
-    };
-  }
-  const responseConfig = config.response;
-  const mappedQuotaPerUnit = readMapped(status, responseConfig.quotaPerUnit);
-  const quotaPerUnit = numericQuota(mappedQuotaPerUnit) > 0
-    ? Number(mappedQuotaPerUnit)
-    : Number(responseConfig.defaultQuotaPerUnit) > 0 ? Number(responseConfig.defaultQuotaPerUnit) : 1;
-  const currency = String(readMapped(status, responseConfig.currency) ?? responseConfig.defaultCurrency ?? "").toUpperCase();
-  const symbol = currency === "CNY" ? "¥" : currency === "USD" ? "$" : currency ? `${currency} ` : "";
-  const grantedRaw = responseConfig.limit ? readPath(data, responseConfig.limit) : null;
-  const granted = numericQuota(grantedRaw);
-  const used = numericQuota(readPath(data, responseConfig.used));
-  const unlimited = responseConfig.unlimited
-    ? parseApiBoolean(readMapped(data, responseConfig.unlimited))
-    : !responseConfig.limit;
-  const usedValue = formatApiQuota(used, quotaPerUnit, symbol);
-  const limitValue = unlimited ? "不限" : formatApiQuota(granted, quotaPerUnit, symbol);
-  const expiryValue = formatApiExpiry(readMapped(data, responseConfig.expiresAt), now);
-  const metrics = [
-    {
-      id: "usedAmount",
-      label: "已用额度",
-      value: usedValue,
-      display: `已用 ${usedValue}`,
-      detail: `已用额度：${usedValue}`,
-      defaultVisible: true,
-    },
-    {
-      id: "quotaLimit",
-      label: "限额",
-      value: limitValue,
-      display: `限额 ${limitValue}`,
-      detail: `限额：${limitValue}`,
-      defaultVisible: true,
-    },
-    {
-      id: "expiresAt",
-      label: "到期时间",
-      value: expiryValue,
-      display: `到期 ${expiryValue}`,
-      detail: `到期时间：${expiryValue}`,
-      defaultVisible: false,
-    },
-  ];
-  return {
-    id: config.id,
-    label: config.label,
-    accountType: "api-key",
-    status: Number.isFinite(used) ? "ready" : "error",
-    error: Number.isFinite(used) ? null : `${config.label} 未返回有效的已用额度`,
-    fetchedAt: now,
-    nextRefreshAt: now + refreshMs,
-    metrics,
-  };
-}
-
-export function normalizeCctqUsageView(response, statusResponse, now = Date.now(), refreshMs = DEFAULT_REFRESH_MS) {
-  return normalizeApiUsageView(response, statusResponse, CCTQ_PROVIDER, now, refreshMs);
-}
-
-function resolveApiKey(explicit) {
-  const candidates = [explicit, process.env.CODEX_USAGE_API_KEY, process.env.CCTQ_USAGE_API_KEY, process.env.CCTQ_API_KEY];
-  return candidates.find((value) => typeof value === "string" && value.trim().length > 0)?.trim() || null;
-}
-
-function resolveApiAccountToken(explicit) {
-  const candidates = [explicit, process.env.CODEX_USAGE_ACCOUNT_TOKEN];
-  return candidates.find((value) => typeof value === "string" && value.trim().length > 0)?.trim() || null;
-}
-
-function resolveApiAccountUserId(explicit) {
-  const candidates = [explicit, process.env.CODEX_USAGE_ACCOUNT_USER_ID];
-  return candidates.find((value) => typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value.trim()))?.trim() || null;
-}
-
-function formatAccountQuota(value, decimals = 1) {
-  return formatApiQuota(value, CCTQ_PROVIDER.response.defaultQuotaPerUnit, "¥", decimals);
-}
-
-function formatAccountTokens(value) {
-  if (value == null || !Number.isFinite(Number(value))) return "--";
-  const number = Math.max(0, Number(value));
-  if (number >= 100000000) return `${(number / 100000000).toFixed(2)}亿`;
-  if (number >= 10000) return `${Math.round(number / 10000)}万`;
-  return formatExactMetricTokens(number);
-}
-
-function normalizeLogTimestamp(value) {
-  const numeric = Number(value);
-  if (Number.isFinite(numeric) && numeric > 0) return numeric > 100000000000 ? numeric : numeric * 1000;
-  const parsed = Date.parse(String(value ?? ""));
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function localStartOfDay(timestamp) {
-  const date = new Date(timestamp);
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
-}
-
-function formatAccountTime(value) {
-  const timestamp = normalizeLogTimestamp(value);
-  if (!timestamp) return "--";
-  const date = new Date(timestamp);
-  const pad = (part) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function encodeLogIdentityPart(value) {
-  return encodeURIComponent(String(value ?? ""));
-}
-
-export function accountLogIdentity(item) {
-  const stableIdFields = ["request_id", "requestId", "log_id", "logId", "trace_id", "traceId", "uuid"];
-  for (const field of stableIdFields) {
-    if (item?.[field] != null && String(item[field]).trim()) {
-      return `${field}:${encodeLogIdentityPart(item[field])}`;
-    }
-  }
-  // CCTQ's generic `id` is a page-row identifier and is reused for different requests.
-  return `record:${[
-    item?.created_at,
-    Math.max(0, Number(item?.prompt_tokens) || 0),
-    Math.max(0, Number(item?.completion_tokens) || 0),
-    item?.quota,
-    item?.model_name,
-    item?.use_time,
-  ].map(encodeLogIdentityPart).join("|")}`;
-}
-
-function resolveAccountCounterPath(explicit) {
-  if (explicit) return path.resolve(explicit);
-  return process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "account-token-counter.json")
-    : null;
-}
-
-function loadAccountCounter(counterPath) {
-  if (!counterPath || !existsSync(counterPath)) return null;
-  try {
-    const value = JSON.parse(readFileSync(counterPath, "utf8"));
-    if (![1, 2, 3, 4, ACCOUNT_COUNTER_SCHEMA_VERSION].includes(value?.schemaVersion) || !Number.isSafeInteger(value.totalTokens) || value.totalTokens < 0) return null;
-    const legacy = value.schemaVersion < ACCOUNT_COUNTER_SCHEMA_VERSION;
-    const initialTokens = Number.isSafeInteger(value.initialTokens) && value.initialTokens >= 0 ? value.initialTokens : value.totalTokens;
-    const checkpointAt = Math.max(0, Number(value.checkpointAt) || 0) + (legacy ? 1 : 0);
-    return {
-      schemaVersion: ACCOUNT_COUNTER_SCHEMA_VERSION,
-      baselineConfigured: value.schemaVersion === 1 ? true : value.baselineConfigured !== false,
-      initialTokens,
-      totalTokens: Math.max(initialTokens, value.totalTokens),
-      checkpointAt,
-      recentLogIds: legacy ? [] : Array.isArray(value.recentLogIds) ? value.recentLogIds.filter((item) => typeof item === "string").slice(-CCTQ_ACCOUNT_MAX_LOG_IDS) : [],
-      dailyDate: typeof value.dailyDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.dailyDate) ? value.dailyDate : null,
-      dailyTokens: Number.isSafeInteger(value.dailyTokens) && value.dailyTokens >= 0 ? value.dailyTokens : 0,
-      dailyCheckpointAt: legacy ? checkpointAt : Math.max(0, Number(value.dailyCheckpointAt) || 0),
-      dailyLogIds: legacy ? [] : Array.isArray(value.dailyLogIds) ? value.dailyLogIds.filter((item) => typeof item === "string").slice(-CCTQ_ACCOUNT_MAX_LOG_IDS) : [],
-      configuredAt: typeof value.configuredAt === "string" ? value.configuredAt : null,
-      updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function saveJsonFile(filePath, value) {
   if (!filePath || !value) return;
   mkdirSync(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.${process.pid}.tmp`;
   writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   renameSync(temporaryPath, filePath);
-}
-
-export function normalizeApiAccountView(profileResponse, logs, {
-  now = Date.now(),
-  refreshMs = DEFAULT_REFRESH_MS,
-  truncated = false,
-  cumulativeTokens = null,
-  persistentTodayTokens = null,
-} = {}) {
-  const profile = profileResponse?.data && typeof profileResponse.data === "object" ? profileResponse.data : null;
-  if (!profile) {
-    return {
-      id: "api-account",
-      label: "API 账户",
-      accountType: "api-account",
-      status: "unavailable",
-      error: "未配置 API 账户令牌",
-      fetchedAt: null,
-      nextRefreshAt: now + refreshMs,
-      metrics: [],
-    };
-  }
-  const items = Array.isArray(logs) ? logs.filter((item) => item && typeof item === "object") : [];
-  const dayStart = localStartOfDay(now);
-  let latest = null, latestAt = 0, visibleTokens = 0, visibleDayTokens = 0;
-  for (const item of items) {
-    const timestamp = normalizeLogTimestamp(item.created_at);
-    if (!latest || timestamp > latestAt) { latest = item; latestAt = timestamp || 0; }
-    const tokens = Math.max(0, Number(item.prompt_tokens) || 0) + Math.max(0, Number(item.completion_tokens) || 0);
-    visibleTokens += tokens;
-    if (timestamp && timestamp >= dayStart) visibleDayTokens += tokens;
-  }
-  const totalTokens = Number.isSafeInteger(cumulativeTokens) && cumulativeTokens >= 0
-    ? cumulativeTokens : truncated ? null : visibleTokens;
-  const dayTokens = Number.isSafeInteger(persistentTodayTokens) && persistentTodayTokens >= 0
-    ? persistentTodayTokens
-    : truncated ? null : visibleDayTokens;
-  const metrics = [
-    { id: "balance", label: "账户余额", value: formatAccountQuota(profile.quota), display: `余额 ${formatAccountQuota(profile.quota)}`, defaultVisible: true },
-    { id: "usedQuota", label: "累计已用额度", value: formatAccountQuota(profile.used_quota), display: `已用 ${formatAccountQuota(profile.used_quota)}`, defaultVisible: false },
-    { id: "todayTokens", label: "今日 Token", value: formatAccountTokens(dayTokens), display: `今日 ${formatAccountTokens(dayTokens)}`, defaultVisible: false },
-    { id: "totalTokens", label: "累计 Token", value: formatAccountTokens(totalTokens), display: `累计 ${formatAccountTokens(totalTokens)}`, defaultVisible: false },
-    { id: "lastQuota", label: "上次消耗额度", value: latest ? formatAccountQuota(latest.quota, 3) : "--", display: `消耗 ${latest ? formatAccountQuota(latest.quota, 3) : "--"}`, defaultVisible: false },
-    { id: "lastModel", label: "上次响应模型", value: typeof latest?.model_name === "string" && latest.model_name.trim() ? latest.model_name.trim() : "--", display: `模型 ${typeof latest?.model_name === "string" && latest.model_name.trim() ? latest.model_name.trim() : "--"}`, defaultVisible: false },
-    { id: "lastRequestAt", label: "上次请求时间", value: formatAccountTime(latest?.created_at), display: `请求 ${formatAccountTime(latest?.created_at)}`, defaultVisible: false },
-    { id: "lastLatency", label: "上次响应耗时", value: Number.isFinite(Number(latest?.use_time)) ? `${Math.max(0, Number(latest.use_time))}ms` : "--", display: `耗时 ${Number.isFinite(Number(latest?.use_time)) ? `${Math.max(0, Number(latest.use_time))}ms` : "--"}`, defaultVisible: false },
-  ];
-  return {
-    id: "api-account",
-    label: "API 账户",
-    accountType: "api-account",
-    status: "ready",
-    error: truncated ? "日志分页未覆盖上次检查点，Token 账本保留原值" : null,
-    fetchedAt: now,
-    nextRefreshAt: now + refreshMs,
-    metrics,
-  };
-}
-
-export class ApiUsageClient {
-  constructor({ provider = loadApiProviderConfig(undefined, { migrateSourceId: true }), apiKey = resolveApiKey(), refreshMs = DEFAULT_REFRESH_MS, managed = false, now = () => Date.now(), onUpdate = () => {} } = {}) {
-    this.provider = validateApiProviderConfig(provider);
-    this.baseUrl = this.provider.baseUrl;
-    this.apiKey = validateRequestCredential(apiKey, `${this.provider.label} API key`);
-    this.refreshMs = refreshMs;
-    this.managed = managed;
-    this.now = now;
-    this.onUpdate = onUpdate;
-    this.timer = null;
-    this.refreshing = null;
-    this.stopped = true;
-    this.statusResponse = null;
-    this.rateLimitFailures = 0;
-    this.retryAt = 0;
-    this.view = normalizeApiUsageView(null, null, this.provider);
-  }
-
-  emit(view) {
-    this.view = view;
-    this.onUpdate(view);
-  }
-
-  async requestJson(url) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, {
-        headers: {
-          Accept: "application/json",
-          [this.provider.auth.header]: `${this.provider.auth.scheme ? `${this.provider.auth.scheme} ` : ""}${this.apiKey}`,
-        },
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const error = new Error(`${this.provider.label} 用量接口返回 HTTP ${response.status}`);
-        error.status = response.status;
-        const retryAfter = response.headers.get("retry-after");
-        const seconds = Number(retryAfter);
-        if (retryAfter && Number.isFinite(seconds) && seconds >= 0) error.retryAfterMs = seconds * 1000;
-        else if (retryAfter) {
-          const timestamp = Date.parse(retryAfter);
-          if (Number.isFinite(timestamp)) error.retryAfterMs = Math.max(0, timestamp - this.now());
-        }
-        throw error;
-      }
-      const body = await readLimitedResponseText(response, this.provider.label);
-      return JSON.parse(body);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async refresh() {
-    if (this.refreshing) return this.refreshing;
-    const operation = (async () => {
-      const now = this.now();
-      if (!this.apiKey) {
-        this.emit({ ...this.view, status: "unavailable", error: `未配置 ${this.provider.label} API key`, nextRefreshAt: now + this.refreshMs });
-        return;
-      }
-      if (this.retryAt > now) {
-        this.emit({ ...this.view, status: "rate-limited", error: `${this.provider.label} 请求受限（HTTP 429），稍后自动重试`, nextRefreshAt: this.retryAt });
-        return;
-      }
-      try {
-        const [usageResult, statusResult] = await Promise.allSettled([
-          this.requestJson(new URL(this.provider.requests.usagePath, `${this.baseUrl}/`).toString()),
-          this.provider.requests.statusPath
-            ? this.requestJson(new URL(this.provider.requests.statusPath, `${this.baseUrl}/`).toString())
-            : Promise.resolve(null),
-        ]);
-        if (statusResult.status === "fulfilled" && statusResult.value !== null) this.statusResponse = statusResult.value;
-        if (usageResult.status === "rejected") throw usageResult.reason;
-        const usageResponse = usageResult.value;
-        const statusResponse = statusResult.status === "fulfilled" ? statusResult.value : this.statusResponse;
-        this.rateLimitFailures = 0;
-        this.retryAt = 0;
-        this.emit(normalizeApiUsageView(usageResponse, statusResponse, this.provider, this.now(), this.refreshMs));
-      } catch (error) {
-        if (error?.status === 429) {
-          this.rateLimitFailures += 1;
-          const fallback = Math.min(RATE_LIMIT_BASE_BACKOFF_MS * (2 ** (this.rateLimitFailures - 1)), RATE_LIMIT_MAX_BACKOFF_MS);
-          const delay = Math.min(Math.max(Number(error.retryAfterMs) || fallback, this.refreshMs), RATE_LIMIT_MAX_BACKOFF_MS);
-          this.retryAt = this.now() + delay;
-          this.emit({ ...this.view, status: "rate-limited", error: `${this.provider.label} 请求受限（HTTP 429），稍后自动重试`, nextRefreshAt: this.retryAt });
-        } else {
-          this.emit({ ...this.view, status: "error", error: `${this.provider.label} 用量接口请求失败`, nextRefreshAt: this.now() + this.refreshMs });
-        }
-      }
-    })();
-    this.refreshing = operation;
-    try {
-      return await operation;
-    } finally {
-      if (this.refreshing === operation) this.refreshing = null;
-    }
-  }
-
-  async start() {
-    if (!this.stopped) return this.view;
-    this.stopped = false;
-    this.emit({ ...this.view, status: "loading", error: null });
-    await this.refresh();
-    if (!this.managed) {
-      this.timer = setInterval(() => this.refresh().catch(() => {}), this.refreshMs);
-      this.timer.unref?.();
-    }
-    return this.view;
-  }
-
-  async stop() {
-    this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-  }
-}
-
-export class CctqUsageClient extends ApiUsageClient {
-  constructor(options = {}) {
-    super({ ...options, provider: CCTQ_PROVIDER, apiKey: options.apiKey ?? resolveApiKey() });
-  }
-}
-
-export class ApiAccountUsageClient {
-  constructor({
-    baseUrl = process.env.CODEX_USAGE_ACCOUNT_BASE_URL || CCTQ_DEFAULT_BASE_URL,
-    token = resolveApiAccountToken(),
-    userId = resolveApiAccountUserId(),
-    counterPath = resolveAccountCounterPath(process.env.CODEX_USAGE_ACCOUNT_COUNTER_PATH),
-    refreshMs = DEFAULT_REFRESH_MS,
-    managed = false,
-    now = () => Date.now(),
-    onUpdate = () => {},
-  } = {}) {
-    this.baseUrl = normalizeCredentialBaseUrl(baseUrl, "API 账户 BaseUrl");
-    this.token = validateRequestCredential(token, "API 账户令牌");
-    this.userId = userId;
-    if (this.userId != null && !/^[1-9][0-9]{0,19}$/.test(this.userId)) throw new Error("API 账户用户 ID 无效。");
-    this.counterPath = resolveAccountCounterPath(counterPath);
-    this.counter = loadAccountCounter(this.counterPath);
-    this.refreshMs = refreshMs;
-    this.managed = managed;
-    this.now = typeof now === "function" ? now : () => Date.now();
-    this.onUpdate = onUpdate;
-    this.timer = null;
-    this.refreshing = null;
-    this.stopped = true;
-    this.view = normalizeApiAccountView(null, [], { refreshMs });
-  }
-
-  updateCounter(logs) {
-    const now = this.now();
-    const nowIso = new Date(now).toISOString();
-    const today = localDateKey(now);
-    if (!this.counter) {
-      this.counter = {
-        schemaVersion: ACCOUNT_COUNTER_SCHEMA_VERSION,
-        baselineConfigured: false,
-        initialTokens: 0,
-        totalTokens: 0,
-        checkpointAt: 0,
-        recentLogIds: [],
-        dailyDate: today,
-        dailyTokens: 0,
-        dailyCheckpointAt: localStartOfDay(now),
-        dailyLogIds: [],
-        configuredAt: nowIso,
-        updatedAt: nowIso,
-      };
-    }
-    let recent = new Set(this.counter.recentLogIds);
-    let dailyRecent = new Set(this.counter.dailyLogIds);
-    let checkpointAt = this.counter.checkpointAt;
-    let dailyCheckpointAt = this.counter.dailyCheckpointAt;
-    let totalTokens = this.counter.totalTokens;
-    let dailyTokens = this.counter.dailyTokens;
-    let changed = this.counter.schemaVersion !== ACCOUNT_COUNTER_SCHEMA_VERSION;
-    if (this.counter.dailyDate !== today) {
-      dailyRecent = new Set();
-      dailyTokens = 0;
-      dailyCheckpointAt = localStartOfDay(now);
-      changed = true;
-    }
-    const ordered = [...logs].sort((left, right) => (normalizeLogTimestamp(left?.created_at) || 0) - (normalizeLogTimestamp(right?.created_at) || 0));
-    for (const item of ordered) {
-      const timestamp = normalizeLogTimestamp(item?.created_at);
-      if (!timestamp) continue;
-      const identity = accountLogIdentity(item);
-      const tokens = Math.max(0, Number(item?.prompt_tokens) || 0) + Math.max(0, Number(item?.completion_tokens) || 0);
-      if (localDateKey(timestamp) === today && timestamp >= dailyCheckpointAt) {
-        if (timestamp > dailyCheckpointAt) {
-          dailyCheckpointAt = timestamp;
-          dailyRecent = new Set();
-        }
-        if (!dailyRecent.has(identity)) {
-          dailyTokens += tokens;
-          dailyRecent.add(identity);
-          changed = true;
-        }
-      }
-      if (timestamp >= checkpointAt) {
-        if (timestamp > checkpointAt) {
-          checkpointAt = timestamp;
-          recent = new Set();
-        }
-        if (!recent.has(identity)) {
-          totalTokens += tokens;
-          recent.add(identity);
-          changed = true;
-        }
-      }
-    }
-    if (changed) {
-      this.counter = {
-        ...this.counter,
-        schemaVersion: ACCOUNT_COUNTER_SCHEMA_VERSION,
-        totalTokens,
-        checkpointAt,
-        recentLogIds: [...recent].slice(-CCTQ_ACCOUNT_MAX_LOG_IDS),
-        dailyDate: today,
-        dailyTokens,
-        dailyCheckpointAt,
-        dailyLogIds: [...dailyRecent].slice(-CCTQ_ACCOUNT_MAX_LOG_IDS),
-        updatedAt: nowIso,
-      };
-      saveJsonFile(this.counterPath, this.counter);
-    }
-    return { totalTokens: this.counter.totalTokens, dailyTokens: this.counter.dailyTokens };
-  }
-
-  emit(view) {
-    this.view = view;
-    this.onUpdate(view);
-  }
-
-  async requestJson(pathname, searchParams = null) {
-    const url = new URL(pathname, `${this.baseUrl}/`);
-    if (searchParams) {
-      for (const [key, value] of Object.entries(searchParams)) url.searchParams.set(key, String(value));
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, {
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${this.token}`,
-          "New-Api-User": this.userId,
-        },
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`API 账户接口返回 HTTP ${response.status}`);
-      const body = await readLimitedResponseText(response, "API 账户");
-      return JSON.parse(body);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  requiredLogCheckpoint() {
-    if (!this.counter) return 0;
-    const now = this.now();
-    const today = localDateKey(now);
-    const dailyCheckpoint = this.counter.dailyDate === today
-      ? Math.max(0, Number(this.counter.dailyCheckpointAt) || 0)
-      : localStartOfDay(now);
-    return Math.min(Math.max(0, Number(this.counter.checkpointAt) || 0), dailyCheckpoint);
-  }
-
-  async readLogs() {
-    const readPage = async (page) => {
-      const response = await this.requestJson("/api/log/self", { p: page, size: CCTQ_ACCOUNT_PAGE_SIZE });
-      const data = response?.data ?? response;
-      if (response?.success === false || !Array.isArray(data?.items)
-        || (!data.items.length && (page > 1 || Number(data.total) > 0))) {
-        throw new Error("API 账户日志分页缺失");
-      }
-      return data;
-    };
-    const data = await readPage(1);
-    const items = [...data.items];
-    const total = Math.max(items.length, Number(data?.total) || 0);
-    const pageSize = Math.max(1, Number(data?.page_size) || CCTQ_ACCOUNT_PAGE_SIZE);
-    const pageCount = Math.ceil(total / pageSize);
-    const availablePages = Math.min(pageCount, CCTQ_ACCOUNT_MAX_PAGES);
-    const requiredCheckpoint = this.requiredLogCheckpoint();
-    const reachesCheckpoint = (pageItems) => requiredCheckpoint > 0 && pageItems.some((item) => {
-      const timestamp = normalizeLogTimestamp(item?.created_at);
-      // Read past the checkpoint second: more unseen records at exactly that
-      // timestamp can be on the next page.
-      return timestamp > 0 && timestamp < requiredCheckpoint;
-    });
-    let reachedCheckpoint = reachesCheckpoint(items);
-    let historyFailed = false;
-    if (!reachedCheckpoint && availablePages > 1) {
-      for (let page = 2; page <= availablePages && !reachedCheckpoint; page += 1) {
-        try {
-          const { items: historyItems } = await readPage(page);
-          items.push(...historyItems);
-          if (reachesCheckpoint(historyItems)) reachedCheckpoint = true;
-        } catch {
-          historyFailed = true;
-          break;
-        }
-      }
-    }
-    const complete = !historyFailed && (reachedCheckpoint || availablePages === pageCount);
-    return { items, truncated: !complete, complete };
-  }
-
-  async refresh() {
-    if (this.refreshing) return this.refreshing;
-    if (!this.token || !this.userId) {
-      this.emit({ ...this.view, status: "unavailable", error: "未配置 API 账户令牌", nextRefreshAt: this.now() + this.refreshMs });
-      return;
-    }
-    this.refreshing = (async () => {
-      try {
-        const [profile, logResult] = await Promise.all([
-          this.requestJson("/api/user/self"),
-          this.readLogs(),
-        ]);
-        const now = this.now();
-        const counters = logResult.complete
-          ? this.updateCounter(logResult.items)
-          : this.counter && { totalTokens: this.counter.totalTokens,
-              dailyTokens: this.counter.dailyDate === localDateKey(now) ? this.counter.dailyTokens : null };
-        this.emit(normalizeApiAccountView(profile, logResult.items, {
-          now,
-          refreshMs: this.refreshMs,
-          truncated: logResult.truncated,
-          cumulativeTokens: counters?.totalTokens ?? null,
-          persistentTodayTokens: counters?.dailyTokens ?? null,
-        }));
-      } catch {
-        this.emit({ ...this.view, status: "error", error: "API 账户接口请求失败", nextRefreshAt: Date.now() + this.refreshMs });
-      } finally {
-        this.refreshing = null;
-      }
-    })();
-    return this.refreshing;
-  }
-
-  async start() {
-    if (!this.stopped) return this.view;
-    this.stopped = false;
-    this.emit({ ...this.view, status: "loading", error: null });
-    await this.refresh();
-    if (!this.managed) {
-      this.timer = setInterval(() => this.refresh().catch(() => {}), this.refreshMs);
-      this.timer.unref?.();
-    }
-    return this.view;
-  }
-
-  async stop() {
-    this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-  }
 }
 
 const resetForecastMetric = (id, label, hours, probability = null) => {
@@ -3874,16 +3117,12 @@ export class DailyNewsClient {
 }
 
 export class CombinedUsageClient {
-  constructor({ command = resolveCodexExecutable(), provider = loadApiProviderConfig(undefined, { migrateSourceId: true }), refreshMs = DEFAULT_REFRESH_MS, forecastFetch = globalThis.fetch, newsFetch = globalThis.fetch, onUpdate = () => {} } = {}) {
+  constructor({ command = resolveCodexExecutable(), getResumeWaits, forecastFetch = globalThis.fetch, newsFetch = globalThis.fetch, onUpdate = () => {} } = {}) {
     this.onUpdate = onUpdate;
     this.history = new UsageHistory({ filePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "usage-history.json") : null });
-    this.refreshMs = refreshMs;
-    this.timer = null;
-    this.nextRefreshAt = null;
+    this.feedTimer = null;
     this.officialView = { status: "loading", windows: [], todayTokens: null, last7DaysTokens: null, lifetimeTokens: null, fetchedAt: null, error: null, resumeAccountKey: null, resumeQuota: null };
     this.localOfficialView = { status: "loading", dailyDate: null, todayTokens: null, last7DaysTokens: null, lifetimeTokens: null, cacheHitRate: null, fetchedAt: null, error: null };
-    this.accountView = normalizeApiAccountView(null, [], { refreshMs });
-    this.apiView = normalizeApiUsageView(null, null, provider);
     this.feedRequests = { news: 0, forecast: 0 };
     this.localOfficial = new LocalCodexTokenTracker({
       history: this.history,
@@ -3891,8 +3130,7 @@ export class CombinedUsageClient {
     });
     this.official = new UsageClient({
       command,
-      refreshMs,
-      managed: true,
+      getResumeWaits,
       onUpdate: (view) => {
         this.officialView = view;
         this.history.recordQuota(view);
@@ -3910,8 +3148,6 @@ export class CombinedUsageClient {
         this.emit();
       },
     });
-    this.account = new ApiAccountUsageClient({ refreshMs, managed: true, onUpdate: (view) => { this.accountView = view; this.emit(); } });
-    this.api = new ApiUsageClient({ provider, refreshMs, managed: true, onUpdate: (view) => { this.apiView = view; this.emit(); } });
     this.dailyNews = new DailyNewsClient({
       fetchImpl: newsFetch, onUpdate: () => this.emit({ feedsOnly: true }),
       cachePath: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor", "ai-daily.json") : null,
@@ -3955,12 +3191,9 @@ export class CombinedUsageClient {
       schemaVersion: 2,
       usageHistory: this.history?.snapshot() || null,
       weeklyAgents: this.localOfficialView?.weeklyAgents ?? null,
-      nextRefreshAt: this.nextRefreshAt,
       sources: {
-        session: toSessionUsageSource(officialView, Date.now(), this.refreshMs),
-        official: toOfficialUsageSource(officialView, Date.now(), this.refreshMs),
-        "api-account": this.accountView,
-        [this.apiView.id]: this.apiView,
+        session: toSessionUsageSource(officialView),
+        official: toOfficialUsageSource(officialView),
         "reset-forecast": { ...this.forecast?.view, ...this.notices?.summary(this.forecast?.view),
           refreshing: !!this.forecast?.controller || !!this.notices?.controller,
           hotTopics: { ...this.dailyNews?.topics, refreshing: !!this.dailyNews?.topicController },
@@ -3988,7 +3221,7 @@ export class CombinedUsageClient {
       ...usage,
       sources: {
         ...baseUsage.sources,
-        session: toSessionUsageSource({ ...usage, fetchedAt: sampledAt }, sampledAt, this.refreshMs),
+        session: toSessionUsageSource({ ...usage, fetchedAt: sampledAt }, sampledAt),
       },
     };
   }
@@ -3997,40 +3230,36 @@ export class CombinedUsageClient {
     return this.localOfficial.setAutoResumeThreadIds(values);
   }
 
-  setRefreshInterval(refreshMs) {
-    if (![30000, 60000].includes(refreshMs) || refreshMs === this.refreshMs) return;
-    this.refreshMs = refreshMs;
-    for (const client of [this.official, this.account, this.api]) client.refreshMs = refreshMs;
-    if (this.timer) this.scheduleRefresh();
+  checkSubscription() {
+    if (this.official.stopped || Date.now() - this.official.lastCheckAt < 30_000) return;
+    return this.official.refresh();
   }
 
-  scheduleRefresh() {
-    if (this.timer) clearInterval(this.timer);
-    this.nextRefreshAt = Date.now() + this.refreshMs;
-    this.timer = setInterval(() => {
-      this.nextRefreshAt = Date.now() + this.refreshMs;
-      this.emit();
-      this.dailyNews.refresh().catch(() => {});
-      this.notices?.refresh()?.catch(() => {});
-      Promise.all([this.official.refresh(), this.account.refresh(), this.api.refresh(), this.forecast.refresh()]).catch(() => {});
-    }, this.refreshMs);
-    this.timer.unref?.();
-    this.emit();
+  syncResumeWaits() {
+    this.official.syncResumeWaits();
   }
 
   async start() {
+    if (this.feedTimer) return;
+    // Feed clients enforce their own due times. UI and quota events must
+    // never cause extra news, forecast or reset-notice requests.
+    this.feedTimer = setInterval(() => {
+      this.dailyNews.refresh().catch(() => {});
+      this.notices.refresh()?.catch(() => {});
+      this.forecast.refresh().catch(() => {});
+    }, 60_000);
+    this.feedTimer.unref?.();
     this.dailyNews.refresh().catch(() => {});
     this.notices.refresh()?.catch(() => {});
-    await Promise.all([this.official.start(), this.localOfficial.start(), this.account.start(), this.api.start(), this.forecast.start()]);
-    this.scheduleRefresh();
+    await Promise.all([this.official.start(), this.localOfficial.start(), this.forecast.start()]);
   }
 
   async stop() {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    clearInterval(this.feedTimer);
+    this.feedTimer = null;
     this.dailyNews.stop();
     this.notices.stop();
-    await Promise.all([this.official.stop(), this.localOfficial.stop(), this.account.stop(), this.api.stop(), this.forecast.stop()]);
+    await Promise.all([this.official.stop(), this.localOfficial.stop(), this.forecast.stop()]);
     this.history?.flush(true);
   }
 }
@@ -4106,7 +3335,7 @@ export class AppServerRpc {
     });
 
     await this.request("initialize", {
-      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.7.2" },
+      clientInfo: { name: "codex-usage-monitor", title: "Codex Usage Monitor", version: "3.8.0" },
       capabilities: { optOutNotificationMethods: [], ...(this.experimentalApi ? { experimentalApi: true } : {}) },
     });
     this.notify("initialized");
@@ -4203,10 +3432,12 @@ export class AppServerRpc {
 }
 
 export class UsageClient {
-  constructor({ command = resolveCodexExecutable(), refreshMs = DEFAULT_REFRESH_MS, managed = false, onUpdate = () => {}, authStatePath = resolveAuthStatePath() } = {}) {
+  constructor({ command = resolveCodexExecutable(), refreshMs = DEFAULT_REFRESH_MS, getResumeWaits = () => [], onUpdate = () => {}, authStatePath = resolveAuthStatePath() } = {}) {
     this.command = command;
     this.refreshMs = refreshMs;
-    this.managed = managed;
+    this.getResumeWaits = getResumeWaits;
+    this.lastCheckAt = 0;
+    this.noticeCheckAt = 0;
     this.onUpdate = onUpdate;
     this.rpc = null;
     this.authStatePath = authStatePath;
@@ -4311,6 +3542,14 @@ export class UsageClient {
     }
     // Sparse notifications must only inherit fields from their own quota pool.
     const rateLimits = mergeRateLimitSnapshot(byId[limitId], { ...params.rateLimits, limitId });
+    // A changed main-pool window can warrant a fresh read. Neither the
+    // notification nor any fields inherited from a previous read authorize
+    // a send. Ignore identical echoes and patches for model-specific pools.
+    if (limitId === "codex" && ["primary", "secondary"].some(slot =>
+      ["usedPercent", "resetsAt"].some(key => rateLimits[slot]?.[key] !== byId[limitId]?.[slot]?.[key]))) {
+      this.noticeCheckAt ||= Date.now() + 250;
+      this.syncResumeWaits();
+    }
     byId[limitId] = rateLimits;
     this.rateLimits = { ...(this.rateLimits || {}), rateLimits, rateLimitsByLimitId: Object.keys(byId).length ? byId : null };
     this.emit({
@@ -4340,8 +3579,34 @@ export class UsageClient {
     });
   }
 
+  // Share one timer across all windows and pending threads. Recompute it
+  // when a wait is created, retried or cancelled, without pushing the next
+  // reconciliation further into the future on every local log event.
+  syncResumeWaits() {
+    if (this.stopped || this.refreshing) return;
+    const last = this.lastCheckAt;
+    let due = Math.min(last + this.refreshMs, this.startupRetryAt ?? Infinity);
+    for (const wait of this.getResumeWaits()) {
+      if (wait.reason === "desktop-send-unconfirmed"
+          || (wait.accountKey && this.view.resumeAccountKey && wait.accountKey !== this.view.resumeAccountKey)) continue;
+      for (const at of [wait.nextAttemptAt, wait.resetAt, this.noticeCheckAt]) {
+        if (at > last) due = Math.min(due, Math.max(at, last + 10_000));
+      }
+    }
+    if (this.timer && this.dueAt === due) return;
+    clearTimeout(this.timer);
+    this.dueAt = due;
+    this.timer = setTimeout(() => this.refresh().catch(() => {}), Math.max(0, due - Date.now()));
+    this.timer.unref?.();
+  }
+
   async refresh() {
     if (this.refreshing) return this.refreshing;
+    clearTimeout(this.timer);
+    this.timer = null;
+    const firstRead = !this.lastCheckAt;
+    this.lastCheckAt = Date.now();
+    this.noticeCheckAt = 0;
     this.refreshing = (async () => {
       try {
         const rpc = await this.ensureConnected();
@@ -4415,8 +3680,11 @@ export class UsageClient {
         }
         this.emitFailure(error);
       } finally {
+        // Give a cold CLI one early retry without repeatedly polling an offline service.
+        this.startupRetryAt = firstRead && this.view.status === "error" ? Date.now() + 10_000 : null;
         this.pollQuotaUpdates = null;
         this.refreshing = null;
+        this.syncResumeWaits();
       }
     })();
     return this.refreshing;
@@ -4427,17 +3695,13 @@ export class UsageClient {
     this.stopped = false;
     this.emit({ ...this.view, status: "loading", error: null });
     await this.refresh();
-    if (!this.stopped && !this.managed) {
-      this.timer = setInterval(() => this.refresh().catch(() => {}), this.refreshMs);
-      this.timer.unref?.();
-    }
     return this.view;
   }
 
   async stop() {
     this.stopped = true;
     this.stopGeneration += 1;
-    if (this.timer) clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = null;
     const rpc = this.rpc;
     this.rpc = null;

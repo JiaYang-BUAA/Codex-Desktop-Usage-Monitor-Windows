@@ -15,17 +15,6 @@ $node = Resolve-CodexUsageNodePath
 $env:CODEX_USAGE_POWERSHELL_PATH = Resolve-CodexUsagePowerShellPath
 $cliPath = Resolve-CodexUsageCliPath
 if ($cliPath) { $env:CODEX_USAGE_CODEX_PATH = Resolve-CodexUsageRunnableCliPath -CliPath $cliPath }
-try {
-  [void](Import-CodexUsagePersistedProvider)
-} catch {
-  Write-Warning $_.Exception.Message
-}
-try {
-  [void](Import-CodexUsagePersistedAccount)
-} catch {
-  Write-Warning $_.Exception.Message
-}
-$env:CODEX_USAGE_ACCOUNT_COUNTER_PATH = $CodexUsageAccountCounterPath
 
 $mutexName = 'Local\CodexUsageMonitor'
 $mutex = [Threading.Mutex]::new($false, $mutexName)
@@ -136,7 +125,6 @@ try {
     startupPhase = $startupPhase
     startupVerifiedAt = if ($verified) { (Get-Date).ToString('o') } else { $null }
     previousInjectors = @($owned | Select-Object ProcessId, InjectorPath, Port)
-    providerConfigPath = if ($env:CODEX_USAGE_PROVIDER_CONFIG_PATH) { [IO.Path]::GetFullPath($env:CODEX_USAGE_PROVIDER_CONFIG_PATH) } else { $null }
   })
 } catch {
   if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue }

@@ -56,18 +56,14 @@ try {
   }), {
     schemaVersion: 2,
     metrics: { official: ["secondaryRemaining", "currentTaskTokens"] },
-    metricOrder: ["official:secondaryRemaining", "api-account:balance"],
-    apiKeyMetricsVersion: 0,
+    metricOrder: ["official:secondaryRemaining"],
     officialMetricsVersion: 2,
     unifiedMetricsVersion: 1,
     minimalMode: true,
-    countdownVisualization: false,
-    refreshEvery30Seconds: false,
     englishUi: true,
     updateNotifications: false,
     autoResume: false,
     autoResumeSharedMessage: false,
-    showApiColumns: true,
     showHourlyActivity: true,
     showUsageDashboard: true,
     autoResumeMessage: "继续",
@@ -108,7 +104,7 @@ try {
   assert.equal(replaced.autoResumeThreads[threadId].enabled, true);
   assert.equal(first.current, null);
   await first.save({
-    metrics: { official: ["secondaryRemaining", "currentTaskTokens"], "api-account": [], "quota-token": ["wholeEstimateTokens"] },
+    metrics: { official: ["secondaryRemaining", "currentTaskTokens"], "api-account": ["balance"], acme: ["usedAmount"], "quota-token": ["wholeEstimateTokens"] },
     unifiedMetricsVersion: 1,
     minimalMode: false,
     countdownVisualization: true,
@@ -116,12 +112,12 @@ try {
     englishUi: false,
     updateNotifications: true,
     autoResume: true,
-    showApiColumns: false,
+    showApiColumns: true,
     showResetForecast: false,
     showHourlyActivity: false,
     showUsageDashboard: false,
     showQuotaToken: false,
-    metricOrder: ["official:secondaryRemaining", "quota-token:wholeEstimateTokens", "api-account:balance"],
+    metricOrder: ["acme:usedAmount", "official:secondaryRemaining", "quota-token:wholeEstimateTokens", "api-account:balance"],
     autoResumeMessage: "请继续完成当前任务",
     autoResumeThreads: { [threadId]: { enabled: true, message: "请继续完成当前任务" }, invalid: { enabled: true, message: "bad" } },
   });
@@ -130,20 +126,19 @@ try {
   const restarted = await createUiSettingsStore(settingsPath);
   assert.deepEqual(restarted.current.metrics, {
     official: ["secondaryRemaining", "currentTaskTokens"],
-    "api-account": [],
   });
-  assert.equal(restarted.current.countdownVisualization, true);
-  assert.equal(restarted.current.refreshEvery30Seconds, true);
+  assert.equal(Object.hasOwn(restarted.current, "countdownVisualization"), false);
+  assert.equal(Object.hasOwn(restarted.current, "refreshEvery30Seconds"), false);
   assert.equal(restarted.current.updateNotifications, true);
   assert.equal(restarted.current.autoResume, true);
-  assert.equal(restarted.current.showApiColumns, false);
+  assert.equal(Object.hasOwn(restarted.current, "showApiColumns"), false);
   assert.equal(Object.hasOwn(restarted.current, "showResetForecast"), false, "legacy settings cannot hide the forecast and resume column");
   assert.equal(restarted.current.showHourlyActivity, false);
   assert.equal(restarted.current.showUsageDashboard, false);
   assert.equal(normalizeUiSettings({ showHourlyActivity: false }).showUsageDashboard, true);
   assert.equal(normalizeUiSettings({}).showHourlyActivity, true);
   assert.equal(Object.hasOwn(restarted.current, "showQuotaToken"), false, "the retired feature switch is dropped while loading old settings");
-  assert.deepEqual(restarted.current.metricOrder, ["official:secondaryRemaining", "api-account:balance"]);
+  assert.deepEqual(restarted.current.metricOrder, ["official:secondaryRemaining"]);
   assert.equal(restarted.current.autoResumeMessage, "请继续完成当前任务");
   await restarted.save({ ...restarted.current, autoResumeSharedMessage: true });
   const reloaded = await createUiSettingsStore(settingsPath);

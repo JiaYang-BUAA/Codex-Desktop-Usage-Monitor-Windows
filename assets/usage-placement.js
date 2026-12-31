@@ -281,12 +281,9 @@
     host.style.setProperty("--usage-left", `${Math.round(placementX)}px`);
     host.style.setProperty("--usage-top", `${Math.round(placementY)}px`);
     host.style.setProperty("--usage-max-width", `${available}px`);
-    const apiColumnsVisible = host.dataset.apiColumns !== "false";
     const subscriptionWidth = 240;
     const columnWidths = [264, subscriptionWidth, subscriptionWidth];
-    if (apiColumnsVisible) columnWidths.push(230, 170);
-    const columnCount = Math.max(columnWidths.length, Number.parseInt(host.dataset.columnCount, 10) || 0);
-    while (columnWidths.length < columnCount) columnWidths.push(230);
+    const columnCount = columnWidths.length;
     const columnWidthTotal = columnWidths.reduce((total, width) => total + width, 0);
     const historyOpen = host.dataset.historyOpen === "true";
     const viewportWidth = Math.max(1, window.innerWidth - 24);

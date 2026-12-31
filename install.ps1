@@ -74,7 +74,7 @@ if (-not $SkipShortcut) {
   $cliPath = Resolve-CodexUsageCliPath -DesktopPath $desktopPath
   if (-not $storePackage -and -not $cliPath) {
     if ($NonInteractive) {
-      Write-Warning '未找到 codex.exe。官方订阅用量可能不可用；API Provider 模式仍可使用。'
+      Write-Warning '未找到 codex.exe。官方订阅用量可能不可用。'
     } else {
       $cliPath = Read-CodexUsageExecutablePath '未自动找到 Codex CLI，请输入 codex.exe'
       if (-not $cliPath) { Write-Warning '未提供 codex.exe，官方订阅用量可能不可用。' }

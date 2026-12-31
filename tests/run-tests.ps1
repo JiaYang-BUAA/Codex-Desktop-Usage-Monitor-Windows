@@ -62,7 +62,7 @@ $javascriptFiles = @(
   'scripts\usage\credits.mjs',
   'scripts\usage\backfill.mjs', 'tests\usage-backfill.mjs',
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
-  'assets\usage-dashboard.js', 'scripts\dashboard-stats.mjs', 'tests\dashboard.mjs', 'tests\usage-tabs.mjs', 'assets\usage-inject.js', 'assets\usage-history.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\usage\history.mjs', 'tests\usage-history.mjs', 'scripts\validate-provider.mjs',
+  'assets\usage-dashboard.js', 'scripts\dashboard-stats.mjs', 'tests\dashboard.mjs', 'tests\usage-tabs.mjs', 'assets\usage-inject.js', 'assets\usage-history.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\usage\history.mjs', 'tests\usage-history.mjs',
   'scripts\ui-settings.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'tests\current-thread.mjs', 'tests\usage-client.mjs', 'tests\usage-monitor-lifecycle.mjs', 'tests\ui-settings.mjs', 'tests\auto-updater.mjs', 'tests\auto-update-worker.mjs', 'tests\auto-resume.mjs', 'tests\desktop-request.mjs', 'tests\auto-resume-integration.mjs'
 )
 foreach ($relative in $javascriptFiles) {
@@ -117,15 +117,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Codex Desktop queue integration tests failed.'
 if ($LASTEXITCODE -ne 0) { throw 'Quota recovery auto-resume integration tests failed.' }
 & $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\auto-update.ps1') @archiveOptions
 if ($LASTEXITCODE -ne 0) { throw 'Automatic update package validation tests failed.' }
-& $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\provider-persistence.ps1')
-if ($LASTEXITCODE -ne 0) { throw 'Provider persistence tests failed.' }
-& $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\panel-configuration.ps1')
-if ($LASTEXITCODE -ne 0) { throw 'Panel configuration tests failed.' }
-foreach ($relative in @('config\providers\cctq.example.json', 'config\providers\custom.example.json')) {
-  & $node (Join-Path $root 'scripts\validate-provider.mjs') (Join-Path $root $relative) *> $null
-  if ($LASTEXITCODE -ne 0) { throw "Provider validation failed: $relative" }
-}
-
 & $pwsh -NoLogo -NoProfile -File (Join-Path $root 'scripts\launch-codex-monitor.ps1') -SelfTest
 if ($LASTEXITCODE -ne 0) { throw 'Launcher decision tests failed.' }
 
@@ -211,8 +202,7 @@ $runtimeFiles = @(
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
   'assets\usage-dashboard.js', 'scripts\dashboard-stats.mjs', 'assets\usage-inject.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'scripts\auto-update.ps1', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\monitor-utils.ps1',
   'scripts\start-monitor.ps1', 'scripts\resolve-desktop-queue-cli.ps1', 'scripts\launch-codex-monitor.ps1', 'scripts\launch-codex-monitor-hidden.vbs',
-  'scripts\install-monitor-launcher.ps1', 'scripts\configure-api-provider.ps1', 'scripts\clear-api-provider.ps1',
-  'scripts\configure-api-account.ps1', 'scripts\clear-api-account.ps1', 'scripts\configure-token-baseline.ps1', 'scripts\clear-token-baseline.ps1'
+  'scripts\install-monitor-launcher.ps1'
 )
 $runtimeSource = ($runtimeFiles | ForEach-Object { Get-Content -LiteralPath (Join-Path $root $_) -Raw -Encoding UTF8 }) -join "`n"
 foreach ($forbidden in @('.codex\auth.json', '.codex/config.toml', 'Stop-Process ChatGPT', 'Invoke-Expression', 'DownloadString')) {
@@ -220,12 +210,9 @@ foreach ($forbidden in @('.codex\auth.json', '.codex/config.toml', 'Stop-Process
 }
 if ($runtimeSource -match 'C:\\Users\\yang|E:\\codex') { throw 'A personal absolute path is embedded in runtime source.' }
 if ($runtimeSource -notmatch 'IApplicationActivationManager') { throw 'Packaged Codex must be launched through the Windows activation API.' }
-if ($runtimeSource -notmatch 'CODEX_USAGE_API_KEY') { throw 'API key environment contract is missing.' }
-if ($runtimeSource -notmatch 'CODEX_USAGE_ACCOUNT_TOKEN' -or $runtimeSource -notmatch 'New-Api-User') { throw 'API account environment or authentication contract is missing.' }
-if ($runtimeSource -notmatch 'account-token-counter.json' -or $runtimeSource -notmatch 'InitialTokens') { throw 'Token baseline persistence contract is missing.' }
+if ($runtimeSource -match 'CODEX_USAGE_(API_KEY|ACCOUNT_TOKEN|PROVIDER_CONFIG_PATH)|__codexUsageMonitorConfigureSource|usage-refresh-ring|usage-refresh-countdown|refreshEvery30Seconds|showApiColumns|countdownVisualization') { throw 'Retired provider or refresh controls are still active.' }
 if ($runtimeSource -notmatch 'official-token-counter.json' -or $runtimeSource -notmatch 'LocalCodexTokenTracker' -or $runtimeSource -notmatch 'last_token_usage' -or $runtimeSource -notmatch 'LOCAL_TOKEN_COUNTER_SCHEMA_VERSION\s*=\s*8' -or $runtimeSource -notmatch 'officialLifetimePendingTokens' -or $runtimeSource -notmatch 'setOfficialLifetimeTokens' -or $runtimeSource -notmatch 'officialLast7DaysPendingTokens' -or $runtimeSource -notmatch 'setOfficialLast7DaysTokens' -or $runtimeSource -notmatch 'OFFICIAL_MODEL_PROVIDER_ID' -or $runtimeSource -notmatch 'requires_openai_auth' -or $runtimeSource -notmatch 'account/read' -or $runtimeSource -notmatch 'config/read' -or $runtimeSource -notmatch 'conversationTokenDelta' -or $runtimeSource -notmatch 'official-conversation-raw' -or $runtimeSource -notmatch 'seenEvents' -or $runtimeSource -notmatch 'thread_settings_applied' -or $runtimeSource -notmatch 'session_meta' -or $runtimeSource -notmatch 'turn_id' -or $runtimeSource -notmatch 'chatgptauthtokens' -or $runtimeSource -notmatch 'personalaccesstoken') { throw 'Official authenticated-provider raw conversation Token attribution and persistence contract is missing.' }
 if ($runtimeSource -notmatch 'data-above-composer-conversation-id' -or $runtimeSource -notmatch 'data-conversation-id' -or $runtimeSource -notmatch 'data-thread-id' -or $runtimeSource -notmatch 'chatgpt' -or $runtimeSource -notmatch 'auxiliaryConversationPresent' -or $runtimeSource -notmatch 'initialRoute' -or $runtimeSource -notmatch 'isMainCodexRendererTarget' -or $runtimeSource -notmatch 'currentStatus' -or $runtimeSource -notmatch 'turn_aborted' -or $runtimeSource -notmatch 'currentTaskTokens' -or $runtimeSource -notmatch 'lastTurnTokens' -or $runtimeSource -notmatch 'cacheHitRate' -or $runtimeSource -notmatch 'cached_input_tokens' -or $runtimeSource -notmatch 'last7DaysTokens' -or $runtimeSource -notmatch 'dailyUsageBuckets' -or $runtimeSource -notmatch 'contextCompactions' -or $runtimeSource -notmatch 'window_number') { throw 'Current-session and seven-day usage contract is missing.' }
-if ($runtimeSource -notmatch 'ProtectedData') { throw 'DPAPI persistence contract is missing.' }
 if ($runtimeSource -notmatch 'Resolve-CodexUsageCliPath') { throw 'Codex CLI auto-discovery contract is missing.' }
 if ($runtimeSource -notmatch 'Resolve-CodexUsageNonStoreDesktopPath') { throw 'Non-Store Codex Desktop auto-discovery contract is missing.' }
 if ($runtimeSource -notmatch 'Get-CodexUsageAppPackageViaWindowsPowerShell' -or $runtimeSource -notmatch 'Get-CodexUsageWindowsPowerShellPath') { throw 'PowerShell 7 Store package compatibility fallback is missing.' }
@@ -234,18 +221,17 @@ if ($runtimeSource -notmatch 'CODEX_USAGE_DESKTOP_PATH') { throw 'Custom desktop
 if ($runtimeSource -notmatch '\[Threading\.Mutex\]') { throw 'Startup mutex contract is missing.' }
 if ($runtimeSource -notmatch "Local\\CodexUsageMonitor'") { throw 'Cross-port startup mutex contract is missing.' }
 if ($runtimeSource -notmatch 'TARGET_ABSENCE_EXIT_MS\s*=\s*180000' -or $runtimeSource -notmatch 'nextEndpointLoss') { throw 'Orphan injector shutdown grace-period contract is missing.' }
-if ($runtimeSource -notmatch 'redirect:\s*"error"' -or $runtimeSource -notmatch '只有本机回环地址允许 HTTP') { throw 'Credential transport hardening contract is missing.' }
+if ($runtimeSource -notmatch 'redirect:\s*"error"') { throw 'Local CDP requests must reject redirects.' }
 if ($runtimeSource -match 'await usageClient\.start\(\)') { throw 'Initial usage refresh must not delay renderer injection.' }
 if ($runtimeSource -notmatch 'usageStartPromise = usageClient\.start\(\)') { throw 'Background initial usage refresh contract is missing.' }
 if ($runtimeSource -notmatch 'Read-CodexUsageStartupLog' -or $runtimeSource -notmatch 'expected-pid' -or $runtimeSource -notmatch 'waiting-ui') { throw 'Monitor startup retry and empty-log safety contract is missing.' }
 if ($runtimeSource -notmatch '\$owned = @\(Get-CodexUsageInjectorProcesses\)') { throw 'Cross-port injector cleanup contract is missing.' }
-if ($runtimeSource -notmatch 'rate-limited' -or $runtimeSource -notmatch 'HTTP 429') { throw 'API rate-limit backoff contract is missing.' }
-if ($runtimeSource -notmatch 'minimalMode' -or $runtimeSource -notmatch 'countdownVisualization' -or $runtimeSource -notmatch 'englishUi' -or $runtimeSource -notmatch 'updateNotifications' -or $runtimeSource -notmatch 'usage-refresh-ring') { throw 'Display mode controls are missing.' }
+if ($runtimeSource -notmatch 'minimalMode' -or $runtimeSource -notmatch 'englishUi' -or $runtimeSource -notmatch 'updateNotifications') { throw 'Display mode controls are missing.' }
 if ($runtimeSource -notmatch 'autoResume' -or $runtimeSource -notmatch 'autoResumeMessage' -or $runtimeSource -notmatch 'usage_limit_exceeded' -or $runtimeSource -notmatch 'sendContinueThroughDesktop' -or $runtimeSource -notmatch 'normalizeAutoResumeMessage' -or $runtimeSource -notmatch 'thread/resume' -or $runtimeSource -notmatch 'turn/start' -or $runtimeSource -notmatch 'clientUserMessageId' -or $runtimeSource -notmatch 'usage_monitor_auto_resume') { throw 'Quota recovery desktop internal-request auto-resume contract is missing.' }
 if ($runtimeSource -match 'Input\.insertText' -or $runtimeSource -match 'prepareAutoResume') { throw 'Legacy Composer typing auto-resume must not remain active.' }
 if ($runtimeSource -notmatch 'placementStrategy' -or $runtimeSource -notmatch 'visible-editable-not-found' -or $runtimeSource -notmatch 'preferredComposer' -or $runtimeSource -notmatch 'candidateScore' -or $runtimeSource -notmatch 'diagnose\(\)') { throw 'DOM compatibility diagnostics are missing.' }
 if ($runtimeSource -match 'window-not-focused' -or $runtimeSource -match 'blurHandler' -or $runtimeSource -match 'document\.hasFocus') { throw 'The monitor must remain visible when the Codex window loses focus.' }
-if ($runtimeSource -notmatch 'LOCAL_TOKEN_IDLE_SCAN_MS\s*=\s*12000' -or $runtimeSource -notmatch 'localTokenNextScanDelay') { throw 'Adaptive local-token scan contract is missing.' }
+if ($runtimeSource -notmatch 'watchSessionLogs' -or $runtimeSource -notmatch 'LOCAL_TOKEN_RECONCILE_MS' -or $runtimeSource -notmatch 'LOCAL_TOKEN_IDLE_SCAN_MS\s*=\s*12000' -or $runtimeSource -notmatch 'localTokenNextScanDelay') { throw 'Adaptive local-token scan contract is missing.' }
 if ($runtimeSource -match '(?i)dream[ -]?skin|CODEX_DREAM|codex-dream') { throw 'Removed Dream Skin runtime compatibility is still present.' }
 if ($runtimeSource -notmatch 'runtimeVersion') { throw 'Runtime version state contract is missing.' }
 if ($runtimeSource -notmatch '--remote-debugging-address=127\.0\.0\.1') { throw 'Local CDP binding contract is missing.' }
@@ -269,11 +255,11 @@ if (Test-Path -LiteralPath $githubDirectory -PathType Container) {
 }
 
 $agentGuide = Get-Content -LiteralPath (Join-Path $root 'AGENTS.md') -Raw -Encoding UTF8
-foreach ($requiredGuideText in @('install\.ps1', 'Never ask.*API key', 'WindowsApps', 'run-tests\.ps1', 'Codex-Assisted Configuration', 'InitialTokens', 'sanitized.*response')) {
+foreach ($requiredGuideText in @('install\.ps1', 'WindowsApps', 'run-tests\.ps1', '127\.0\.0\.1', 'auth\.json', 'Never ask.*credentials')) {
   if ($agentGuide -notmatch $requiredGuideText) { throw "Codex installation guide is missing: $requiredGuideText" }
 }
 $readme = Get-Content -LiteralPath (Join-Path $root 'README.md') -Raw -Encoding UTF8
-foreach ($requiredReadmeText in @('三步开始使用', 'docs/images/monitor-collapsed.png', 'docs/images/monitor-expanded.png', 'docs/images/monitor-minimal.png', 'docs/images/configure-api-key.png', 'docs/data-sources.md', 'docs/troubleshooting.md', 'AGENTS.md', 'install.ps1', '本会话', 'API 账户', 'API Key', '累计 Token 基准', '请求状态', '账户余额', '限额', '60', '极简模式', '倒计时可视化', '当前会话累计 Token', '上次回答消耗 Token', '缓存命中率', '近7天 Token', '自动压缩上下文次数', 'Tibo', 'latestTiboActivity', '直接关闭杀毒软件')) {
+foreach ($requiredReadmeText in @('三步开始使用', 'docs/images/monitor-collapsed.png', 'docs/images/monitor-expanded.png', 'docs/images/monitor-minimal.png', 'docs/data-sources.md', 'docs/troubleshooting.md', 'AGENTS.md', 'install.ps1', '本会话', '官方订阅', '60', '极简模式', '用量自动更新', '当前会话累计 Token', '上次回答消耗 Token', '缓存命中率', '近7天 Token', '自动压缩上下文次数', 'Tibo', 'latestTiboActivity', '直接关闭杀毒软件')) {
   if ($readme -notmatch [regex]::Escape($requiredReadmeText)) { throw "README installation guidance is missing: $requiredReadmeText" }
 }
 if ($readme -match '(?m)^#{2,}\s+[\d.]*\s*界面预览\s*$') { throw 'README preview should be an unnumbered introduction.' }
@@ -282,40 +268,15 @@ $previewAt = $readme.IndexOf('docs/images/monitor-expanded.png')
 $disclaimerAt = $readme.IndexOf('本项目是非官方项目')
 if ($previewAt -lt 0 -or $briefInstallAt -lt 0 -or $previewAt -ge $briefInstallAt) { throw 'README preview must appear before the brief installation section.' }
 if ($disclaimerAt -lt 0 -or $disclaimerAt -ge $previewAt) { throw 'README unofficial-project disclaimer must appear before the preview.' }
-if ($readme -match 'CCTQ') { throw 'README quick path should remain provider-neutral; protocol compatibility belongs in the detailed data-source guide.' }
 
 $dataSourceGuide = Get-Content -LiteralPath (Join-Path $root 'docs\data-sources.md') -Raw -Encoding UTF8
-foreach ($requiredDataSourceText in @('official-token-counter.json', '本机实时累计', '有限页数', '圆形表盘', 'CCTQ 风格', '请求指纹', 'HTTP 429', 'K', 'M', 'B')) {
+foreach ($requiredDataSourceText in @('official-token-counter.json', '本机实时累计', 'account/rateLimits/updated', '重置', 'Token', 'K', 'M', 'B')) {
   if ($dataSourceGuide -notmatch [regex]::Escape($requiredDataSourceText)) { throw "Detailed data-source guide is missing: $requiredDataSourceText" }
 }
 
 $troubleshootingGuide = Get-Content -LiteralPath (Join-Path $root 'docs\troubleshooting.md') -Raw -Encoding UTF8
 foreach ($requiredTroubleshootingText in @('state.json', '动态端口', 'launcher-error.log', '-Replace', '直接关闭杀毒软件')) {
   if ($troubleshootingGuide -notmatch [regex]::Escape($requiredTroubleshootingText)) { throw "Troubleshooting guide is missing: $requiredTroubleshootingText" }
-}
-
-function Test-JsonPropertyNames($Value) {
-  if ($null -eq $Value) { return }
-  if ($Value -is [Collections.IDictionary]) {
-    foreach ($key in $Value.Keys) {
-      if ([string]$key -match '(?i)api.?key|access.?token|secret|password|credential') { throw "Secret-like property found in example config: $key" }
-      Test-JsonPropertyNames $Value[$key]
-    }
-    return
-  }
-  if ($Value -is [Management.Automation.PSCustomObject]) {
-    foreach ($property in $Value.PSObject.Properties) {
-      if ($property.Name -match '(?i)api.?key|access.?token|secret|password|credential') { throw "Secret-like property found in example config: $($property.Name)" }
-      Test-JsonPropertyNames $property.Value
-    }
-    return
-  }
-  if ($Value -is [Collections.IEnumerable] -and $Value -isnot [string]) {
-    foreach ($item in $Value) { Test-JsonPropertyNames $item }
-  }
-}
-foreach ($example in Get-ChildItem -LiteralPath (Join-Path $root 'config\providers') -Filter '*.example.json' -File) {
-  Test-JsonPropertyNames (Get-Content -LiteralPath $example.FullName -Raw | ConvertFrom-Json)
 }
 
 if (-not $SkipPackageTest) {
@@ -493,4 +454,4 @@ if (-not $SkipPackageTest) {
   }
 }
 
-Write-Host 'PASS: syntax, protocols, renderer lifecycle, provider safety, launcher policy, secrets, and release package.'
+Write-Host 'PASS: syntax, protocols, renderer lifecycle, launcher policy, secrets, and release package.'

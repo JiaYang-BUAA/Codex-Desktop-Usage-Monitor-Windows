@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mock } from "node:test";
 import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -9,22 +10,14 @@ import path from "node:path";
 import { usageForWindow } from "../scripts/injector.mjs";
 import { ResetNotices } from "../scripts/usage/reset-notices.mjs";
 import {
-  ApiAccountUsageClient,
-  ApiUsageClient,
   ResetForecastClient,
   DailyNewsClient,
   TIBO_ACTIVITY_REFRESH_MS,
   LocalCodexTokenTracker,
   CombinedUsageClient,
   UsageClient,
-  accountLogIdentity,
-  loadApiProviderConfig,
   mergeRateLimitSnapshot,
   mergeOfficialLocalUsage,
-  normalizeApiUsageView,
-  normalizeApiAccountView,
-  normalizeCctqUsageView,
-  normalizeCredentialBaseUrl,
   normalizeResetForecastView,
   normalizeUsageView,
   conversationTokenDelta,
@@ -41,7 +34,6 @@ import {
   sessionTokenDelta,
   toOfficialUsageSource,
   toSessionUsageSource,
-  validateApiProviderConfig,
 } from "../scripts/usage-client.mjs";
 import { localTokenNextScanDelay } from "../scripts/usage/scheduling.mjs";
 import { UsageHistory } from "../scripts/usage/history.mjs";
@@ -582,7 +574,7 @@ for (const invalidPercent of [null, undefined, "", "   ", false, [], [0], {}]) {
   assert.equal(source.metrics.find((item) => item.id === "secondaryRemaining").value, "40%",
     "sparse main-pool updates resume from the main pool after Spark");
 }
-const official = toOfficialUsageSource(view, now.getTime(), 45000);
+const official = toOfficialUsageSource(view, now.getTime());
 const primaryResetDate = new Date(view.windows[0].resetsAt * 1000);
 const secondaryResetDate = new Date(view.windows[1].resetsAt * 1000);
 const padResetPart = (value) => String(value).padStart(2, "0");
@@ -605,7 +597,7 @@ assert.match(official.metrics.find((item) => item.id === "primaryReset").value, 
 assert.equal(official.metrics.find((item) => item.id === "todayTokens").value, "2万");
 assert.equal(official.metrics.find((item) => item.id === "last7DaysTokens").value, "3万");
 assert.equal(official.metrics.find((item) => item.id === "lifetimeTokens").value, "125万");
-assert.equal(official.nextRefreshAt - official.fetchedAt, 45000);
+assert.equal(Object.hasOwn(official, "nextRefreshAt"), false);
 const largeOfficial = toOfficialUsageSource({ ...view, todayTokens: 123456789, lifetimeTokens: 100000000 }, now.getTime());
 
 const proLimits = {
@@ -866,6 +858,76 @@ function quotaExceeded(timestamp, turnId) {
   });
 }
 
+// A fake observer makes notification loss, duplicate events and recovery
+// deterministic even on filesystems that do not support recursive watching.
+{
+  const root = mkdtempSync(path.join(os.tmpdir(), "codex-usage-events-"));
+  const now = Date.now() - 100, id = uuidAt(now - 5000, 501), other = uuidAt(now - 4000, 502);
+  const name = "a.jsonl", file = path.join(root, name), silent = path.join(root, "b.jsonl");
+  let listener;
+  let attempts = 0;
+  const tracker = new LocalCodexTokenTracker({
+    sessionRoot: root, counterPath: null, officialModelProviders: ["openai"],
+    watchImpl(folder, options) {
+      assert.equal(folder, root);
+      assert.equal(options.recursive, true);
+      if (++attempts === 2) throw new Error("temporarily unavailable");
+      listener = new EventEmitter();
+      listener.close = () => listener.emit("close");
+      return listener;
+    },
+  });
+  const flush = async ms => {
+    mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  try {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    writeFileSync(file, sessionMeta(now - 5000, id, "openai") + "\n");
+    writeFileSync(silent, sessionMeta(now - 4000, other, "openai") + "\n");
+    tracker.setCurrentThreadId(id);
+    await tracker.start();
+    const inventory = tracker.sessionDiscovery;
+    appendFileSync(silent, tokenCount(now, 13) + "\n");
+    appendFileSync(file, tokenCount(now, 7));
+    listener.emit("change", "change", name);
+    await flush(200);
+    appendFileSync(file, "\n");
+    for (let i = 0; i < 100; i++) listener.emit("change", "change", name);
+    await flush(50);
+    assert.equal(tracker.view.todayTokens, 7, "a continuous stream cannot postpone the first batch");
+    assert.equal(tracker.sessionDiscovery, inventory, "appends reuse the inventory");
+    assert.equal(tracker.getThreadView(other).currentTaskTokens, null, "only notified files were opened");
+    await flush(29_750);
+    assert.equal(tracker.view.todayTokens, 20, "independent reconciliation catches silent writes");
+    const nested = path.join(root, "new");
+    mkdirSync(nested);
+    writeFileSync(path.join(nested, "c.jsonl"), sessionMeta(now, uuidAt(now, 503), "openai") + "\n" + tokenCount(now, 9) + "\n");
+    listener.emit("change", "rename", "new");
+    await flush(250);
+    assert.equal(tracker.view.todayTokens, 29);
+    listener.emit("change", "change", null);
+    await flush(250);
+    assert.equal(tracker.view.todayTokens, 29, "a nameless event cannot double-count");
+    listener.emit("error", new Error("watch lost"));
+    appendFileSync(file, tokenCount(now + 1, 12, 5) + "\n");
+    await flush(2000);
+    assert.equal(tracker.view.todayTokens, 34, "a failed watch retry still scans");
+    assert.equal(tracker.watcher, null);
+    await flush(2000);
+    assert.ok(tracker.watcher, "the next fallback reattaches the listener");
+    appendFileSync(file, tokenCount(now + 2, 20, 8) + "\n");
+    listener.emit("change", "change", name);
+    await tracker.stop();
+    await flush(60_000);
+    assert.equal(tracker.view.todayTokens, 34, "stop cancels both the queued batch and the fallback");
+  } finally {
+    await tracker.stop();
+    mock.timers.reset();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 const chunkRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-chunks-"));
 try {
   const clock = localNoonTimestamp();
@@ -922,8 +984,11 @@ try {
   const history = { days: [] };
   let published;
   Object.assign(Object.create(CombinedUsageClient.prototype), { localOfficial: tracker, localOfficialView: view,
-    officialView: { status: "loading" }, apiView: { id: "fixture" }, refreshMs: 30000,
+    officialView: { status: "loading" },
     history: { snapshot: () => history }, onUpdate: result => { published = result; } }).emit();
+  assert.equal(Object.hasOwn(published, "nextRefreshAt"), false);
+  assert.equal(Object.hasOwn(published.sources.session, "nextRefreshAt"), false);
+  assert.deepEqual(Object.keys(published.sources), ["session", "official", "reset-forecast"]);
   assert.equal(published.usageHistory, history);
   assert.deepEqual(published.weeklyAgents, view.weeklyAgents);
   const before = changed;
@@ -1424,7 +1489,7 @@ try {
   await tracker.refresh();
   assert.equal(tracker.getThreadView(secondId).currentTaskTokens, null, "unselected old tasks are initially skipped");
   const combined = Object.create(CombinedUsageClient.prototype);
-  Object.assign(combined, { localOfficial: tracker, refreshMs: 30000 });
+  Object.assign(combined, { localOfficial: tracker });
   assert.equal(combined.setVisibleThreadIds([firstId, secondId, firstId, "invalid"]), true);
   assert.equal(combined.setVisibleThreadIds([secondId, firstId]), false, "same visible set does not rescan");
   await tracker.refresh();
@@ -2121,13 +2186,13 @@ try {
   await tracker.refresh();
   assert.deepEqual(summary(), ["12.05", "0.25"]);
   assert.equal(tracker.getThreadView(first).sessionCredits, "0.25");
-  const combined = Object.assign(Object.create(CombinedUsageClient.prototype), { localOfficial: tracker, refreshMs: 30000 });
+  const combined = Object.assign(Object.create(CombinedUsageClient.prototype), { localOfficial: tracker });
   const perWindow = id => metric(combined.usageForThread({ sources: {} }, id).sources.session, "sessionCredits").value;
   assert.equal(perWindow(first), "0.25");
   assert.equal(perWindow(second), "--");
   let published;
   Object.assign(combined, { officialView: cli("12.3", start + 1000), localOfficialView: tracker.view,
-    apiView: { id: "fixture" }, onUpdate: value => { published = value; } });
+    onUpdate: value => { published = value; } });
   combined.emit();
   assert.equal(metric(published.sources.official, "creditsBalance").value, "12.05");
   assert.equal(metric(published.sources.official, "todayCredits").value, "0.25");
@@ -2591,463 +2656,6 @@ const noSessionUsage = toSessionUsageSource({ ...view, currentThreadId: null, cu
 assert.equal(noSessionUsage.status, "unavailable");
 assert.equal(noSessionUsage.metrics.length, 11);
 assert.ok(noSessionUsage.metrics.every(item => item.value === "--"));
-
-const cctq = normalizeCctqUsageView({
-  data: { total_granted: 7500000, total_used: 2500000, unlimited_quota: false, expires_at: 0 },
-}, {
-  data: { quota_per_unit: 500000, quota_display_type: "CNY" },
-}, now.getTime());
-assert.equal(cctq.metrics.find((item) => item.id === "usedAmount").value, "¥5.0");
-assert.equal(cctq.metrics.find((item) => item.id === "quotaLimit").value, "¥15.0");
-assert.equal(cctq.metrics.find((item) => item.id === "expiresAt").value, "永久");
-for (const value of [{}, {total_granted:null,total_used:null,expires_at:"garbage"}]) {
-  const missing = normalizeCctqUsageView({data:value}, null);
-  assert.equal(missing.status, "error");
-  assert.deepEqual(missing.metrics.map(metric => metric.value), ["--","--","--"]);
-}
-assert.equal(normalizeCctqUsageView({data:{total_used:0,total_granted:0,expires_at:0}}, null).status, "ready");
-
-const customProvider = validateApiProviderConfig({
-  schemaVersion: 1,
-  id: "acme",
-  label: "Acme API",
-  baseUrl: "https://api.example.com/",
-  requests: { usagePath: "/v2/usage", statusPath: null },
-  auth: { header: "X-API-Key", scheme: "" },
-  response: {
-    usageRoot: "result.account",
-    statusRoot: "result.account",
-    used: "quota.used",
-    limit: "quota.limit",
-    unlimited: "quota.unlimited",
-    expiresAt: "subscription.expires",
-    quotaPerUnit: "display.perUnit",
-    currency: "display.currency",
-    defaultQuotaPerUnit: 100,
-    defaultCurrency: "USD",
-  },
-});
-assert.equal(customProvider.baseUrl, "https://api.example.com");
-assert.equal(customProvider.auth.header, "X-API-Key");
-{
-  const saved = process.env.CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT;
-  const override = process.env.CODEX_USAGE_BASE_URL;
-  try {
-    process.env.CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT = JSON.stringify(customProvider);
-    process.env.CODEX_USAGE_BASE_URL = "https://different.example.test";
-    assert.equal(loadApiProviderConfig().baseUrl, customProvider.baseUrl, "an imported key stays bound to its original snapshot");
-  } finally {
-    if (saved === undefined) delete process.env.CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT;
-    else process.env.CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT = saved;
-    if (override === undefined) delete process.env.CODEX_USAGE_BASE_URL;
-    else process.env.CODEX_USAGE_BASE_URL = override;
-  }
-}
-const custom = normalizeApiUsageView({
-  result: {
-    account: {
-      quota: { used: 1234, limit: 5000, unlimited: "false" },
-      subscription: { expires: "2026-07-25T00:00:00Z" },
-      display: { perUnit: 100, currency: "USD" },
-    },
-  },
-}, null, customProvider, now.getTime());
-assert.equal(custom.id, "acme");
-assert.equal(custom.label, "Acme API");
-assert.equal(custom.accountType, "api-key");
-assert.equal(custom.metrics.find((item) => item.id === "usedAmount").value, "$12.3");
-assert.equal(custom.metrics.find((item) => item.id === "quotaLimit").value, "$50.0");
-assert.equal(custom.metrics.find((item) => item.id === "expiresAt").value, "3天后");
-
-const noLimitProvider = validateApiProviderConfig({
-  schemaVersion: 1,
-  id: "raw",
-  label: "Raw API",
-  baseUrl: "http://127.0.0.1:8080",
-  requests: { usagePath: "/usage", statusPath: null },
-  auth: {},
-  response: { used: "used", limit: null, unlimited: null, defaultQuotaPerUnit: 1, defaultCurrency: "" },
-});
-const noLimit = normalizeApiUsageView({ used: 123 }, null, noLimitProvider, now.getTime());
-for (const id of ["session", "official", "api-account", "reset-forecast"]) {
-  assert.throws(() => validateApiProviderConfig({...noLimitProvider,id}), /内置/);
-}
-{
-  const directory = mkdtempSync(path.join(os.tmpdir(), "monitor-provider-id-"));
-  try {
-    const saved = path.join(directory, "provider.json");
-    writeFileSync(saved, JSON.stringify({ ...noLimitProvider, id: "official" }));
-    assert.throws(() => loadApiProviderConfig(saved), /内置/);
-    assert.equal(loadApiProviderConfig(saved, { migrateSourceId: true }).id, "api-key-official");
-    assert.equal(JSON.parse(readFileSync(saved, "utf8")).id, "official");
-  } finally { rmSync(directory, { recursive: true, force: true }); }
-}
-assert.equal(noLimit.metrics.find((item) => item.id === "usedAmount").value, "123.0");
-assert.equal(noLimit.metrics.find((item) => item.id === "quotaLimit").value, "不限");
-
-const baseProvider = {
-  schemaVersion: 1,
-  id: "test",
-  label: "Test API",
-  baseUrl: "https://api.example.com",
-  requests: { usagePath: "/usage", statusPath: null },
-  auth: {},
-  response: { used: "used" },
-};
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, baseUrl: "https://user:pass@example.com" }), /不能包含凭据/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, baseUrl: "file:///tmp/data" }), /HTTP/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, baseUrl: "http://api.example.com" }), /HTTPS/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, baseUrl: "https://api.example.com?tenant=1" }), /查询参数/);
-assert.equal(normalizeCredentialBaseUrl("http://localhost:8080/"), "http://localhost:8080");
-assert.equal(normalizeCredentialBaseUrl("http://[::1]:8080/"), "http://[::1]:8080");
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, requests: { usagePath: "//evil.example/usage" } }), /站内路径/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, auth: { header: "X-Key\r\nHost", scheme: "" } }), /请求头/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, auth: { header: "Cookie", scheme: "" } }), /受保护/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, credentials: { apiKey: "not-allowed" } }), /不支持的字段/);
-assert.throws(() => validateApiProviderConfig({ ...baseProvider, response: { used: "used", secret: "value" } }), /不支持的字段/);
-assert.equal(loadApiProviderConfig().id, "cctq");
-assert.throws(() => new ApiUsageClient({ provider: baseProvider, apiKey: "line\nbreak" }), /单行 ASCII/);
-assert.throws(() => new ApiAccountUsageClient({ token: "line\nbreak", userId: "10530" }), /单行 ASCII/);
-assert.throws(() => new ApiAccountUsageClient({ token: "token", userId: "0" }), /用户 ID/);
-
-const directRequestRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-direct-request-test-"));
-const originalFetch = globalThis.fetch;
-try {
-  let apiFetchOptions;
-  globalThis.fetch = async (_url, options) => {
-    apiFetchOptions = options;
-    return new Response('{"used":1}', { status: 200, headers: { "content-type": "application/json" } });
-  };
-  const directApiClient = new ApiUsageClient({ provider: baseProvider, apiKey: "test-key" });
-  assert.deepEqual(await directApiClient.requestJson("https://api.example.com/usage"), { used: 1 });
-  assert.equal(apiFetchOptions.redirect, "error");
-  assert.equal(apiFetchOptions.headers.Authorization, "Bearer test-key");
-
-  let accountFetchOptions;
-  globalThis.fetch = async (_url, options) => {
-    accountFetchOptions = options;
-    return new Response('{"data":{}}', { status: 200, headers: { "content-type": "application/json" } });
-  };
-  const directAccountClient = new ApiAccountUsageClient({ baseUrl: "http://127.0.0.1:8080", token: "account-token", userId: "10530", counterPath: path.join(directRequestRoot, "counter.json") });
-  assert.deepEqual(await directAccountClient.requestJson("/api/user/self"), { data: {} });
-  assert.equal(accountFetchOptions.redirect, "error");
-  assert.equal(accountFetchOptions.headers.Authorization, "Bearer account-token");
-  assert.throws(() => new ApiAccountUsageClient({ baseUrl: "http://api.example.com", token: "x", userId: "1", counterPath: null }), /HTTPS/);
-
-  globalThis.fetch = async () => new Response(new Uint8Array((2 * 1024 * 1024) + 1), { status: 200 });
-  await assert.rejects(() => directApiClient.requestJson("https://api.example.com/usage"), /响应过大/);
-} finally {
-  globalThis.fetch = originalFetch;
-  rmSync(directRequestRoot, { recursive: true, force: true });
-}
-
-const resilientProvider = validateApiProviderConfig({
-  ...baseProvider,
-  requests: { usagePath: "/usage", statusPath: "/status" },
-  response: {
-    used: "used",
-    quotaPerUnit: "quotaPerUnit",
-    currency: "currency",
-    defaultQuotaPerUnit: 1,
-    defaultCurrency: "USD",
-  },
-});
-const apiUpdates = [];
-const apiClient = new ApiUsageClient({ provider: resilientProvider, apiKey: "test-key", onUpdate: (value) => apiUpdates.push(value) });
-let statusAvailable = true;
-let usedAmount = 100;
-apiClient.requestJson = async (url) => {
-  if (url.endsWith("/status")) {
-    if (!statusAvailable) throw new Error("status unavailable");
-    return { quotaPerUnit: 100, currency: "CNY" };
-  }
-  return { used: usedAmount };
-};
-await apiClient.refresh();
-assert.equal(apiUpdates.at(-1).metrics.find((item) => item.id === "usedAmount").value, "¥1.0");
-statusAvailable = false;
-usedAmount = 250;
-await apiClient.refresh();
-assert.equal(apiUpdates.at(-1).status, "ready");
-assert.equal(apiUpdates.at(-1).metrics.find((item) => item.id === "usedAmount").value, "¥2.5");
-
-let rateLimitNow = 1784700000000;
-let rateLimitRequests = 0;
-let rateLimited = false;
-const rateLimitUpdates = [];
-const rateLimitClient = new ApiUsageClient({
-  provider: validateApiProviderConfig({ ...baseProvider, response: { used: "used" } }),
-  apiKey: "test-key",
-  now: () => rateLimitNow,
-  onUpdate: (value) => rateLimitUpdates.push(value),
-});
-rateLimitClient.requestJson = async () => {
-  rateLimitRequests += 1;
-  if (rateLimited) {
-    const error = new Error("rate limited");
-    error.status = 429;
-    throw error;
-  }
-  return { used: 12 };
-};
-await rateLimitClient.refresh();
-assert.equal(rateLimitUpdates.at(-1).status, "ready");
-const successfulMetrics = rateLimitUpdates.at(-1).metrics;
-rateLimited = true;
-await rateLimitClient.refresh();
-assert.equal(rateLimitUpdates.at(-1).status, "rate-limited");
-assert.match(rateLimitUpdates.at(-1).error, /HTTP 429/);
-assert.deepEqual(rateLimitUpdates.at(-1).metrics, successfulMetrics);
-assert.equal(rateLimitUpdates.at(-1).nextRefreshAt, rateLimitNow + 60000);
-rateLimitNow += 30000;
-await rateLimitClient.refresh();
-assert.equal(rateLimitRequests, 2);
-assert.equal(rateLimitUpdates.at(-1).status, "rate-limited");
-rateLimitNow += 30000;
-rateLimited = false;
-await rateLimitClient.refresh();
-assert.equal(rateLimitRequests, 3);
-assert.equal(rateLimitUpdates.at(-1).status, "ready");
-
-const accountNow = new Date(2026, 6, 22, 12, 0, 0).getTime();
-const account = normalizeApiAccountView({ data: { quota: 5000000, used_quota: 1250000 } }, [
-  { created_at: Math.floor((accountNow - 10 * 60000) / 1000), prompt_tokens: 1200, completion_tokens: 300, quota: 250000, model_name: "gpt-5.6-sol", use_time: 842 },
-  { created_at: Math.floor((accountNow - 3 * 3600000) / 1000), prompt_tokens: 5000, completion_tokens: 700, quota: 400000, model_name: "gpt-5.5", use_time: 1200 },
-  { created_at: Math.floor((accountNow - 13 * 3600000) / 1000), prompt_tokens: 100, completion_tokens: 0, quota: 10000, model_name: "gpt-5.5", use_time: 300 },
-  { created_at: Math.floor((accountNow - 2 * 86400000) / 1000), prompt_tokens: 10000, completion_tokens: 2000, quota: 800000, model_name: "gpt-5.4", use_time: 1600 },
-], { now: accountNow, refreshMs: 90000 });
-assert.equal(account.accountType, "api-account");
-assert.equal(account.metrics.length, 8);
-assert.equal(account.metrics.find((item) => item.id === "balance").value, "¥10.0");
-assert.equal(account.metrics.find((item) => item.id === "usedQuota").value, "¥2.5");
-assert.equal(account.metrics.find((item) => item.id === "totalTokens").value, "2万");
-assert.equal(account.metrics.find((item) => item.id === "todayTokens").value, "7,200");
-assert.equal(account.metrics.find((item) => item.id === "todayTokens").label, "今日 Token");
-assert.equal(account.metrics.find((item) => item.id === "totalTokens").label, "累计 Token");
-assert.equal(account.metrics.find((item) => item.id === "lastQuota").value, "¥0.500");
-assert.equal(account.metrics.find((item) => item.id === "lastModel").value, "gpt-5.6-sol");
-assert.equal(account.metrics.find((item) => item.id === "lastModel").label, "上次响应模型");
-assert.match(account.metrics.find((item) => item.id === "lastRequestAt").value, /^2026-07-22 11:50$/);
-assert.equal(account.metrics.find((item) => item.id === "lastLatency").value, "842ms");
-
-const persistedToday = normalizeApiAccountView({ data: { quota: 5000000, used_quota: 1250000 } }, [], {
-  now: accountNow,
-  persistentTodayTokens: 123456,
-});
-assert.equal(persistedToday.metrics.find((item) => item.id === "todayTokens").value, "12万");
-const partialAccount = normalizeApiAccountView({ data: { quota: 5000000 } }, [
-  { created_at: accountNow / 1000, prompt_tokens: 100 },
-], { now: accountNow, truncated: true });
-for (const id of ["todayTokens", "totalTokens"]) {
-  assert.equal(partialAccount.metrics.find(item => item.id === id).value, "--",
-    "an incomplete first fetch cannot provide a reliable token baseline");
-}
-
-const automaticCounterRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-auto-counter-test-"));
-try {
-  const automaticCounterPath = path.join(automaticCounterRoot, "counter.json");
-  const missingCredentials = new ApiAccountUsageClient({ token: null, userId: null, counterPath: automaticCounterPath });
-  await missingCredentials.refresh();
-  assert.equal(missingCredentials.refreshing, null, "missing credentials must not leave a completed request latched");
-  const accountUpdates = [];
-  const accountClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath: automaticCounterPath, now: () => accountNow, onUpdate: (value) => accountUpdates.push(value) });
-  const requestedLogPages = [];
-  accountClient.requestJson = async (pathname, query) => {
-    if (pathname === "/api/user/self") return { data: { quota: 1000000, used_quota: 500000 } };
-    requestedLogPages.push(query.p);
-    if (query.p === 1) return { data: { total: 201, page_size: 100, items: [{ id: 1, created_at: Math.floor(accountNow / 1000), prompt_tokens: 2, completion_tokens: 3 }] } };
-    if (query.p === 2) return { data: { page: 2, total: 201, page_size: 100, items: [{ id: 2, created_at: Math.floor(accountNow / 1000) - 1, prompt_tokens: 5, completion_tokens: 7 }] } };
-    return { data: { page: 3, total: 201, page_size: 100, items: [{ id: 3, created_at: Math.floor(accountNow / 1000) - 2, prompt_tokens: 11, completion_tokens: 8 }] } };
-  };
-  await accountClient.refresh();
-  assert.equal(accountUpdates.at(-1).status, "ready");
-  assert.equal(accountUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
-  assert.equal(accountUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "36");
-  assert.equal(accountUpdates.at(-1).error, null);
-  assert.equal(accountUpdates.at(-1).nextRefreshAt - accountUpdates.at(-1).fetchedAt, 60000);
-  assert.deepEqual(requestedLogPages, [1, 2, 3]);
-  await accountClient.refresh();
-  assert.deepEqual(requestedLogPages, [1, 2, 3, 1, 2]);
-  assert.equal(accountUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
-  assert.equal(accountUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "36");
-  assert.equal(accountUpdates.at(-1).error, null);
-  await accountClient.refresh();
-  assert.deepEqual(requestedLogPages, [1, 2, 3, 1, 2, 1, 2]);
-  assert.equal(accountUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
-
-  const restartedUpdates = [];
-  const restartedClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath: automaticCounterPath, now: () => accountNow, onUpdate: (value) => restartedUpdates.push(value) });
-  restartedClient.requestJson = accountClient.requestJson;
-  await restartedClient.refresh();
-  assert.equal(restartedUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "36");
-  assert.equal(restartedUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
-
-  const incompleteUpdates = [];
-  const incompleteClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath: automaticCounterPath, now: () => accountNow + 1000, onUpdate: (value) => incompleteUpdates.push(value) });
-  incompleteClient.requestJson = async (pathname, query) => {
-    if (pathname === "/api/user/self") return { data: { quota: 1000000, used_quota: 500000 } };
-    if (query.p === 1) return { data: { total: 201, page_size: 100, items: [{ id: 1, created_at: Math.floor((accountNow + 1000) / 1000), prompt_tokens: 100, completion_tokens: 50 }] } };
-    if (query.p === 2) throw new Error("temporary history failure");
-    return { data: { page: 3, total: 201, page_size: 100, items: [] } };
-  };
-  await incompleteClient.refresh();
-  assert.equal(incompleteUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "36");
-  assert.equal(incompleteUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "36");
-  assert.match(incompleteUpdates.at(-1).error, /账本保留原值/);
-  for (const badPage of [{ success: false }, { data: {} }, { data: { items: [] } }]) {
-    const requested = [];
-    incompleteClient.requestJson = async (pathname, query) => {
-      if (pathname === "/api/user/self") return { data: { quota: 1000000, used_quota: 500000 } };
-      requested.push(query.p);
-      if (query.p === 1) return { data: { total: 3, page_size: 1, items: [
-        { id: 1001, created_at: Math.floor(accountNow / 1000) + 1, prompt_tokens: 71, completion_tokens: 19 },
-      ] } };
-      return badPage;
-    };
-    await incompleteClient.refresh();
-    assert.deepEqual(requested, [1, 2], "stop at the first gap instead of fetching every remaining page");
-    assert.equal(incompleteClient.view.metrics.find(m => m.id === "totalTokens").value, "36");
-    assert.match(incompleteClient.view.error, /账本保留原值/);
-    assert.equal(JSON.parse(readFileSync(automaticCounterPath, "utf8")).totalTokens, 36);
-  }
-
-  const boundaryClient = new ApiAccountUsageClient({ token: "fixture", userId: "1", counterPath: automaticCounterPath, now: () => accountNow });
-  const checkpointSecond = Math.floor(accountNow / 1000);
-  const pages = [];
-  boundaryClient.requestJson = async (_pathname, { p }) => {
-    pages.push(p);
-    return { data: { total: 3, page_size: 1, items: [{ id: p, created_at: p < 3 ? checkpointSecond : checkpointSecond - 1 }] } };
-  };
-  const sameSecond = await boundaryClient.readLogs();
-  assert.deepEqual(pages, [1, 2, 3], "same-second records across a page boundary are all fetched");
-  assert.deepEqual(sameSecond.items.map((item) => item.id), [1, 2, 3]);
-  assert.equal(sameSecond.complete, true);
-  boundaryClient.requestJson = async (_pathname, { p }) => ({
-    data: { total: 2, page_size: 1, items: [{ id: p, created_at: checkpointSecond + 1 }] },
-  });
-  assert.equal((await boundaryClient.readLogs()).complete, true,
-    "exhausting all available pages is complete even when the provider removed older logs");
-  boundaryClient.requestJson = async () => ({
-    data: { total: 200000, page_size: 1000, items: [{ created_at: checkpointSecond - 1 }] },
-  });
-  assert.equal((await boundaryClient.readLogs()).truncated, false,
-    "an old history larger than the cap is harmless once the checkpoint has been covered");
-} finally {
-  rmSync(automaticCounterRoot, { recursive: true, force: true });
-}
-
-const counterRoot = mkdtempSync(path.join(os.tmpdir(), "codex-usage-counter-test-"));
-try {
-  const counterPath = path.join(counterRoot, "counter.json");
-  writeFileSync(counterPath, JSON.stringify({
-    schemaVersion: 1,
-    initialTokens: 500,
-    totalTokens: 500,
-    checkpointAt: accountNow - 1000,
-    recentLogIds: [],
-    configuredAt: new Date(accountNow - 1000).toISOString(),
-    updatedAt: new Date(accountNow - 1000).toISOString(),
-  }));
-  const counterUpdates = [];
-  let counterNow = accountNow;
-  let counterLog = { id: 99, created_at: Math.floor(accountNow / 1000), prompt_tokens: 2, completion_tokens: 3 };
-  const counterClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath, now: () => counterNow, onUpdate: (value) => counterUpdates.push(value) });
-  counterClient.requestJson = async (pathname) => pathname === "/api/user/self"
-    ? { data: { quota: 1000000, used_quota: 500000 } }
-    : { data: { page: 1, page_size: 100, total: 1, items: [counterLog] } };
-  await counterClient.refresh();
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "505");
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "5");
-  const migratedCounter = JSON.parse(readFileSync(counterPath, "utf8"));
-  assert.equal(migratedCounter.schemaVersion, 5);
-  assert.equal(migratedCounter.dailyTokens, 5);
-  await counterClient.refresh();
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "505");
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "5");
-
-  counterNow += 86400000;
-  counterLog = { id: 100, created_at: Math.floor(counterNow / 1000), prompt_tokens: 7, completion_tokens: 11 };
-  await counterClient.refresh();
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "523");
-  assert.equal(counterUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "18");
-  const nextDayCounter = JSON.parse(readFileSync(counterPath, "utf8"));
-  assert.equal(nextDayCounter.dailyTokens, 18);
-  assert.equal(nextDayCounter.dailyLogIds.length, 1);
-
-  writeFileSync(counterPath, JSON.stringify({
-    schemaVersion: 3,
-    baselineConfigured: true,
-    baselineSnapshotComplete: true,
-    initialTokens: 500,
-    totalTokens: 500,
-    checkpointAt: accountNow + 60000,
-    recentLogIds: [],
-    dailyDate: "2026-07-22",
-    dailyTokens: 0,
-    dailyLogIds: [],
-  }));
-  const delayedUpdates = [];
-  const delayedClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath, now: () => accountNow, onUpdate: (value) => delayedUpdates.push(value) });
-  delayedClient.requestJson = async (pathname) => pathname === "/api/user/self"
-    ? { data: { quota: 1000000, used_quota: 500000 } }
-    : { data: { page: 1, page_size: 100, total: 1, items: [{ id: 101, created_at: Math.floor(accountNow / 1000), prompt_tokens: 2, completion_tokens: 3 }] } };
-  await delayedClient.refresh();
-  assert.equal(delayedUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "500");
-
-  writeFileSync(counterPath, JSON.stringify({
-    schemaVersion: 4,
-    baselineConfigured: true,
-    initialTokens: 500,
-    totalTokens: 450,
-    checkpointAt: accountNow,
-    recentLogIds: ["id:102"],
-    dailyDate: "2026-07-22",
-    dailyTokens: 5,
-    dailyLogIds: ["id:102"],
-  }));
-  const legacyUpdates = [];
-  const legacyClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath, now: () => accountNow, onUpdate: (value) => legacyUpdates.push(value) });
-  legacyClient.requestJson = async (pathname) => pathname === "/api/user/self"
-    ? { data: { quota: 1000000, used_quota: 500000 } }
-    : { data: { page: 1, page_size: 100, total: 1, items: [{ id: 102, created_at: Math.floor(accountNow / 1000), prompt_tokens: 5, completion_tokens: 0 }] } };
-  await legacyClient.refresh();
-  assert.equal(legacyUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "500");
-
-  const baselineLog = { id: 1, created_at: Math.floor(accountNow / 1000), prompt_tokens: 2, completion_tokens: 3, quota: 10, model_name: "gpt", use_time: 50 };
-  writeFileSync(counterPath, JSON.stringify({
-    schemaVersion: 5,
-    baselineConfigured: true,
-    initialTokens: 500,
-    totalTokens: 500,
-    checkpointAt: accountNow,
-    recentLogIds: [accountLogIdentity(baselineLog)],
-    dailyDate: "2026-07-22",
-    dailyTokens: 5,
-    dailyCheckpointAt: accountNow,
-    dailyLogIds: [accountLogIdentity(baselineLog)],
-  }));
-  const immutableUpdates = [];
-  let immutableLog = baselineLog;
-  const immutableClient = new ApiAccountUsageClient({ token: "account-token", userId: "10530", counterPath, now: () => accountNow + 2000, onUpdate: (value) => immutableUpdates.push(value) });
-  immutableClient.requestJson = async (pathname) => pathname === "/api/user/self"
-    ? { data: { quota: 1000000, used_quota: 500000 } }
-    : { data: { page: 1, page_size: 100, total: 1, items: [immutableLog] } };
-  await immutableClient.refresh();
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "500");
-  immutableLog = { id: 1, created_at: Math.floor((accountNow + 1000) / 1000), prompt_tokens: 10, completion_tokens: 5, quota: 20, model_name: "gpt", use_time: 60 };
-  await immutableClient.refresh();
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "515");
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "20");
-  immutableLog = { ...immutableLog, id: 999 };
-  await immutableClient.refresh();
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "515");
-  immutableLog = { id: 1, created_at: Math.floor((accountNow + 1000) / 1000), prompt_tokens: 7, completion_tokens: 3, quota: 21, model_name: "gpt", use_time: 61 };
-  await immutableClient.refresh();
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "totalTokens").value, "525");
-  assert.equal(immutableUpdates.at(-1).metrics.find((item) => item.id === "todayTokens").value, "30");
-} finally {
-  rmSync(counterRoot, { recursive: true, force: true });
-}
 
 const merged = mergeRateLimitSnapshot(rateLimits.rateLimits, { primary: { usedPercent: 40 }, secondary: null, planType: null });
 assert.deepEqual(merged.primary, { usedPercent: 40, windowDurationMins: 300, resetsAt: 1784700000 });
@@ -3525,8 +3133,6 @@ await offlineForecast.stop();
   assert.deepEqual(calls, [["news", true], ["forecast", true]]);
 }
 
-console.log("PASS: official usage, reset forecast, API account aggregation, generic API mapping, provider validation, CCTQ compatibility, and sparse updates.");
-
 {
   const root = mkdtempSync(path.join(os.tmpdir(),"monitor-account-baseline-"));
   try {
@@ -3549,27 +3155,108 @@ console.log("PASS: official usage, reset forecast, API account aggregation, gene
   } finally {rmSync(root,{recursive:true,force:true});}
 }
 
-// Changing the interval replaces the timer, keeping all managed sources synchronized.
 {
-  const client = Object.create(CombinedUsageClient.prototype);
-  Object.assign(client, { refreshMs: 60000, timer: null, emit() {}, official: {}, account: {}, api: {}, forecast: { refreshMs: 300000 } });
+  const cold = new UsageClient({ command: "fixture-only", authStatePath: null });
+  cold.ensureConnected = async () => { throw new Error("initial read timed out"); };
   try {
-    client.scheduleRefresh();
-    const previous = client.timer;
-    client.setRefreshInterval(30000);
-    assert.notEqual(client.timer, previous);
-    assert.equal(previous._destroyed, true);
-    assert.equal(client.timer._idleTimeout, 30000);
-    assert.ok(client.nextRefreshAt - Date.now() <= 30000);
-    for (const source of [client.official, client.account, client.api]) assert.equal(source.refreshMs, 30000);
-    assert.equal(client.forecast.refreshMs, 300000);
-    const timer = client.timer;
-    client.setRefreshInterval(30000);
-    assert.equal(client.timer, timer);
-    client.setRefreshInterval(60000);
-    assert.equal(timer._destroyed, true);
-    assert.equal(client.timer._idleTimeout, 60000);
-    client.setRefreshInterval(0);
-    assert.equal(client.refreshMs, 60000);
-  } finally { clearInterval(client.timer); }
+    await cold.start();
+    assert.equal(cold.view.status, "error");
+    assert.ok(cold.timer._idleTimeout > 9_000 && cold.timer._idleTimeout <= 10_000);
+    const retry = cold.timer;
+    cold.syncResumeWaits();
+    assert.equal(cold.timer, retry, "local updates cannot postpone the cold-start retry");
+    await cold.refresh();
+    assert.equal(cold.dueAt - cold.lastCheckAt, 120_000, "only one fast retry when offline");
+  } finally { await cold.stop(); }
 }
+
+// UI checks, a pending recovery and rate-limit events share one official read.
+// Keep the clock and transport local. No process, account or real feeds are used.
+{
+  const originalNow = Date.now;
+  let now = originalNow();
+  const waits = [];
+  const official = new UsageClient({ command: "fixture-only", authStatePath: null, getResumeWaits: () => waits });
+  const combined = Object.assign(Object.create(CombinedUsageClient.prototype), { official });
+  let reads = 0, usedPercent = 100, offline = false;
+  const main = () => ({ limitId: "codex", primary: { usedPercent, windowDurationMins: 300 } });
+  const notify = rateLimits => official.handleNotification("account/rateLimits/updated", { rateLimits });
+  official.ensureConnected = async () => {
+    official.authRevision = "unavailable";
+    if (offline) throw new Error("fixture offline");
+    return { request(method) {
+      if (method === "account/rateLimits/read") {
+        reads++;
+        return { rateLimits: main() };
+      }
+      if (method === "account/read") return { account: { type: "chatgpt", accountId: "fixture" } };
+      return {};
+    } };
+  };
+  try {
+    Date.now = () => now;
+    await official.start();
+    const accountKey = official.view.resumeAccountKey;
+    assert.ok(accountKey);
+    assert.equal(official.timer._idleTimeout, 120_000);
+    assert.equal(official.view.resumeQuota.windows[0].remainingPercent, 0);
+    now += 29_999;
+    await combined.checkSubscription();
+    assert.equal(reads, 1, "opening a second window does not refetch a recent result");
+    now++;
+    await Promise.all([combined.checkSubscription(), combined.checkSubscription()]);
+    assert.equal(reads, 2, "multiple stale panels share a single read");
+    const wait = { accountKey, nextAttemptAt: now + 5_000, resetAt: now + 55_000 };
+    waits.push(wait, { ...wait, resetAt: now + 60_000 });
+    combined.syncResumeWaits();
+    const delayed = official.timer;
+    assert.equal(delayed._idleTimeout, 10_000, "pending tasks share a short cooldown");
+    combined.syncResumeWaits();
+    assert.equal(official.timer, delayed, "repeated local samples do not delay a quota check");
+    now += 10_000;
+    await official.refresh();
+    assert.equal(official.dueAt, wait.resetAt, "the earliest pending reset advances the fallback");
+    now += 15_000;
+    notify({ limitId: "codex_bengalfox", primary: { usedPercent: 0 } });
+    notify({ credits: { balance: "3" } });
+    notify(main());
+    assert.equal(official.dueAt, wait.resetAt, "other pools, balance-only changes and echoes do not cause extra reads");
+    usedPercent = 50;
+    notify(main());
+    const signal = official.timer;
+    assert.equal(signal._idleTimeout, 250);
+    now += 100;
+    usedPercent = 40;
+    notify(main());
+    assert.equal(official.timer, signal, "a burst must not postpone the first pending read");
+    assert.equal(official.view.windows.find(w => w.limitId === "codex").remainingPercent, 60);
+    assert.equal(official.view.resumeQuota, null, "a live update cannot authorize resuming");
+    now = official.dueAt;
+    await official.refresh();
+    assert.equal(official.view.resumeQuota.accountKey, accountKey);
+    assert.equal(official.view.resumeQuota.windows[0].remainingPercent, 60);
+    waits.length = 0;
+    combined.syncResumeWaits();
+    assert.equal(official.dueAt, now + 120_000, "cancellation restores the low-frequency fallback");
+    waits.push({ ...wait, accountKey: "f".repeat(64) });
+    notify({ primary: { usedPercent: 0 } });
+    assert.equal(official.dueAt, now + 120_000, "a different subscription cannot request a recovery check");
+    offline = true;
+    now = official.dueAt;
+    await official.refresh();
+    assert.equal(official.view.status, "stale");
+    assert.equal(official.view.resumeQuota, null);
+    assert.equal(official.timer._idleTimeout, 120_000, "a failure still schedules reconciliation");
+    await official.stop();
+    combined.syncResumeWaits();
+    now += 120_000;
+    await combined.checkSubscription();
+    assert.equal(official.timer, null);
+    assert.equal(reads, 4);
+  } finally {
+    Date.now = originalNow;
+    await official.stop();
+  }
+}
+
+console.log("PASS: official usage, local sessions, reset forecast, news, and sparse updates.");

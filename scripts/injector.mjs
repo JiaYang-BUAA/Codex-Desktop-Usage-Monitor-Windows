@@ -28,9 +28,6 @@ const HOST_ID = "codex-usage-monitor";
 const STATE_KEY = "__CODEX_USAGE_MONITOR_STATE__";
 const PERSISTED_SETTINGS_KEY = "__CODEX_USAGE_MONITOR_PERSISTED_SETTINGS__";
 const SETTINGS_BINDING = "__codexUsageMonitorSaveSettings";
-const CONFIGURATION_KEY = "__CODEX_USAGE_MONITOR_CONFIGURATION__";
-const CONFIGURATION_BINDING = "__codexUsageMonitorConfigureSource";
-const MAX_CONFIGURATION_BYTES = 131072;
 const TARGET_ABSENCE_EXIT_MS = 180000;
 const POLL_GAP_MS = 15000;
 
@@ -235,6 +232,10 @@ export function backendHeartbeatExpression(pid, now = Date.now()) {
     value.analyticsOpenedAt = open ? document.getElementById("codex-usage-dashboard-page")?.dataset.openedAt : null;
     value.analyticsAllTime = open && state.analyticsAllTime?.() === true;
     value.analyticsReady = Boolean(snapshot && !snapshot.error && (!value.analyticsAllTime || snapshot.allTime));
+    if (state?.checkSubscription === true || (value.analyticsOpenedAt && value.analyticsOpenedAt !== previous?.analyticsOpenedAt)) {
+      value.checkSubscription = true;
+      if (state) state.checkSubscription = false;
+    }
     // Consume each feed request once. No URL or other renderer data is forwarded.
     if (state?.refreshForecast === true) { value.refreshForecast = true; state.refreshForecast = false; }
     if (state?.refreshNews === true) { value.refreshNews = true; state.refreshNews = false; }
@@ -354,47 +355,6 @@ async function readUsagePayload() {
   return (await Promise.all(usageAssets.map((asset) => fs.readFile(asset, "utf8")))).join("\n");
 }
 
-async function pathExists(targetPath) {
-  try { return (await fs.stat(targetPath)).isFile(); } catch { return false; }
-}
-
-async function readConfigurationSummary() {
-  const stateRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor") : null;
-  const summary = {
-    account: { configured: false, baseUrl: "https://www.cctq.ai", userId: "", baselineConfigured: false, initialTokens: "0" },
-    provider: { configured: false },
-  };
-  if (!stateRoot) return summary;
-  const accountConfigPath = path.join(stateRoot, "account.json");
-  const accountSecretPath = path.join(stateRoot, "account-token.dpapi");
-  const accountCounterPath = path.join(stateRoot, "account-token-counter.json");
-  const providerConfigPath = path.join(stateRoot, "provider.json");
-  const providerSecretPath = path.join(stateRoot, "api-key.dpapi");
-  try {
-    const value = JSON.parse(await fs.readFile(accountConfigPath, "utf8"));
-    if (value?.schemaVersion === 1) {
-      summary.account = {
-        configured: await pathExists(accountSecretPath),
-        baseUrl: typeof value.baseUrl === "string" ? value.baseUrl : summary.account.baseUrl,
-        userId: typeof value.userId === "string" ? value.userId : "",
-        baselineConfigured: false,
-        initialTokens: "0",
-      };
-    }
-  } catch {}
-  try {
-    const text = await fs.readFile(accountCounterPath, "utf8");
-    const initialTokens = text.match(/"initialTokens"\s*:\s*(\d+)/)?.[1];
-    summary.account.baselineConfigured = /"baselineConfigured"\s*:\s*true/i.test(text) && Boolean(initialTokens);
-    if (initialTokens) summary.account.initialTokens = initialTokens;
-  } catch {}
-  try {
-    const value = JSON.parse(await fs.readFile(providerConfigPath, "utf8"));
-    if (value?.schemaVersion === 1) summary.provider = { ...value, configured: await pathExists(providerSecretPath) };
-  } catch {}
-  return summary;
-}
-
 // Each window has one transfer in flight. While waiting for its acknowledgement
 // a newer snapshot supersedes earlier ones, including their reinjection fallback.
 export async function sendUsage(session, value) {
@@ -481,14 +441,6 @@ function settingsApplyExpression(value, ack) {
   return `(() => window[${JSON.stringify(STATE_KEY)}]?.applySettings?.(${JSON.stringify(value)}, ${JSON.stringify(ack || null)}) || false)()`;
 }
 
-function configurationSeedExpression(value) {
-  return `(() => { window[${JSON.stringify(CONFIGURATION_KEY)}] = ${JSON.stringify(value)}; return true; })()`;
-}
-
-function configurationResultExpression(requestId, result) {
-  return `(() => window[${JSON.stringify(STATE_KEY)}]?.configurationResult?.(${JSON.stringify(requestId)}, ${JSON.stringify(result)}) || false)()`;
-}
-
 function readSettingsExpression() {
   return `(() => window[${JSON.stringify(STATE_KEY)}]?.getSettings?.() || null)()`;
 }
@@ -524,80 +476,9 @@ async function registerSettingsBinding(session, settingsStore, onSettingsChanged
   await session.send("Runtime.addBinding", { name: SETTINGS_BINDING });
 }
 
-function runPanelConfiguration(request) {
-  const powerShell = process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe";
-  const script = path.join(root, "scripts", "configure-from-panel.ps1");
-  return new Promise((resolve) => {
-    const child = spawn(powerShell, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script], {
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let outputTooLarge = false;
-    const collect = (target, chunk) => {
-      const next = target + String(chunk);
-      if (Buffer.byteLength(next, "utf8") > MAX_CONFIGURATION_BYTES) outputTooLarge = true;
-      return outputTooLarge ? target : next;
-    };
-    child.stdout.on("data", (chunk) => { stdout = collect(stdout, chunk); });
-    child.stderr.on("data", (chunk) => { stderr = collect(stderr, chunk); });
-    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 120000);
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve({ ok: false, message: "无法启动本机配置服务。" });
-    });
-    child.on("close", () => {
-      clearTimeout(timer);
-      if (outputTooLarge) { resolve({ ok: false, message: "配置服务返回内容过大。" }); return; }
-      const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-      try {
-        const result = JSON.parse(lines.at(-1) || "");
-        resolve(result && typeof result === "object" ? result : { ok: false, message: "配置服务返回无效。" });
-      } catch {
-        resolve({ ok: false, message: stderr.trim() ? "配置服务执行失败。" : "配置服务没有返回结果。" });
-      }
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(request));
-  });
-}
-
-function startMonitorReplacement(port, configuredType) {
-  const powerShell = process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe";
-  const script = path.join(root, "scripts", "start-monitor.ps1");
-  const env = { ...process.env };
-  const replaced = configuredType === "api-key"
-    ? ["CODEX_USAGE_API_KEY", "CODEX_USAGE_PROVIDER_CONFIG_PATH", "CODEX_USAGE_PROVIDER_CONFIG_SNAPSHOT", "CODEX_USAGE_DISABLE_PERSISTED_PROVIDER"]
-    : ["CODEX_USAGE_ACCOUNT_TOKEN", "CODEX_USAGE_ACCOUNT_USER_ID", "CODEX_USAGE_ACCOUNT_BASE_URL", "CODEX_USAGE_DISABLE_PERSISTED_ACCOUNT"];
-  for (const key of replaced) delete env[key];
-  try {
-    const child = spawn(powerShell, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Port", String(port), "-Replace"], {
-      detached: true, windowsHide: true, stdio: "ignore", env,
-    });
-    child.unref();
-  } catch {}
-}
-
-async function registerConfigurationBinding(session, port) {
-  session.on("Runtime.bindingCalled", ({ name, payload }) => {
-    if (name !== CONFIGURATION_BINDING || typeof payload !== "string" || Buffer.byteLength(payload, "utf8") > MAX_CONFIGURATION_BYTES) return;
-    let request;
-    try { request = JSON.parse(payload); } catch { return; }
-    const requestId = typeof request?.requestId === "string" ? request.requestId : "";
-    if (!/^[a-z0-9-]{8,64}$/.test(requestId) || !["api-account", "api-key"].includes(request?.type)) return;
-    runPanelConfiguration(request).then(async (result) => {
-      await session.evaluate(configurationResultExpression(requestId, result)).catch(() => {});
-      if (result?.ok) setTimeout(() => startMonitorReplacement(port, request.type), 750);
-    }).catch(() => {});
-  });
-  await session.send("Runtime.addBinding", { name: CONFIGURATION_BINDING });
-}
-
 async function installRenderer(session, settingsStore) {
   // Read the current asset for every renderer load so an updated package is never replaced by stale source.
   if (settingsStore) await session.evaluate(settingsSeedExpression(settingsStore.current));
-  await session.evaluate(configurationSeedExpression(await readConfigurationSummary()));
   const result = await session.evaluate(await readUsagePayload());
   if (settingsStore && !settingsStore.current) {
     const rendererSettings = await session.evaluate(readSettingsExpression());
@@ -781,12 +662,14 @@ async function runWatch(options) {
     wakeQueued: createDesktopQueueWake({ sessions }),
   });
   usageClient = new CombinedUsageClient({
-    refreshMs: settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000,
+    getResumeWaits: () => Object.values(autoResumeController.state.pendingByThread),
     onUpdate: (usage, { feedsOnly = false } = {}) => {
       latestBaseUsage = usage;
       publishUsage();
       if (feedsOnly) return;
-      autoResumeController.observeUsage(usage).catch((error) => console.error(`[usage-monitor] auto-resume failed: ${error.message}`));
+      autoResumeController.observeUsage(usage)
+        .then(() => usageClient.syncResumeWaits())
+        .catch((error) => console.error(`[usage-monitor] auto-resume failed: ${error.message}`));
     },
   });
 
@@ -799,6 +682,7 @@ async function runWatch(options) {
     if (stopping || sessions.get(entry.target.id) !== entry) return;
     await promotePendingStartup();
     if (selection.changed) updateVisibleThreads();
+    if (selection.heartbeat?.checkSubscription === true) usageClient.checkSubscription()?.catch(() => {});
     if (selection.heartbeat?.refreshForecast === true) usageClient.refreshFeed("forecast");
     if (selection.heartbeat?.refreshNews === true) usageClient.refreshFeed("news");
     if (selection.heartbeat?.topicsOpen || selection.heartbeat?.refreshTopics) {
@@ -852,18 +736,17 @@ async function runWatch(options) {
       await registerSettingsBinding(session, settingsStore, async (value) => {
         const resumeChange = autoResumeController.settingsChanged(value);
         autoUpdater.settingsChanged(value);
-        usageClient.setRefreshInterval(value?.refreshEvery30Seconds ? 30000 : 60000);
         usageClient.setAutoResumeThreadIds(Object.entries(value?.autoResumeThreads || {}).filter(([, config]) => config?.enabled === true).map(([id]) => id));
         await Promise.all([resumeChange, Promise.allSettled([...sessions.values()].map((entry) =>
           entry.session.evaluate(settingsApplyExpression(value, entry.session.settingsAck))))]);
+        usageClient.syncResumeWaits();
       });
-      await registerConfigurationBinding(session, options.port);
       await registerTurnBinding(entry, () => !stopping && sessions.get(target.id) === entry);
       await applyMonitor(session, usageForEntry(entry), settingsStore);
       autoUpdater.settingsChanged(settingsStore.current);
-      usageClient.setRefreshInterval(settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000);
       usageClient.setAutoResumeThreadIds(Object.entries(settingsStore.current?.autoResumeThreads || {}).filter(([, config]) => config?.enabled === true).map(([id]) => id));
       await autoResumeController.settingsChanged(settingsStore.current);
+      usageClient.syncResumeWaits();
       await syncEntryThread(entry);
       if (sessions.get(target.id) === entry) logRecovery("window-connected");
     } catch (error) {

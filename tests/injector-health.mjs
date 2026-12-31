@@ -180,10 +180,11 @@ const window = { __CODEX_USAGE_MONITOR_STATE__: { usage: { currentThreadId: "pre
 const context = vm.createContext({ window, document });
 const evaluate = (expression) => vm.runInContext(expression, context);
 assert.equal(evaluate(backendVerificationExpression(123, now)).backendRunning, false, "leftover panel is not backend liveness");
-Object.assign(window.__CODEX_USAGE_MONITOR_STATE__, { refreshForecast: true, refreshNews: true, topicsOpen: () => true, refreshTopics: true });
+Object.assign(window.__CODEX_USAGE_MONITOR_STATE__, { checkSubscription: true, refreshForecast: true, refreshNews: true, topicsOpen: () => true, refreshTopics: true });
 const feeds = evaluate(backendHeartbeatExpression(123, now));
 assert.equal(feeds.refreshForecast, true);
 assert.equal(feeds.refreshNews, true);
+assert.equal(feeds.checkSubscription, true);
 assert.equal(feeds.topicsOpen, true);
 assert.equal(feeds.refreshTopics, true);
 window.__CODEX_USAGE_MONITOR_STATE__.topicsOpen = () => false;
@@ -192,6 +193,7 @@ window.__CODEX_USAGE_MONITOR_STATE__.refreshNews = "https://example.com";
 const nextBeat = evaluate(backendHeartbeatExpression(123, now));
 assert.equal(nextBeat.refreshForecast, undefined, "one click only requests one refresh");
 assert.equal(nextBeat.refreshNews, undefined, "only boolean requests are accepted");
+assert.equal(nextBeat.checkSubscription, undefined, "subscription panel open is consumed once");
 assert.equal(nextBeat.topicsOpen, undefined);
 assert.equal(nextBeat.refreshTopics, undefined);
 assert.equal(evaluate(backendVerificationExpression(123, now + 1000)).backendRunning, true);
@@ -320,6 +322,7 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   main.state.openedAt = "1";
   const opened = await main.poll();
   assert.equal(opened.analyticsOpenedAt, "1");
+  assert.equal(opened.checkSubscription, true, "opening the dashboard requests a quota check");
   assert.equal(opened.analyticsReady, false);
   await main.send(opened, read);
   await other.send(await other.poll(), read);
@@ -328,6 +331,7 @@ assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { miss
   assert.deepEqual(other.state.analytics, {}, "another window does not receive dashboard data");
   const ready = await main.poll();
   assert.equal(ready.analyticsReady, true);
+  assert.equal(ready.checkSubscription, undefined, "a visible dashboard does not keep querying");
   await main.send(ready, read);
   assert.equal(reads.length, 1, "heartbeats within the refresh interval share the last read");
   main.entry.analytics.next = 0;
